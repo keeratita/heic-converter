@@ -1,4 +1,4 @@
 {
-  "src/wasm/public/heic-decoder.wasm": "fd9df6abe9bc2819b74a9c3ee983f46cf14c7a3838329d2db45c247581829d7b",
-  "src/wasm/wrapper/heic-decoder.js": "dbd5c26b9972550a387036c9c7ba9a4cb3ec02c2839995e49f012b3474620612"
+  "src/wasm/public/heic-decoder.wasm": "dea50eefb15df79e4ccc63fd66a95ffb151f6d5f9204a095f7456c122b899cc8",
+  "src/wasm/wrapper/heic-decoder.js": "c57e15c3bb139381693acc72dddef9f827467e946de1c02475d9e0d9cc63336c"
 }

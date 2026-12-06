@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **The Emscripten toolchain moves 7.0.0 → 7.0.3.** The emsdk changelog reads as infrastructure-only, but the image's compiler and binaryen both move: clang stays `24.0.0git` at a new llvm-project commit (`84ba7b37` → `3a13d53c`), and the post-link `wasm-opt` moves from binaryen 133 to 134 — `em++` flags it (`unexpected binaryen version: 134 (expected 133)`), yet the build and every guard pass. The decoder ships **271 B gz smaller**: packaged binary 627,162 → 625,902 raw / 234,177 → **233,906 gz** / 188,501 → 188,284 br, and the first-decode payload 245,592 → **245,330 gz** / 198,711 → 198,502 br. The tsup-minified glue grows slightly (7,691 → 7,720 raw / 3,195 → 3,205 gz) while the emcc-emitted glue shrinks (15,205 → 15,173 raw / 4,622 → 4,617 gz). Decoded pixels are byte-identical: `npm run wasm:goldens` reports every fixture's exact RGBA and all 66 mutation rows unchanged, the unit suite runs green at 100% coverage on all four axes, and the browser E2E passes in the CSP sandbox on the rebuilt pair.
+
 ### Build
 
 - **Dev dependencies refreshed; a critical transitive advisory fixed.** `eslint` 10.14 → 10.16 resolves `cross-spawn` to 7.1.2, clearing the three Windows command-injection advisories (GHSA-ghv9-86vm-4v8m, GHSA-m6qr-m48x-3xhh, GHSA-w3gc-668g-rf8f) that the previous 7.0.6 carried; alongside `vitest` + `@vitest/coverage-v8` 5.1.0 → 5.1.2, `typescript-eslint` 8.72 → 8.74, `playwright` 1.64 → 1.65, `@types/node` 26.6.6 → 26.6.11, `globals` 17.14 → 17.15 and `terser` 5.51.2 → 5.51.4. The TypeScript alias pins (7.0.2 / 6.0.2 / 6.0.3), the esbuild/fsevents allowlist, libheif 1.23.7, libde265 1.1.3 and the SHA-pinned GitHub actions were already current — `actions/setup-node` v7.1.0 → v7.2.0 (#19) had just landed via dependabot.
