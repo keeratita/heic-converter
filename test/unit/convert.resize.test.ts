@@ -40,7 +40,10 @@ describe('convertHeic - Resize options', () => {
       { maxWidth: undefined, maxHeight: undefined, scale: 0.5 },
       true,
       undefined,
-    false);
+    false,
+      undefined,
+      undefined,
+    );
   });
 
   it('should pass maxWidth to renderAndEncode', async () => {
@@ -53,7 +56,10 @@ describe('convertHeic - Resize options', () => {
       { maxWidth: 800, maxHeight: undefined, scale: undefined },
       true,
       undefined,
-    false);
+    false,
+      undefined,
+      undefined,
+    );
   });
 
   it('should pass maxHeight to renderAndEncode', async () => {
@@ -66,7 +72,10 @@ describe('convertHeic - Resize options', () => {
       { maxWidth: undefined, maxHeight: 600, scale: undefined },
       true,
       undefined,
-    false);
+    false,
+      undefined,
+      undefined,
+    );
   });
 
   it('should pass all resize options together', async () => {
@@ -79,7 +88,10 @@ describe('convertHeic - Resize options', () => {
       { maxWidth: 800, maxHeight: 600, scale: 0.5 },
       true,
       undefined,
-    false);
+    false,
+      undefined,
+      undefined,
+    );
   });
 
   it('should not pass a resize argument when no resize options are given', async () => {
@@ -92,7 +104,10 @@ describe('convertHeic - Resize options', () => {
       undefined,
       true,
       undefined,
-    false);
+    false,
+      undefined,
+      undefined,
+    );
   });
 
   it('should not pass a resize argument when resize options are explicitly undefined', async () => {
@@ -109,7 +124,10 @@ describe('convertHeic - Resize options', () => {
       expect.any(Object), // the caller's options object is the resize carrier (arg 4)
       true,
       undefined,
-    false);
+    false,
+      undefined,
+      undefined,
+    );
     // Explicitly-undefined knobs are not an effective resize.
     expectNoEffectiveResize(mockState.renderAndEncodeMock.mock.calls[0][3]);
   });
@@ -179,6 +197,9 @@ describe('convertHeic - Resize options', () => {
       expect.objectContaining({ scale: 2 }),
       true,
       undefined,
-    false);
+    false,
+      undefined,
+      undefined,
+    );
   });
 });

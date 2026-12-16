@@ -19,12 +19,16 @@ const isBuilt = existsSync(`${DIST}/index.mjs`);
 // publicDir would silently delete every guard in this file.
 const isCI = !!process.env.CI;
 
-// 23_500 (from 23_000): the native-chunk breadcrumb and fallback error-class
-// discrimination are entry-thread logic — they decide what the lazy chunks do
-// and cannot be deferred. ESM (what browsers load) is ~21.9 K with the
-// inspect verdict included; the CJS pass crossed the old ceiling via its
-// interop helpers.
-const EAGER_BUDGET_BYTES = 23_500;
+// 24_500 (from 23_500): maxBytes' eager surface — main-thread option
+// validation (it runs before any worker boot, by contract), its messages,
+// and the render-stage branch that fetches the lazy encode-budget chunk —
+// cannot be deferred, and the CJS pass amplifies it through interop helpers.
+// The budget search itself IS deferred (dist/encode-budget-*.mjs). ESM (what
+// browsers load) sits at ~22.6 K; one shared ceiling covers both formats.
+// Earlier history: 23_500 (from 23_000)
+// covered the native-chunk breadcrumb and fallback error-class
+// discrimination, which are entry-thread logic for the same reason.
+const EAGER_BUDGET_BYTES = 24_500;
 // A hoisted implementation leaves a re-export stub on the dynamic edge, so the
 // `import()` check alone passes.
 const DEFERRED_CHUNK_MIN_BYTES = 1_000;
@@ -34,8 +38,11 @@ const DEFERRED_MODULES: Array<{ prefix: string; min: number }> = [
   { prefix: 'exif', min: DEFERRED_CHUNK_MIN_BYTES },
   { prefix: 'heic-decoder', min: DEFERRED_CHUNK_MIN_BYTES },
   { prefix: 'native', min: 600 },
-  // The container walker is ~3.5 KB raw; the floor still catches a hoist stub.
+  // The container walker is ~3.9 KB raw; the floor still catches a hoist stub.
   { prefix: 'inspect-walker', min: DEFERRED_CHUNK_MIN_BYTES },
+  // The budget search is tiny (~270 B raw) — a floor above the sub-200 B
+  // hoist-stub size, below the real chunk, with room for the ±30 B build jitter.
+  { prefix: 'encode-budget', min: 220 },
 ];
 
 // Deliberately loose (~15-20%): catches a dropped build flag, not version drift
@@ -43,7 +50,9 @@ const DEFERRED_MODULES: Array<{ prefix: string; min: number }> = [
 // or codec exclusions trips the WASM one.
 // Raw C ABI (no `--bind`, see `build-wasm/wrapper/main.cpp`). Measured pair
 // 2026-12-16 (`emsdk` 7.0.5, archives at `-Oz -DNDEBUG`): glue
-// 7,720 raw / 3,205 gz; wasm 233,864 gz; first-decode 245,288 gz. Dropping
+// 7,720 raw / 3,205 gz; wasm 233,864 gz; first-decode 246,011 gz (eager grew
+// with the inspect verdict and the maxBytes validation surface; glue/wasm
+// unchanged). Dropping
 // `-DNDEBUG` costs 5,877 B gz — below these ceilings' resolution, so that flag
 // is pinned by build-wasm-script.test.ts instead. Ceilings sit well under the
 // embind shapes (glue 28,657 raw / 10,215 gz; first-decode 265,693), so a

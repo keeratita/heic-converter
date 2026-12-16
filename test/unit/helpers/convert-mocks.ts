@@ -42,6 +42,10 @@ interface ConvertMockState {
 const defaultBlob = (): Blob => new Blob(['converted'], { type: 'image/png' });
 
 export const mockState: ConvertMockState = {
+  // renderAndEncode's signature is (decoded, format, quality, resize, applyOrientation,
+  // crop, preserveExif, maxBytes, signal) — call-shape assertions in the convert.*
+  // suites pin all nine; the trailing `undefined, undefined` pair is maxBytes/signal
+  // unset, which is what every conversion in those suites passes.
   renderAndEncodeMock: vi.fn(async () => defaultBlob()),
   assertEncodeEnvironmentMock: vi.fn(),
   assertEncodeCapabilityMock: vi.fn(),

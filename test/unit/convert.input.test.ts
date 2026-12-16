@@ -46,7 +46,10 @@ describe('convertHeic - Input Types', () => {
       undefined,
       true,
       undefined,
-    false);
+    false,
+      undefined,
+      undefined,
+    );
   });
 
   it('should convert Blob input and forward format, quality, and progress callback', async () => {
@@ -78,7 +81,10 @@ describe('convertHeic - Input Types', () => {
       expect.objectContaining({ to: 'png', quality: 0.5 }),
       true,
       undefined,
-    false);
+    false,
+      undefined,
+      undefined,
+    );
   });
 
   it('should normalize out-of-range progress values and gate 100% on success', async () => {

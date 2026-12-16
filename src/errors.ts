@@ -11,6 +11,8 @@ export type HeicConverterErrorCode =
   | 'invalid_format'
   | 'invalid_crop'
   | 'invalid_concurrency'
+  | 'invalid_max_bytes'
+  | 'max_bytes_load_failed'
   | 'decoder_init_failed'
   | 'decode_failed'
   | 'inspect_load_failed'

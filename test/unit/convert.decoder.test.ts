@@ -48,7 +48,10 @@ describe('convertHeic - Decoder Lifecycle', () => {
       expect.objectContaining({ to: 'svg', decoder: injectedDecoder }),
       true,
       undefined,
-    false);
+    false,
+      undefined,
+      undefined,
+    );
   });
 
   it('should free the per-conversion decoder after each conversion and create a new one for the next call', async () => {
@@ -198,7 +201,10 @@ describe('convertHeic - Decoder Lifecycle', () => {
         expect.objectContaining({ decoder: garbageDecoder }),
         true,
         undefined,
-      false);
+      false,
+        undefined,
+        undefined,
+      );
     });
 
     it('should not call free on custom decoder even when conversion fails', async () => {

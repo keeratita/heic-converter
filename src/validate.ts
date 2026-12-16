@@ -31,6 +31,7 @@ export function validateConvertOptions(options?: {
   crop?: CropOptions;
   preserveExif?: boolean;
   nativeDecode?: boolean;
+  maxBytes?: number;
   maxWidth?: number;
   maxHeight?: number;
   scale?: number;
@@ -38,6 +39,15 @@ export function validateConvertOptions(options?: {
   validateFormat(options?.to ?? 'jpeg');
   if (options?.quality !== undefined) {
     validateQuality(options.quality);
+  }
+  if (options?.maxBytes !== undefined) {
+    validateMaxBytes(options.maxBytes);
+    // The search only works on encoders that honor quality; png ignores it
+    // and svg wraps the raster losslessly-sized, so the combination is a
+    // format conflict rather than a silently ignored option.
+    if (options.to === 'png' || options.to === 'svg') {
+      throw new HeicConverterError('invalid_format', Messages.MaxBytesFormatConflict(options.to));
+    }
   }
   validateBooleanFlag('applyOrientation', options?.applyOrientation);
   validateOutputShape(options?.output);
@@ -79,6 +89,15 @@ export function validateConcurrency(concurrency: number): void {
 function validateQuality(quality: unknown): void {
   if (typeof quality !== 'number' || !Number.isFinite(quality) || quality < 0 || quality > 1) {
     throw new HeicConverterError('invalid_quality', Messages.QualityInvalid(quality));
+  }
+}
+
+// Throws `invalid_max_bytes` unless maxBytes is a positive safe integer —
+// the budget drives a deterministic encode search, so fractional or
+// non-finite caps would make attempt counts and results machine-dependent.
+function validateMaxBytes(maxBytes: unknown): void {
+  if (typeof maxBytes !== 'number' || !Number.isSafeInteger(maxBytes) || maxBytes <= 0) {
+    throw new HeicConverterError('invalid_max_bytes', Messages.MaxBytesInvalid(maxBytes));
   }
 }
 

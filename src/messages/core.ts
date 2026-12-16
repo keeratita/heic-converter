@@ -23,6 +23,12 @@ export const Messages = {
     `getHeicInfo requires a HEIC/HEIF container; detected ftyp major brand: ${brand}`,
   InspectLoadFailed: (message: string): string =>
     `Failed to load the container-inspection chunk (dist/inspect-walker-*.mjs): ${message}`,
+  MaxBytesInvalid: (value: unknown): string =>
+    `maxBytes must be a positive integer, got: ${value}`,
+  MaxBytesFormatConflict: (format: string): string =>
+    `maxBytes requires a lossy target (jpeg/jpg/webp/avif); ${format} ignores quality`,
+  MaxBytesLoadFailed: (message: string): string =>
+    `Failed to load the encode-budget chunk (dist/encode-budget-*.mjs): ${message}`,
   DecoderInitFailed: (message: string): string =>
     `Failed to initialize HEIC decoder: ${message} — verify heic-decoder.wasm is served (dist/heic-decoder.wasm; see the README "Serving and Locating WASM" section / locateFile option) and that your CSP allows 'wasm-unsafe-eval'`,
   WorkerChunkLoadFailed: (message: string): string =>

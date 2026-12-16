@@ -547,6 +547,7 @@ Converts a HEIC image file to a standard web format.
 - **`options`**: (optional) `ConvertOptions`
   - `to`: `'jpeg' | 'jpg' | 'png' | 'webp' | 'avif' | 'svg'` (Default: `'jpeg'`; `avif` rejects with `format_unsupported` where the canvas cannot encode it)
   - `quality`: `number` (0.0 to 1.0, applicable to JPEG, WebP, and AVIF. Default: `0.92`)
+  - `maxBytes`: `number` (Target size of the encoded output in bytes — encoder quality is searched downward (floor `0.1`, at most 7 attempts) until the image fits; lossy targets only (`png`/`svg` reject with `invalid_format`), best-effort when the budget is unreachable. Rejected with `invalid_max_bytes` unless a positive integer. In the worker APIs, `timeoutMs` covers the whole search)
   - `decoder`: `IHeicDecoder` (Inject custom decoder instance)
   - `onProgress`: `(percent: number) => void` (Optional callback, receives progress percentage from `0` to `100` during decoding)
   - `maxWidth`: `number` (Downscale to fit within this width, preserving aspect ratio. Never upscales)
@@ -618,9 +619,11 @@ All errors thrown by this library are `HeicConverterError` instances (`extends E
 | `invalid_input` | all conversion APIs | Unsupported input type; non-boolean `applyOrientation`/`continueOnError`/`reuseDecoders`/`preserveExif`, unknown `output`, malformed `signal`; or worker helper called with a `decoder` |
 | `invalid_quality` | all conversion APIs | `quality` outside `0.0`–`1.0` or not a finite number |
 | `invalid_resize` | all conversion APIs | `scale`/`maxWidth`/`maxHeight` not positive finite numbers, or target size exceeds 16384 px |
-| `invalid_format` | all conversion APIs | Unknown `to` value |
+| `invalid_format` | all conversion APIs | Unknown `to` value, or `maxBytes` combined with `to: 'png'`/`'svg'` |
 | `invalid_crop` | all conversion APIs | `crop` with non-integer/non-positive dimensions, negative offsets, or a rectangle beyond the image's display size |
 | `invalid_concurrency` | all conversion APIs | `concurrency` (batch) or `maxConcurrentWorkers` (worker APIs) is not an integer between 1 and 64 |
+| `invalid_max_bytes` | all conversion APIs | `maxBytes` is not a positive safe integer |
+| `max_bytes_load_failed` | all conversion APIs with `maxBytes` | The lazily imported encode-budget chunk (`dist/encode-budget-*.mjs`) could not be fetched — deploy every file in `dist/` together, or omit `maxBytes`; inspect `error.cause` |
 | `decoder_init_failed` | `convertHeic`, `convertMany` | WASM module could not be loaded (missing asset, CSP block) |
 | `decode_failed` | `convertHeic`, `convertMany` | Invalid/corrupt HEIC bytes |
 | `inspect_load_failed` | `getHeicInfo` | The lazily imported container-inspection chunk (`dist/inspect-walker-*.mjs`) could not be fetched — deploy every file in `dist/` together; `isHeic()` needs no chunk |

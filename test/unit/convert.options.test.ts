@@ -91,7 +91,10 @@ describe('convertHeic - Options', () => {
         expect.objectContaining({ to: 'jpeg', quality: 0.0 }),
         true,
         undefined,
-      false);
+      false,
+        undefined,
+        undefined,
+      );
     });
 
     it('should handle quality as 1.0 (float)', async () => {
@@ -104,7 +107,10 @@ describe('convertHeic - Options', () => {
         expect.objectContaining({ to: 'jpeg', quality: 1.0 }),
         true,
         undefined,
-      false);
+      false,
+        undefined,
+        undefined,
+      );
     });
 
     it('should handle quality as Infinity', async () => {
@@ -153,7 +159,10 @@ describe('convertHeic - Options', () => {
           expect.objectContaining({ to: format }),
           true,
           undefined,
-        false);
+        false,
+          undefined,
+          undefined,
+        );
       }
     });
 
@@ -179,7 +188,10 @@ describe('convertHeic - Options', () => {
         expect.objectContaining({ to: 'jpeg' }),
         true,
         undefined,
-      false);
+      false,
+        undefined,
+        undefined,
+      );
     });
 
     it('should apply quality to PNG (though ignored by encoder)', async () => {
@@ -221,7 +233,10 @@ describe('convertHeic - Options', () => {
         expect.any(Object), // the (empty) options object is the resize carrier
         true,
         undefined,
-      false);
+      false,
+        undefined,
+        undefined,
+      );
     });
 
     it('should handle undefined options', async () => {
@@ -235,7 +250,10 @@ describe('convertHeic - Options', () => {
         undefined,
         true,
         undefined,
-      false);
+      false,
+        undefined,
+        undefined,
+      );
     });
 
     it('should handle options with extra properties', async () => {
@@ -264,7 +282,10 @@ describe('convertHeic - Options', () => {
         expect.any(Object), // the caller's options object is the resize carrier (arg 4)
         true,
         undefined,
-      false);
+      false,
+        undefined,
+        undefined,
+      );
       // Explicitly-undefined knobs are not an effective resize.
       expectNoEffectiveResize(mockState.renderAndEncodeMock.mock.calls[0][3]);
     });
@@ -302,7 +323,10 @@ describe('convertHeic - applyOrientation', () => {
       undefined,
       true,
       undefined,
-    false);
+    false,
+      undefined,
+      undefined,
+    );
   });
 
   it('forwards applyOrientation: false to the renderer', async () => {
@@ -314,7 +338,10 @@ describe('convertHeic - applyOrientation', () => {
       expect.objectContaining({ applyOrientation: false }),
       false,
       undefined,
-    false);
+    false,
+      undefined,
+      undefined,
+    );
   });
 
   it('passes the decoded orientation through to the renderer', async () => {
@@ -402,7 +429,10 @@ describe('convertHeic - Crop option', () => {
       expect.objectContaining({ crop: { x: 10, y: 20, width: 30, height: 40 } }),
       true,
       { x: 10, y: 20, width: 30, height: 40 },
-    false);
+    false,
+      undefined,
+      undefined,
+    );
   });
 
   it('rejects malformed crop shapes before creating a decoder', async () => {

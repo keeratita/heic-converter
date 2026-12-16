@@ -154,7 +154,10 @@ describe('convertMany', () => {
         expect.not.objectContaining({ concurrency: expect.anything() }),
         true,
         undefined,
-      false);
+      false,
+        undefined,
+        undefined,
+      );
     expect(mockState.decoderInstances).toHaveLength(1);
   });
 
@@ -191,7 +194,10 @@ describe('convertMany', () => {
       expect.any(Object), // the caller's options object is the resize carrier (arg 4, no resize knobs set)
       true,
       undefined,
-      false);
+      false,
+        undefined,
+        undefined,
+      );
   });
 
   it('should pass through resize options', async () => {
@@ -204,7 +210,10 @@ describe('convertMany', () => {
       expect.objectContaining({ scale: 0.5 }),
       true,
       undefined,
-    false);
+    false,
+      undefined,
+      undefined,
+    );
   });
 
   it('should forward per-item progress with the item index', async () => {

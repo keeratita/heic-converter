@@ -396,7 +396,9 @@ export async function convertHeic<S extends OutputShape = 'blob'>(
         resizeOptions,
         options?.applyOrientation ?? true,
         options?.crop,
-        options?.preserveExif ?? false
+        options?.preserveExif ?? false,
+        options?.maxBytes,
+        signal
       );
     } catch (error) {
       // Pass library errors through unchanged so their specific code

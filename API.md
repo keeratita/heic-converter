@@ -301,6 +301,7 @@ These fields are shared by [`convertHeic`](#convertheicinput-options) and [`conv
 | --- | --- | --- | --- | --- |
 | `to` | [`ImageFormat`](#imageformat) | `'jpeg'` | Output container. `'jpg'` is an alias of `'jpeg'`; matching is case-insensitive. `avif` needs a canvas that can encode AVIF | `invalid_format` |
 | `quality` | `number` | `DEFAULT_QUALITY` (`0.92`) | JPEG / WebP / AVIF encoder quality, `0.0`–`1.0` inclusive. **Validated for every format**, so `quality: 90` from a 0–100 scale fails even for `png` | `invalid_quality` |
+| `maxBytes` | `number` | — | Target size of the encoded output, in bytes. Encoder quality is searched downward (floor `0.1`, at most 7 encode attempts in total) until the encoded image fits; the highest-quality fitting encode is returned. Lossy targets only — combining with `to: 'png'`/`'svg'` rejects with `invalid_format`. When the budget is unreachable even at the floor, the smallest encode produced is returned without throwing | `invalid_max_bytes` |
 | `maxWidth` | `number` | — | Downscale to fit within this width, preserving aspect ratio. Never upscales | `invalid_resize` |
 | `maxHeight` | `number` | — | Downscale to fit within this height, preserving aspect ratio. Never upscales | `invalid_resize` |
 | `scale` | `number` | — | Uniform factor applied to both dimensions (`0.5` halves). Takes precedence over `maxWidth`/`maxHeight`; may upscale | `invalid_resize` |
@@ -334,6 +335,21 @@ Crop coordinates are in **post-orientation display pixels**: the geometry the im
 Off by default because EXIF can carry GPS. When enabled, the source Exif item is copied into JPEG (as an APP1 segment after APP0) and PNG (as an `eXIf` chunk before the first IDAT); WebP and SVG ignore it. Because the rendered raster is already upright, tag 274 is rewritten to `1` first so consumers do not rotate a second time — with `applyOrientation: false` the tag stays verbatim.
 
 Both injectors are **fail-safe**: unparsable encoder output, a malformed block, a payload beyond the 65,533-byte JPEG segment limit, or a missing `dist/exif-*.mjs` chunk all yield the image *without* metadata rather than a failed conversion (the chunk case logs a one-time `console.warn`, since a deployment problem should not look like a file that had no Exif item).
+
+### Output size budget (`maxBytes`)
+
+`maxBytes` caps the size of the encoded output in bytes and must be a positive safe integer — otherwise `invalid_max_bytes`. The library searches encoder quality downward from the requested `quality` (floor `0.1`, at most 7 encode attempts in total) until the encoded image fits the budget, and returns the highest-quality fitting encode. When the budget is unreachable even at the floor, the smallest encode is returned without throwing: the budget is a target, not a guarantee. The raster is built once and re-encoded, never rebuilt.
+
+Two measurement details:
+
+- The budget is measured on the encoded image **after** EXIF injection — with `preserveExif: true`, the injected block counts against the cap.
+- With `output: 'dataUrl'`, base64 inflates the measured bytes by ~33%: the cap applies to the encoded image, so divide it by ~1.33 if the limit is meant for the data-URL string.
+
+Lossy targets only: combining `maxBytes` with `to: 'png'` or `'svg'` throws `invalid_format` — canvas PNG encoding ignores the quality parameter, and SVG wraps the raster at its lossless size, so the search cannot shrink either.
+
+In the worker APIs, `timeoutMs` covers the whole search: one per-call deadline including queue wait, decode, and every encode attempt. An `AbortSignal` is checked between encode attempts, so cancellation lands promptly even during a long search.
+
+The search itself ships as a lazy chunk (`dist/encode-budget-*.mjs`) — consumers who never set a budget do not pay its bytes; a consumer who does pays one small chunk fetch, and a fetch failure rejects with `max_bytes_load_failed` rather than silently converting without the budget.
 
 ### Decode strategy (`nativeDecode`)
 
@@ -680,8 +696,8 @@ Every failure the library raises is a `HeicConverterError` (`name` = `'HeicConve
 ```ts
 type HeicConverterErrorCode =
   | 'invalid_input' | 'invalid_quality' | 'invalid_resize' | 'invalid_format'
-  | 'invalid_crop' | 'invalid_concurrency' | 'decoder_init_failed' | 'decode_failed'
-  | 'inspect_load_failed'
+  | 'invalid_crop' | 'invalid_concurrency' | 'invalid_max_bytes' | 'max_bytes_load_failed'
+  | 'decoder_init_failed' | 'decode_failed' | 'inspect_load_failed'
   | 'progress_callback_failed' | 'render_encode_failed' | 'unsupported_environment'
   | 'format_unsupported' | 'aborted' | 'worker_unsupported' | 'worker_load_failed'
   | 'worker_create_failed' | 'worker_post_failed' | 'worker_failed' | 'worker_timeout'
@@ -693,9 +709,11 @@ type HeicConverterErrorCode =
 | `invalid_input` | all conversion APIs | Unsupported input type; non-boolean `applyOrientation`/`continueOnError`/`reuseDecoders`/`preserveExif`, unknown `output`, malformed `signal`; or a worker helper called with a `decoder` |
 | `invalid_quality` | all conversion APIs | `quality` outside `0.0`–`1.0` or not a finite number |
 | `invalid_resize` | all conversion APIs | `scale`/`maxWidth`/`maxHeight` not positive finite numbers, or target size exceeds 16384 px |
-| `invalid_format` | all conversion APIs | Unknown `to` value |
+| `invalid_format` | all conversion APIs | Unknown `to` value, or `maxBytes` combined with `to: 'png'`/`'svg'` |
 | `invalid_crop` | all conversion APIs | `crop` with non-integer/non-positive dimensions, negative offsets, or a rectangle beyond the image's display size |
 | `invalid_concurrency` | all conversion APIs | `concurrency` (batch) or `maxConcurrentWorkers` (worker APIs) is not an integer between 1 and 64 |
+| `invalid_max_bytes` | all conversion APIs | `maxBytes` is not a positive safe integer |
+| `max_bytes_load_failed` | all conversion APIs with `maxBytes` | The lazily imported encode-budget chunk (`dist/encode-budget-*.mjs`) could not be fetched — deploy every file in `dist/` together, or omit `maxBytes`; inspect `error.cause` |
 | `decoder_init_failed` | `convertHeic`, `convertMany` | WASM module could not be loaded (missing asset, CSP block) |
 | `decode_failed` | `convertHeic`, `convertMany` | Invalid/corrupt HEIC bytes, or a fault inside the WASM module |
 | `inspect_load_failed` | `getHeicInfo` | The lazily imported container-inspection chunk (`dist/inspect-walker-*.mjs`) could not be fetched — deploy every file in `dist/` together, inspect `error.cause`; `isHeic()` needs no chunk |

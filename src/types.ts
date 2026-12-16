@@ -171,6 +171,24 @@ export interface ConvertOptions extends ResizeOptions {
   quality?: number;
 
   /**
+   * Target size of the encoded output, in bytes — an upload-cap gate. The
+   * library searches encoder quality downward (floor `0.1`, at most 7 encode
+   * attempts in total) and returns the highest-quality encode that fits;
+   * when even the floor misses the budget, the smallest encode produced is
+   * returned without throwing — the budget is a target, not a guarantee.
+   * Measured on the encoded image AFTER EXIF injection, so
+   * `preserveExif: true` counts the injected block against the cap; with
+   * `output: 'dataUrl'`, base64 inflates the bytes by ~33%. Lossy targets
+   * only: combining with `to: 'png'` or `'svg'` throws `invalid_format`
+   * (canvas PNG encoding ignores quality; SVG wraps the raster at its
+   * lossless size). A non-positive, non-integer, or non-finite value throws
+   * `invalid_max_bytes`. In the worker APIs `timeoutMs` covers the whole
+   * search — one per-call deadline including queue wait, decode, and every
+   * encode attempt.
+   */
+  maxBytes?: number;
+
+  /**
    * Custom decoder to inject; a default `LibheifDecoder` is used otherwise.
    * The library never calls `free()` on an injected decoder.
    */

@@ -1,7 +1,7 @@
 import type { CropOptions, DecodedImage, ImageFormat, ResizeOptions } from '../types';
 import { Messages } from '../messages/core';
 import { HeicConverterError } from '../errors';
-import { validateCrop, validateFormat, validateResize } from '../validate';
+import { throwIfAborted, validateCrop, validateFormat, validateResize } from '../validate';
 
 // Option validators live in `src/validate.ts`, the single source of truth
 // shared with the orchestration layer; the render stage imports them directly
@@ -385,7 +385,9 @@ async function withExif(
 
 /**
  * Renders `DecodedImage` pixel data onto a canvas and encodes it into the
- * target format.
+ * target format. `maxBytes` (validated lossy-only) turns the encode stage
+ * into a bounded quality search over the SAME raster; `signal` lets an
+ * abort land between encode attempts.
  */
 export async function renderAndEncode(
   decoded: DecodedImage,
@@ -394,7 +396,9 @@ export async function renderAndEncode(
   resize?: ResizeOptions,
   applyOrientation = true,
   crop?: CropOptions,
-  preserveExif = false
+  preserveExif = false,
+  maxBytes?: number,
+  signal?: AbortSignal
 ): Promise<Blob> {
   // Reject unknown formats before any canvas or pixel work.
   validateFormat(format);
@@ -498,28 +502,6 @@ export async function renderAndEncode(
     releaseCanvas(canvas);
     return withExif(blob, decoded, preserveExif, 'png', normalizeExifOrientation);
   }
-  if (normalizedFormat === 'jpeg' || normalizedFormat === 'jpg') {
-    const blob = await canvasToBlob(canvas, 'image/jpeg', quality);
-    releaseCanvas(canvas);
-    return withExif(blob, decoded, preserveExif, 'jpeg', normalizeExifOrientation);
-  }
-  if (normalizedFormat === 'webp') {
-    const blob = await canvasToBlob(canvas, 'image/webp', quality);
-    releaseCanvas(canvas);
-    return blob;
-  }
-  if (normalizedFormat === 'avif') {
-    // Capability already probed before pixel work.
-    const blob = await canvasToBlob(canvas, 'image/avif', quality);
-    releaseCanvas(canvas);
-    if (blob.type !== 'image/avif') {
-      // Defensive: the probe passed but this encode fell back to another
-      // type — never label the result AVIF when it is not.
-      throw new HeicConverterError('format_unsupported', Messages.FormatUnsupported('avif'));
-    }
-    return blob;
-  }
-  /* v8 ignore else -- jpeg/jpg/png/webp/avif all return above; validateFormat admits nothing else */
   if (normalizedFormat === 'svg') {
     // SVG wrapping of the raster image (an `<image>` element embedding a
     // PNG — a wrapper format, not vector output; PNG is smaller).
@@ -536,6 +518,47 @@ export async function renderAndEncode(
     // into an intermediate full-size concatenated string.
     return new Blob([svgPrefix, base64Url, svgSuffix], { type: 'image/svg+xml' });
   }
-  /* v8 ignore next 1 -- no supported format reaches here */
-  throw new HeicConverterError('invalid_format', Messages.UnsupportedFormat(String(format)));
+  // jpeg/jpg/webp/avif reach here (png/svg returned above). All honor
+  // `quality`; only these can honor `maxBytes` — validation rejects the
+  // combination with png/svg up front.
+  const encodeRaster = async (q: number): Promise<Blob> => {
+    const type =
+      normalizedFormat === 'webp' ? 'image/webp' : normalizedFormat === 'avif' ? 'image/avif' : 'image/jpeg';
+    const blob = await canvasToBlob(canvas, type, q);
+    if (type === 'image/avif' && blob.type !== 'image/avif') {
+      // Defensive: the probe passed but this encode fell back to another
+      // type — never label the result AVIF when it is not.
+      throw new HeicConverterError('format_unsupported', Messages.FormatUnsupported('avif'));
+    }
+    return blob;
+  };
+  // The budget measures FINAL bytes: with preserveExif the injected EXIF
+  // counts against the cap, so every attempt runs through the injection
+  // before the size comparison. webp/avif carry no EXIF.
+  const withFinalExif = async (blob: Blob): Promise<Blob> =>
+    normalizedFormat === 'jpeg' || normalizedFormat === 'jpg'
+      ? withExif(blob, decoded, preserveExif, 'jpeg', normalizeExifOrientation)
+      : blob;
+  if (maxBytes === undefined) {
+    const blob = await withFinalExif(await encodeRaster(quality));
+    releaseCanvas(canvas);
+    return blob;
+  }
+  // The budget search ships as a lazy chunk: consumers who never set a byte
+  // budget do not pay its bytes in the eager graph. There is no degraded
+  // path — the budget was requested explicitly, so a fetch failure is a
+  // typed error, never a silent budget-less conversion.
+  let searchQuality: typeof import('../encode-budget').searchQuality;
+  try {
+    ({ searchQuality } = await import('../encode-budget'));
+  } catch (cause) {
+    throw new HeicConverterError(
+      'max_bytes_load_failed',
+      Messages.MaxBytesLoadFailed(String(cause)),
+      { cause }
+    );
+  }
+  const blob = await searchQuality(encodeRaster, withFinalExif, quality, maxBytes, throwIfAborted, signal);
+  releaseCanvas(canvas);
+  return blob;
 }
