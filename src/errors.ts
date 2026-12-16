@@ -13,6 +13,7 @@ export type HeicConverterErrorCode =
   | 'invalid_concurrency'
   | 'decoder_init_failed'
   | 'decode_failed'
+  | 'inspect_load_failed'
   | 'progress_callback_failed'
   | 'render_encode_failed'
   | 'unsupported_environment'

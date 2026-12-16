@@ -21,6 +21,7 @@ Designed specifically for environments with strict **Content Security Policy (CS
 - 🧵 **Web Worker Helpers**: Offload single conversions (`convertHeicInWorker`) or whole batches (`convertManyInWorker`) to Web Workers to keep the UI thread responsive — live workers are reused across batch items, not booted per file.
 - 🍎 **Native Decode Opt-in**: `nativeDecode: true` decodes with the platform's HEIC stack (`createImageBitmap` on Safari/iOS, Edge, Windows) instead of the bundled WASM decoder, skipping its ~300 KB payload; hosts without native HEIC support fall back to libheif automatically.
 - 🎛 **Output Shapes & Cancellation**: Return Blobs, base64 data URLs, or ArrayBuffers (`output`), and cancel in-flight work with an `AbortSignal` (`signal`) — worker conversions terminate immediately.
+- **Container Inspection**: `isHeic()` answers whether input bytes are a HEIC/HEIF container from the magic-byte `ftyp` scan, and `getHeicInfo()` reads coded dimensions, orientation policy, transform presence, and image count from the container header — both without booting the WebAssembly decoder.
 
 ---
 
@@ -489,6 +490,28 @@ const blobs = await convertManyInWorker(files, {
 
 Every option of `convertHeicInWorker` applies (`output`, `signal`, `crop`, `preserveExif`, `timeoutMs`, …); `onProgress` receives the item `index` in addition to the percent, and a mid-batch abort terminates the running workers.
 
+### 14. Container Inspection (No Decoder Boot)
+
+`isHeic()` and `getHeicInfo()` read the container header in pure JavaScript — no WASM module. The first `getHeicInfo` call lazy-loads a small inspection chunk (`dist/inspect-walker-*.mjs`; deploy `dist/` as a whole), and every later peek is pure JS over bytes already in memory:
+
+```typescript
+import { isHeic, getHeicInfo } from '@keeratita/heic-converter';
+
+// Magic-byte check — works on renamed files and on uploads whose file.type is empty.
+if (!(await isHeic(file))) {
+  // show a friendly "not a HEIC" message instead of letting the decode fail opaquely
+}
+
+// Header-only peek: coded dimensions + orientation policy before paying decode cost.
+const info = await getHeicInfo(file);
+if (info === null) {
+  // HEIC-branded but the header is unreadable — treat as unusable
+}
+console.log(info?.width, info?.height, info?.hasTransform, info?.imageCount);
+```
+
+`getHeicInfo` reports coded (`ispe`) dimensions — an upper bound on the display dimensions `convertHeic` produces, modulo the orientation axis swap — and `orientation` under the same suppression policy the decoder uses (reported only when no container transform is present). `isHeic` never throws for container content; both reject unsupported input *types* with `invalid_input`. See [API.md](API.md) for the full contract.
+
 ---
 
 ## 🔒 Content Security Policy (CSP)
@@ -600,6 +623,7 @@ All errors thrown by this library are `HeicConverterError` instances (`extends E
 | `invalid_concurrency` | all conversion APIs | `concurrency` (batch) or `maxConcurrentWorkers` (worker APIs) is not an integer between 1 and 64 |
 | `decoder_init_failed` | `convertHeic`, `convertMany` | WASM module could not be loaded (missing asset, CSP block) |
 | `decode_failed` | `convertHeic`, `convertMany` | Invalid/corrupt HEIC bytes |
+| `inspect_load_failed` | `getHeicInfo` | The lazily imported container-inspection chunk (`dist/inspect-walker-*.mjs`) could not be fetched — deploy every file in `dist/` together; `isHeic()` needs no chunk |
 | `unsupported_environment` | `convertHeic`, `convertMany` | No canvas APIs (e.g. Node.js); the worker APIs reject with `worker_unsupported` there instead. Decode raw RGBA via `LibheifDecoder` |
 | `render_encode_failed` | `convertHeic`, `convertMany` | Canvas render/encode failure (bad dimensions, `toBlob` returned null) |
 | `format_unsupported` | `convertHeic`, `convertMany` | The canvas cannot encode the requested format (e.g. `avif` on Safari) |

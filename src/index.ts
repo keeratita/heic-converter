@@ -9,6 +9,7 @@ import {
 import { Messages } from './messages/core';
 import { progressCallbackFor, progressGateFor } from './progress';
 import { HeicConverterError } from './errors';
+import { resolveInputBytes } from './input';
 import { runBoundedBatch } from './batch';
 import {
   throwIfAborted,
@@ -189,6 +190,8 @@ export function convertManyInWorker<S extends OutputShape = 'blob'>(
 
 export { HeicConverterError } from './errors';
 export type { HeicConverterErrorCode } from './errors';
+export { isHeic, getHeicInfo } from './inspect';
+export type { HeicInfo } from './inspect';
 
 /**
  * Releases any cached decoder resources.
@@ -210,43 +213,6 @@ async function shapeOutput<S extends OutputShape>(blob: Blob, output: S): Promis
     return (await blob.arrayBuffer()) as ConvertResult<S>;
   }
   return blob as ConvertResult<S>;
-}
-
-/**
- * Resolves any supported input form to a Uint8Array, including cross-realm
- * Blob-likes (`instanceof Blob` fails across realms, so duck-type on
- * `arrayBuffer()`) and every ArrayBufferView the public `HeicInput` declares.
- */
-async function resolveInputBytes(input: HeicInput): Promise<Uint8Array> {
-  if (input instanceof Uint8Array) {
-    return input;
-  }
-  if (input instanceof ArrayBuffer) {
-    return new Uint8Array(input);
-  }
-  if (typeof Blob !== 'undefined' && input instanceof Blob) {
-    return new Uint8Array(await input.arrayBuffer());
-  }
-  // Cross-realm Blob/File: instanceof fails, so duck-type on arrayBuffer().
-  if (
-    input !== null &&
-    typeof input === 'object' &&
-    typeof (input as { arrayBuffer?: unknown }).arrayBuffer === 'function'
-  ) {
-    const arrayBuffer = await (input as Blob).arrayBuffer();
-    if (arrayBuffer instanceof ArrayBuffer) {
-      return new Uint8Array(arrayBuffer);
-    }
-  }
-  // Other ArrayBufferViews (DataView, Uint16Array, SharedArrayBuffer-backed).
-  if (ArrayBuffer.isView(input)) {
-    const view = input as ArrayBufferView;
-    return new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
-  }
-  throw new HeicConverterError(
-    'invalid_input',
-    Messages.UnsupportedInputType(Object.prototype.toString.call(input))
-  );
 }
 
 /**

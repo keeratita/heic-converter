@@ -1,0 +1,822 @@
+import { describe, it, expect, vi } from 'vitest';
+import { existsSync, readFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { isHeic, getHeicInfo } from '../../src/inspect';
+import type { HeicInfo } from '../../src/inspect';
+import { HeicConverterError } from '../../src/errors';
+import { buildMutations } from '../../build-scripts/wasm-golden-table.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const FIXTURE_DIR = path.join(__dirname, '../fixtures');
+const WASM_PATH = path.resolve(__dirname, '../../dist/heic-decoder.wasm');
+const hasWasm = existsSync(WASM_PATH);
+const isCI = typeof process !== 'undefined' && !!process.env.CI;
+
+const readFixture = (name: string): Uint8Array<ArrayBuffer> =>
+  new Uint8Array(readFileSync(path.join(FIXTURE_DIR, name)));
+
+// --- container builders (synthetic ISO-BMFF bytes for hostile-case tests) ---
+
+const concat = (...parts: Uint8Array[]): Uint8Array => {
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let o = 0;
+  for (const p of parts) {
+    out.set(p, o);
+    o += p.length;
+  }
+  return out;
+};
+const u16b = (v: number): Uint8Array => new Uint8Array([(v >> 8) & 0xff, v & 0xff]);
+const u32b = (v: number): Uint8Array =>
+  new Uint8Array([(v >>> 24) & 0xff, (v >>> 16) & 0xff, (v >>> 8) & 0xff, v & 0xff]);
+const ascii = (s: string): Uint8Array => Uint8Array.from(s, (c) => c.charCodeAt(0));
+const box = (type: string, payload: Uint8Array): Uint8Array =>
+  concat(u32b(8 + payload.length), ascii(type), payload);
+const fullBox = (type: string, version: number, payload: Uint8Array): Uint8Array =>
+  box(type, concat(new Uint8Array([version, 0, 0, 0]), payload));
+const ftypBox = (major: string, compat: string[]): Uint8Array =>
+  box('ftyp', concat(ascii(major), ...compat.map(ascii)));
+const ispeBox = (w: number, h: number): Uint8Array => fullBox('ispe', 0, concat(u32b(w), u32b(h)));
+const pitmBox = (id: number, version = 0): Uint8Array =>
+  fullBox('pitm', version, version >= 1 ? u32b(id) : u16b(id));
+const infeBox = (id: number, format: string, version = 2): Uint8Array =>
+  fullBox(
+    'infe',
+    version,
+    version >= 3
+      ? concat(u32b(id), u16b(0), ascii(format), new Uint8Array([0]))
+      : concat(u16b(id), u16b(0), ascii(format), new Uint8Array([0]))
+  );
+const iinfBox = (
+  items: Array<{ id: number; format: string; infeVersion?: number }>,
+  version = 0
+): Uint8Array =>
+  fullBox(
+    'iinf',
+    version,
+    concat(version > 0 ? u32b(items.length) : u16b(items.length), ...items.map((it) => infeBox(it.id, it.format, it.infeVersion ?? 2)))
+  );
+const ipmaBox = (
+  entries: Array<{ id: number; props: number[] }>,
+  version?: number,
+  trailing?: Uint8Array
+): Uint8Array => {
+  // Real files switch to 32-bit ids past u16; mirror that so the builder's
+  // version byte matches what a producer would have written.
+  const v = version ?? (entries.some((e) => e.id > 0xffff) ? 1 : 0);
+  return fullBox(
+    'ipma',
+    v,
+    concat(
+      u32b(entries.length),
+      ...entries.map((e) =>
+        concat(v >= 1 ? u32b(e.id) : u16b(e.id), new Uint8Array([e.props.length]), new Uint8Array(e.props))
+      ),
+      ...(trailing ? [trailing] : [])
+    )
+  );
+};
+const irefBox = (entries: Array<{ type: string; from: number; tos: number[] }>, version = 0): Uint8Array => {
+  const idSize = version === 0 ? 2 : 4;
+  return fullBox(
+    'iref',
+    version,
+    concat(
+      ...entries.map((e) => {
+        const size = 8 + idSize + 2 + e.tos.length * idSize;
+        return concat(
+          u32b(size),
+          ascii(e.type),
+          idSize === 4 ? u32b(e.from) : u16b(e.from),
+          u16b(e.tos.length),
+          ...e.tos.map((t) => (idSize === 4 ? u32b(t) : u16b(t)))
+        );
+      })
+    )
+  );
+};
+const metaBox = (children: Uint8Array[]): Uint8Array => fullBox('meta', 0, concat(...children));
+
+interface Spec {
+  major?: string;
+  compat?: string[];
+  pitm?: number | null;
+  iinfVersion?: number;
+  items?: Array<{ id: number; format: string; infeVersion?: number }>;
+  props?: Uint8Array[];
+  ipmaVersion?: number;
+  assoc?: Array<{ id: number; props: number[] }>;
+  ipmaTrailing?: Uint8Array;
+  /** An unknown sibling inside `iprp` — walkers must skip it, not choke. */
+  iprpExtra?: Uint8Array;
+  refs?: Array<{ type: string; from: number; tos: number[] }>;
+  irefVersion?: number;
+  tail?: Uint8Array;
+  noMeta?: boolean;
+}
+
+const container = (spec: Spec = {}): Uint8Array => {
+  const parts: Uint8Array[] = [ftypBox(spec.major ?? 'heic', spec.compat ?? ['mif1'])];
+  if (!spec.noMeta) {
+    const children: Uint8Array[] = [];
+    if (spec.pitm !== null) {
+      const id = spec.pitm ?? 1;
+      children.push(pitmBox(id, id > 0xffff ? 1 : 0));
+    }
+    if (spec.items) children.push(iinfBox(spec.items, spec.iinfVersion ?? 0));
+    if (spec.props || spec.assoc || spec.iprpExtra) {
+      children.push(
+        box(
+          'iprp',
+          concat(
+            box('ipco', concat(...(spec.props ?? []))),
+            ...(spec.assoc ? [ipmaBox(spec.assoc, spec.ipmaVersion ?? 0, spec.ipmaTrailing)] : []),
+            ...(spec.iprpExtra ? [spec.iprpExtra] : [])
+          )
+        )
+      );
+    }
+    if (spec.refs) children.push(irefBox(spec.refs, spec.irefVersion ?? 0));
+    parts.push(metaBox(children));
+  }
+  if (spec.tail) parts.push(spec.tail);
+  return concat(...parts);
+};
+
+const HAPPY = (): Spec => ({
+  pitm: 1,
+  items: [{ id: 1, format: 'hvc1' }],
+  props: [ispeBox(100, 50)],
+  assoc: [{ id: 1, props: [1] }],
+});
+
+/** `Exif\0\0` + a one-entry IFD carrying (or omitting) tag 274. */
+const exifBlob = (
+  tag274: number | null,
+  endian: 'MM' | 'II' = 'MM',
+  tagType = 3
+): Uint8Array => {
+  const le = endian === 'II';
+  const w16 = (v: number): Uint8Array =>
+    new Uint8Array(le ? [v & 0xff, (v >> 8) & 0xff] : [(v >> 8) & 0xff, v & 0xff]);
+  const w32 = (v: number): Uint8Array =>
+    new Uint8Array(
+      le
+        ? [v & 0xff, (v >> 8) & 0xff, (v >> 16) & 0xff, (v >>> 24) & 0xff]
+        : [(v >>> 24) & 0xff, (v >>> 16) & 0xff, (v >>> 8) & 0xff, v & 0xff]
+    );
+  // Layout: sig(6) + TIFF magic(2) + 42(2) + IFD0 offset(4) + count(2) + entry(12) + next(4).
+  // SHORT values carry 2 pad bytes; LONG values fill the field directly.
+  const value = tag274 === null ? (tagType === 4 ? w32(0) : concat(w16(0), new Uint8Array([0, 0]))) : tagType === 4 ? w32(tag274) : concat(w16(tag274), new Uint8Array([0, 0]));
+  return concat(
+    ascii('Exif'),
+    new Uint8Array([0, 0]),
+    ascii(endian),
+    w16(42),
+    w32(8),
+    w16(1),
+    w16(tag274 === null ? 282 : 274),
+    w16(tagType),
+    w32(1),
+    value,
+    w32(0)
+  );
+};
+
+const findSeq = (b: Uint8Array, seq: Uint8Array): number => {
+  for (let i = 0; i + seq.length <= b.length; i++) {
+    let hit = true;
+    for (let j = 0; j < seq.length; j++) {
+      if (b[i + j] !== seq[j]) {
+        hit = false;
+        break;
+      }
+    }
+    if (hit) return i;
+  }
+  return -1;
+};
+
+const isInfoShape = (v: unknown): boolean => {
+  if (v === null) return true;
+  const i = v as HeicInfo;
+  return (
+    typeof i.width === 'number' &&
+    i.width > 0 &&
+    typeof i.height === 'number' &&
+    i.height > 0 &&
+    typeof i.hasTransform === 'boolean' &&
+    typeof i.imageCount === 'number' &&
+    i.imageCount >= 0 &&
+    typeof i.brand === 'string' &&
+    (i.orientation === undefined || (i.orientation >= 2 && i.orientation <= 8))
+  );
+};
+
+// --- isHeic ---
+
+describe('isHeic brand verdicts', () => {
+  it('accepts HEIF-family brands', async () => {
+    for (const major of ['heic', 'heix', 'hevc', 'heim', 'heis', 'heit', 'hevm', 'hevs', 'mif1', 'msf1', 'miaf']) {
+      expect(await isHeic(container({ major, compat: [] })), major).toBe(true);
+    }
+    // compat-brand only (major is the generic MIAF brand in the wild)
+    expect(await isHeic(ftypBox('jpg ', []) )).toBe(false);
+    expect(await isHeic(container({ major: 'mif1', compat: ['heic'] }))).toBe(true);
+  });
+
+  it('rejects AVIF containers even when they list mif1', async () => {
+    expect(await isHeic(container({ major: 'avif', compat: ['mif1', 'heic'] }))).toBe(false);
+    expect(await isHeic(container({ major: 'avis', compat: ['mif1'] }))).toBe(false);
+    // a HEIF brand in compat cannot rescue an avif major
+    expect(await isHeic(container({ major: 'heic', compat: ['avif'] }))).toBe(false);
+  });
+
+  it('rejects non-HEIF content without throwing', async () => {
+    expect(await isHeic(new Uint8Array(0))).toBe(false);
+    expect(await isHeic(new Uint8Array(3))).toBe(false);
+    expect(await isHeic(new Uint8Array(11))).toBe(false);
+    expect(await isHeic(ascii('AAAAAAAABBBB'))).toBe(false); // type is not ftyp
+    expect(await isHeic(box('qt  ', new Uint8Array(4)))).toBe(false);
+    // declared size past the buffer still yields a verdict from visible brands
+    const truncated = container({ major: 'heic', compat: ['mif1'] });
+    expect(await isHeic(truncated.subarray(0, 16))).toBe(true);
+  });
+
+  it('throws invalid_input for unsupported input types only', async () => {
+    await expect(isHeic(null as unknown as Blob)).rejects.toThrow(HeicConverterError);
+    await expect(isHeic(42 as unknown as Blob)).rejects.toMatchObject({ code: 'invalid_input' });
+  });
+});
+
+describe('isHeic input shapes', () => {
+  it('accepts every HeicInput form', async () => {
+    const bytes = readFixture('example.heic');
+    expect(await isHeic(bytes)).toBe(true);
+    expect(await isHeic(bytes.buffer.slice(0) as ArrayBuffer)).toBe(true);
+    expect(await isHeic(new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength))).toBe(true);
+    expect(await isHeic(new Blob([bytes]))).toBe(true);
+  });
+});
+
+// --- getHeicInfo verdict contract ---
+
+describe('getHeicInfo verdict contract', () => {
+  it('throws invalid_input naming the detected brand for non-HEIC input', async () => {
+    await expect(getHeicInfo(container({ major: 'qt  ', compat: [] }))).rejects.toMatchObject({
+      code: 'invalid_input',
+    });
+    await expect(getHeicInfo(ascii('not a heic at all!!!!'))).rejects.toThrow(/none/);
+  });
+
+  it('returns null for HEIC-branded but structurally broken containers', async () => {
+    expect(await getHeicInfo(container({ noMeta: true, tail: ascii('junkjunk') }))).toBeNull();
+    expect(await getHeicInfo(container({ ...HAPPY(), noMeta: false, props: [], items: [{ id: 1, format: 'Exif' }], pitm: null }))).toBeNull();
+  });
+});
+
+// --- committed fixtures ---
+
+describe('committed fixtures', () => {
+  it('peeks example.heic (two photos, mif1 major brand)', async () => {
+    expect(await getHeicInfo(readFixture('example.heic'))).toEqual({
+      width: 1280,
+      height: 854,
+      hasTransform: false,
+      imageCount: 2,
+      brand: 'mif1',
+    });
+  });
+
+  it('peeks the color fixtures', async () => {
+    for (const name of ['colors-no-alpha.heic', 'colors-with-alpha.heic']) {
+      expect(await getHeicInfo(readFixture(name)), name).toEqual({
+        width: 64,
+        height: 64,
+        hasTransform: false,
+        imageCount: 1,
+        brand: 'heic',
+      });
+    }
+  });
+
+  it('peeks exif-orientation-6.heic with the pending orientation', async () => {
+    expect(await getHeicInfo(readFixture('exif-orientation-6.heic'))).toEqual({
+      width: 1600,
+      height: 1200,
+      orientation: 6,
+      hasTransform: false,
+      imageCount: 1,
+      brand: 'heic',
+    });
+  });
+
+  it('peeks irot-orientation-6.heic with the transform present and orientation withheld', async () => {
+    expect(await getHeicInfo(readFixture('irot-orientation-6.heic'))).toEqual({
+      width: 1600,
+      height: 1200,
+      hasTransform: true,
+      imageCount: 1,
+      brand: 'heic',
+    });
+  });
+
+  it('peeks the real iPhone 17 Pro Max capture', async () => {
+    const info = await getHeicInfo(readFixture('iphone17-pro-max-udr.heic'));
+    expect(info).toEqual({
+      width: 5712,
+      height: 4284,
+      hasTransform: true,
+      imageCount: 1,
+      brand: 'heic',
+    });
+    // The container carries irot at rotation 0 (Apple writes it after
+    // straighten edits) and EXIF 274 = 1; both policies withhold orientation.
+    expect(info?.orientation).toBeUndefined();
+  });
+});
+// --- synthetic containers: structure, fallbacks, malformed cases ---
+
+describe('synthetic container parsing', () => {
+  it('reads the happy path', async () => {
+    expect(await getHeicInfo(container(HAPPY()))).toEqual({
+      width: 100,
+      height: 50,
+      hasTransform: false,
+      imageCount: 1,
+      brand: 'heic',
+    });
+  });
+
+  it('falls back to the first image item when pitm is absent', async () => {
+    const spec: Spec = {
+      pitm: null,
+      items: [
+        { id: 5, format: 'Exif' },
+        { id: 7, format: 'hvc1' },
+      ],
+      props: [ispeBox(320, 240)],
+      // no ipma: the single-ispe fallback carries the dims
+    };
+    expect(await getHeicInfo(container(spec))).toMatchObject({ width: 320, height: 240, imageCount: 1 });
+  });
+
+  it('returns null when pitm names a nonexistent item', async () => {
+    expect(await getHeicInfo(container({ ...HAPPY(), pitm: 99 }))).toBeNull();
+  });
+
+  it('returns null when no pitm and no image-format items', async () => {
+    expect(
+      await getHeicInfo(container({ pitm: null, items: [{ id: 1, format: 'Exif' }], props: [ispeBox(8, 8)] }))
+    ).toBeNull();
+  });
+
+  it('tolerates a missing ipma only when the ipco holds a single ispe', async () => {
+    const single = container({ pitm: 1, items: [{ id: 1, format: 'hvc1' }], props: [ispeBox(64, 32)] });
+    expect(await getHeicInfo(single)).toMatchObject({ width: 64, height: 32 });
+    const two = container({
+      pitm: 1,
+      items: [{ id: 1, format: 'hvc1' }],
+      props: [ispeBox(64, 32), ispeBox(16, 16)],
+    });
+    expect(await getHeicInfo(two)).toBeNull();
+  });
+
+  it('rejects zero extents', async () => {
+    expect(await getHeicInfo(container({ ...HAPPY(), props: [ispeBox(0, 0)] }))).toBeNull();
+    // either axis alone trips the guard
+    expect(await getHeicInfo(container({ ...HAPPY(), props: [ispeBox(0, 8)] }))).toBeNull();
+    expect(await getHeicInfo(container({ ...HAPPY(), props: [ispeBox(8, 0)] }))).toBeNull();
+  });
+
+  it('resolves dims through ipma even when the association lists non-ispe properties', async () => {
+    // prop 1 = ispe, prop 2 = an "other" property the primary also carries
+    const spec: Spec = { ...HAPPY(), props: [ispeBox(100, 50), box('pixi', new Uint8Array([3, 8, 8, 8]))], assoc: [{ id: 1, props: [2, 1] }] };
+    expect(await getHeicInfo(container(spec))).toMatchObject({ width: 100, height: 50 });
+  });
+
+  it('returns null when the association names no ispe (or an out-of-range index)', async () => {
+    const otherOnly = container({ ...HAPPY(), props: [box('pixi', new Uint8Array([3, 8, 8, 8]))], assoc: [{ id: 1, props: [1] }] });
+    expect(await getHeicInfo(otherOnly)).toBeNull();
+    const outOfRange = container({ ...HAPPY(), assoc: [{ id: 1, props: [99] }] });
+    expect(await getHeicInfo(outOfRange)).toBeNull();
+  });
+
+  it('parses ipma version 1 (32-bit item ids) and merges duplicate entries', async () => {
+    const spec: Spec = { ...HAPPY(), ipmaVersion: 1, assoc: [{ id: 1, props: [1] }, { id: 1, props: [1] }] };
+    expect(await getHeicInfo(container(spec))).toMatchObject({ width: 100, height: 50 });
+  });
+
+  it('rejects ipma trailing bytes', async () => {
+    expect(await getHeicInfo(container({ ...HAPPY(), ipmaTrailing: ascii('pad') }))).toBeNull();
+  });
+
+  it('skips unknown iprp siblings', async () => {
+    const spec = { ...HAPPY(), iprpExtra: box('uuid', new Uint8Array([1, 2, 3, 4])) };
+    expect(await getHeicInfo(container(spec))).toMatchObject({ width: 100, height: 50 });
+  });
+
+  it('parses iinf version 2 (u32 entry count) and infe version 3 (u32 ids)', async () => {
+    const spec: Spec = {
+      iinfVersion: 2,
+      pitm: 70000,
+      items: [{ id: 70000, format: 'hvc1', infeVersion: 3 }],
+      props: [ispeBox(16, 9)],
+      assoc: [{ id: 70000, props: [1] }],
+    };
+    expect(await getHeicInfo(container(spec))).toMatchObject({ width: 16, height: 9, imageCount: 1 });
+  });
+
+  it('rejects duplicate item ids and truncated infe entries', async () => {
+    const dup = container({
+      pitm: 1,
+      items: [
+        { id: 1, format: 'hvc1' },
+        { id: 1, format: 'grid' },
+      ],
+      props: [ispeBox(8, 8)],
+      assoc: [{ id: 1, props: [1] }],
+    });
+    expect(await getHeicInfo(dup)).toBeNull();
+    const short = container(HAPPY());
+    // truncate the last infe payload mid-header: the infe bounds guard trips
+    const cut = short.subarray(0, short.length - 6);
+    expect(await getHeicInfo(cut)).toBeNull();
+  });
+});
+
+describe('iref exclusion semantics', () => {
+  const tiled = (refs: Spec['refs']): Spec => ({
+    ...HAPPY(),
+    items: [
+      { id: 1, format: 'grid' },
+      { id: 2, format: 'hvc1' },
+      { id: 3, format: 'hvc1' },
+    ],
+    props: [ispeBox(100, 50)],
+    assoc: [{ id: 1, props: [1] }],
+    refs,
+  });
+
+  it('excludes dimg tiles only when the referencing item is an image', async () => {
+    // grid 1 derives from tiles 2,3 → both excluded, imageCount 1
+    expect(await getHeicInfo(container(tiled([{ type: 'dimg', from: 1, tos: [2, 3] }])))).toMatchObject({ imageCount: 1 });
+    // a tmap gain map also derives from the grid via dimg — that reference must
+    // NOT exclude the photo itself (the from-side is not an image item)
+    const gainMap: Spec = {
+      ...tiled([{ type: 'dimg', from: 1, tos: [2, 3] }, { type: 'dimg', from: 4, tos: [1] }]),
+      items: [...(tiled([]).items ?? []), { id: 4, format: 'tmap' }],
+    };
+    expect(await getHeicInfo(container(gainMap))).toMatchObject({ imageCount: 1 });
+  });
+
+  it('excludes auxl and thmb sources (the from side)', async () => {
+    expect(await getHeicInfo(container(tiled([{ type: 'auxl', from: 2, tos: [1] }])))).toMatchObject({ imageCount: 2 });
+    expect(await getHeicInfo(container(tiled([{ type: 'thmb', from: 3, tos: [1] }])))).toMatchObject({ imageCount: 2 });
+  });
+
+  it('parses iref version 1 (32-bit ids)', async () => {
+    const spec = { ...tiled([{ type: 'dimg', from: 1, tos: [2, 3] }]), irefVersion: 1 };
+    expect(await getHeicInfo(container(spec))).toMatchObject({ imageCount: 1 });
+  });
+
+  it('tolerates a dimg reference from an item id iinf never declared', async () => {
+    // the `from` side is unknown → the ?? fallback treats it as non-image →
+    // no exclusion fires and the photo still counts
+    const spec = { ...HAPPY(), refs: [{ type: 'dimg', from: 99, tos: [1] }] };
+    expect(await getHeicInfo(container(spec))).toMatchObject({ imageCount: 1 });
+  });
+
+  it('rejects malformed iref entries', async () => {
+    expect(await getHeicInfo(container(tiled([{ type: 'dimg', from: 1, tos: [] }])))).toBeNull(); // zero references
+    const mismatch = container(tiled([{ type: 'dimg', from: 1, tos: [2] }]));
+    // corrupt the entry's reference count: the declared size no longer matches
+    // the payload arithmetic (entry layout: [size][type][from][count][tos…])
+    const dimgOff = findSeq(mismatch, ascii('dimg'));
+    expect(dimgOff).toBeGreaterThan(-1);
+    mismatch[dimgOff + 6] = 0;
+    mismatch[dimgOff + 7] = 5;
+    expect(await getHeicInfo(mismatch)).toBeNull();
+    // truncate mid-entry
+    const cut = container(tiled([{ type: 'dimg', from: 1, tos: [2, 3] }])).subarray(0, -4);
+    expect(await getHeicInfo(cut)).toBeNull();
+  });
+});
+
+describe('orientation scanning', () => {
+  const withTail = (tail: Uint8Array): Spec => ({ ...HAPPY(), tail });
+
+  it('reads tag 274 from big- and little-endian TIFF payloads', async () => {
+    expect(await getHeicInfo(container(withTail(exifBlob(6, 'MM'))))).toMatchObject({ orientation: 6 });
+    expect(await getHeicInfo(container(withTail(exifBlob(3, 'II'))))).toMatchObject({ orientation: 3 });
+  });
+
+  it('withholds orientation 1, out-of-range values, and missing tags', async () => {
+    expect((await getHeicInfo(container(withTail(exifBlob(1)))))?.orientation).toBeUndefined();
+    expect((await getHeicInfo(container(withTail(exifBlob(9)))))?.orientation).toBeUndefined();
+    expect((await getHeicInfo(container(withTail(exifBlob(null)))))?.orientation).toBeUndefined();
+  });
+
+  it('withholds orientation when a transform fourcc is present anywhere', async () => {
+    const irot = box('irot', new Uint8Array([0]));
+    const imir = box('imir', new Uint8Array([0]));
+    const a = await getHeicInfo(container(withTail(concat(exifBlob(6), irot))));
+    expect(a).toMatchObject({ hasTransform: true });
+    expect(a?.orientation).toBeUndefined();
+    const b = await getHeicInfo(container(withTail(concat(exifBlob(6), imir))));
+    expect(b?.hasTransform).toBe(true);
+    expect(b?.orientation).toBeUndefined();
+  });
+
+  it('reads LONG-typed orientation tags and refuses other types', async () => {
+    // type 4 (LONG) carries the value in the 4-byte field
+    expect(await getHeicInfo(container(withTail(exifBlob(6, 'MM', 4))))).toMatchObject({ orientation: 6 });
+    // the LONG range guard applies exactly like the SHORT one
+    expect((await getHeicInfo(container(withTail(exifBlob(1, 'MM', 4)))))?.orientation).toBeUndefined();
+    // a type the reader does not interpret (ASCII) is refused, not guessed
+    expect((await getHeicInfo(container(withTail(exifBlob(6, 'MM', 2)))))?.orientation).toBeUndefined();
+  });
+
+  it('survives malformed TIFF structures without throwing', async () => {
+    // signature exactly at the buffer end: the TIFF header does not fit
+    const edge = concat(container(HAPPY()), ascii('Exif'), new Uint8Array([0, 0, 0x4d, 0x4d, 0, 0x2a]));
+    expect((await getHeicInfo(edge))?.orientation).toBeUndefined();
+    // exifBlob layout: IFD0 pointer at bytes 10–13, entry count at 14–15
+    const badIfd = exifBlob(6);
+    badIfd[10] = 0xff;
+    badIfd[11] = 0xff;
+    badIfd[12] = 0xff;
+    badIfd[13] = 0xff;
+    expect((await getHeicInfo(container(withTail(badIfd))))?.orientation).toBeUndefined();
+    const zeroIfd = exifBlob(6);
+    zeroIfd[14] = 0;
+    zeroIfd[15] = 0;
+    expect((await getHeicInfo(container(withTail(zeroIfd))))?.orientation).toBeUndefined();
+    const fatIfd = exifBlob(6);
+    fatIfd[14] = 0;
+    fatIfd[15] = 65; // above the 64-entry sanity ceiling
+    expect((await getHeicInfo(container(withTail(fatIfd))))?.orientation).toBeUndefined();
+    const shortIfd = exifBlob(6).subarray(0, 20); // entry truncated mid-field
+    expect((await getHeicInfo(container(withTail(shortIfd))))?.orientation).toBeUndefined();
+  });
+});
+
+describe('hostile box geometry', () => {
+  const insertAt = (base: Uint8Array, pos: number, insert: Uint8Array): Uint8Array =>
+    concat(base.subarray(0, pos), insert, base.subarray(pos));
+  // The builder's ftyp (major + one compat brand) is exactly 16 bytes, so a
+  // box inserted at 16 sits between ftyp and meta — inside the top-level walk.
+  const FTYPT_END = 16;
+
+  it('accepts largesize boxes and rejects impossible ones', async () => {
+    const inner = ascii('payload!!!');
+    const good = concat(u32b(1), u32b(0), u32b(16 + inner.length), ascii('free'), inner);
+    expect(await getHeicInfo(insertAt(container(HAPPY()), FTYPT_END, good))).toMatchObject({ width: 100 });
+    // high word set: beyond 4 GiB, out of scope — the top-level walk aborts
+    const hi = Uint8Array.from(good);
+    hi[4] = 1;
+    expect(await getHeicInfo(insertAt(container(HAPPY()), FTYPT_END, hi))).toBeNull();
+  });
+
+  it('rejects boxes with impossible sizes', async () => {
+    const tiny = container(HAPPY());
+    // corrupt the ftyp size below the minimum: no verdict is possible
+    tiny[3] = 4;
+    await expect(getHeicInfo(tiny)).rejects.toMatchObject({ code: 'invalid_input' });
+    // a top-level box claiming a size past the buffer aborts the meta walk
+    const past = insertAt(container(HAPPY()), FTYPT_END, u32b(0xffffffff));
+    expect(await getHeicInfo(past)).toBeNull();
+  });
+
+  it('handles zero-size extents in both ftyp and the box walk', async () => {
+    // zero-size ftyp: ISO "runs to the end of the scope" — verdict from visible brands
+    const zeroFtyp = concat(u32b(0), ascii('ftyp'), ascii('heic'), ascii('mif1'));
+    expect(await isHeic(zeroFtyp)).toBe(true);
+    expect((await getHeicInfo(zeroFtyp))).toBeNull(); // branded but no meta at all
+    // zero-size box inside the top-level walk swallows the rest: meta never found
+    const swallowed = insertAt(container(HAPPY()), FTYPT_END, concat(u32b(0), ascii('free')));
+    expect(await getHeicInfo(swallowed)).toBeNull();
+  });
+
+  it('rejects a malformed box inside meta (walk aborts)', async () => {
+    // meta children start at 16 (ftyp) + 8 (meta header) + 4 (fullbox flags);
+    // the first child is the pitm box — give it an impossible size.
+    const c = container(HAPPY());
+    const firstChild = 16 + 8 + 4;
+    c[firstChild] = 0;
+    c[firstChild + 1] = 0;
+    c[firstChild + 2] = 0;
+    c[firstChild + 3] = 4; // size 4 < header
+    expect(await getHeicInfo(c)).toBeNull();
+  });
+});
+// --- corpus, fuzz, performance, and integration gates ---
+
+describe('mutation corpus verdicts', () => {
+  it('never throws an unexpected error across the 66 mutated inputs', async () => {
+    for (const [label, bytes] of buildMutations()) {
+      const heic = await isHeic(bytes);
+      expect(typeof heic, label).toBe('boolean');
+      if (heic) {
+        expect(isInfoShape(await getHeicInfo(bytes)), label).toBe(true);
+      } else {
+        await expect(getHeicInfo(bytes), label).rejects.toMatchObject({ code: 'invalid_input' });
+      }
+    }
+  });
+});
+
+describe('hostile byte fuzz', () => {
+  it('survives 200 pinned-seed bit flips of the iPhone fixture prefix', async () => {
+    const fixture = readFixture('iphone17-pro-max-udr.heic');
+    const prefix = fixture.subarray(0, 262_144); // ftyp + meta + part of mdat
+    let seed = 0xc0ffee;
+    const rnd = (n: number): number => {
+      seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+      return seed % n;
+    };
+    for (let i = 0; i < 200; i++) {
+      const copy = Uint8Array.from(prefix);
+      const flips = 1 + rnd(3);
+      for (let f = 0; f < flips; f++) copy[rnd(copy.length)] ^= 1 << rnd(8);
+      const heic = await isHeic(copy);
+      expect(typeof heic, `seed ${i}`).toBe('boolean');
+      if (heic) {
+        expect(isInfoShape(await getHeicInfo(copy)), `seed ${i}`).toBe(true);
+      } else {
+        await expect(getHeicInfo(copy), `seed ${i}`).rejects.toMatchObject({ code: 'invalid_input' });
+      }
+    }
+  });
+});
+
+describe('peek performance', () => {
+  it('peeks the 3 MB iPhone fixture well inside the 50 ms budget', async () => {
+    const bytes = readFixture('iphone17-pro-max-udr.heic');
+    const t0 = performance.now();
+    await isHeic(bytes);
+    const t1 = performance.now();
+    await getHeicInfo(bytes);
+    const t2 = performance.now();
+    expect(t1 - t0).toBeLessThan(50);
+    expect(t2 - t1).toBeLessThan(50);
+  });
+});
+
+const glueState = vi.hoisted(() => ({ loads: 0 }));
+vi.mock('../../src/wasm/wrapper/heic-decoder.js', async (importOriginal) => {
+  glueState.loads++;
+  return importOriginal();
+});
+
+describe('entry integration', () => {
+  it('re-exports the inspect APIs from the entry point', async () => {
+    const entry = await import('../../src/index');
+    expect(typeof entry.isHeic).toBe('function');
+    expect(typeof entry.getHeicInfo).toBe('function');
+  });
+
+  it('never boots the WASM glue while peeking', async () => {
+    // Delta assertion: the parity suite below legitimately loads the glue, so
+    // the gate is "peeks do not ADD a load", in either execution order.
+    const before = glueState.loads;
+    const bytes = readFixture('iphone17-pro-max-udr.heic');
+    await isHeic(bytes);
+    await getHeicInfo(bytes);
+    expect(glueState.loads).toBe(before);
+  });
+});
+
+describe('truncated and malformed child boxes', () => {
+  // Each case places one malformed box where the walker reads it; the brand
+  // verdict still passes, so every expectation is the walker's own fail-safe.
+  const withChild = (child: Uint8Array): Uint8Array =>
+    concat(ftypBox('heic', ['mif1']), metaBox([child]));
+
+  it('refuses every truncated header shape without throwing', async () => {
+    const cases: Array<[string, Uint8Array]> = [
+      [
+        'fewer than 8 bytes left in the top-level walk',
+        container(HAPPY()).subarray(0, 20),
+      ],
+      ['empty pitm', withChild(box('pitm', new Uint8Array(0)))],
+      [
+        'pitm v1 with a truncated item id',
+        withChild(box('pitm', new Uint8Array([1, 0, 0, 0]))),
+      ],
+      ['empty iinf', withChild(box('iinf', new Uint8Array(0)))],
+      [
+        'iinf with a truncated entry count',
+        withChild(box('iinf', new Uint8Array([0, 0, 0, 0, 2]))),
+      ],
+      [
+        'empty infe',
+        withChild(fullBox('iinf', 0, concat(u16b(1), box('infe', new Uint8Array(0))))),
+      ],
+      [
+        'truncated infe v3',
+        withChild(
+          fullBox('iinf', 0, concat(u16b(1), fullBox('infe', 3, new Uint8Array([0, 0]))))
+        ),
+      ],
+      [
+        'truncated infe v2',
+        withChild(
+          fullBox('iinf', 0, concat(u16b(1), fullBox('infe', 2, new Uint8Array([0, 0]))))
+        ),
+      ],
+      [
+        'truncated ispe',
+        container({
+          ...HAPPY(),
+          props: [box('ispe', new Uint8Array([0, 0, 0, 0, 0, 0]))],
+          assoc: [{ id: 1, props: [1] }],
+        }),
+      ],
+      [
+        'truncated ipma',
+        withChild(
+          box('iprp', concat(box('ipco', ispeBox(8, 8)), box('ipma', new Uint8Array([0, 0, 0, 0]))))
+        ),
+      ],
+      ['empty iref', withChild(box('iref', new Uint8Array(0)))],
+      [
+        'iref tail shorter than one entry',
+        withChild(box('iref', concat(u32b(20), ascii('dimg'), u16b(1)))),
+      ],
+      [
+        'iref entry smaller than the minimum size',
+        withChild(
+          box(
+            'iref',
+            concat(u32b(8), ascii('dimg'), u16b(1), u16b(1), u16b(2), u16b(0))
+          )
+        ),
+      ],
+      [
+        'iref entry claiming more than the box holds',
+        withChild(
+          box(
+            'iref',
+            concat(u32b(20), ascii('dimg'), u16b(1), u16b(1), u16b(2), u16b(0))
+          )
+        ),
+      ],
+    ];
+    for (const [label, bytes] of cases) {
+      expect(await getHeicInfo(bytes), label).toBeNull();
+    }
+  });
+});
+
+describe('walker chunk load failure', () => {
+  it('maps a failed inspect-walker fetch to inspect_load_failed', async () => {
+    // Fresh registry + a factory that throws: the dynamic import inside
+    // getHeicInfo rejects the way a 404/CSP-blocked chunk would.
+    vi.resetModules();
+    vi.doMock('../../src/inspect-walker', () => {
+      throw new Error('simulated chunk 404');
+    });
+    try {
+      const { getHeicInfo: freshGetHeicInfo } = await import('../../src/inspect');
+      await expect(freshGetHeicInfo(readFixture('example.heic'))).rejects.toMatchObject({
+        code: 'inspect_load_failed',
+      });
+    } finally {
+      vi.doUnmock('../../src/inspect-walker');
+      vi.resetModules();
+    }
+  });
+});
+
+describe.skipIf(!hasWasm && !isCI)('peek/decode parity against the real WASM', () => {
+  const FIXTURES = [
+    'example.heic',
+    'colors-no-alpha.heic',
+    'colors-with-alpha.heic',
+    'exif-orientation-6.heic',
+    'irot-orientation-6.heic',
+    'iphone17-pro-max-udr.heic',
+  ];
+
+  it.each(FIXTURES)('%s: peek bounds the decode and agrees on orientation', async (name) => {
+    const { LibheifDecoder } = await import('../../src/index');
+    // The glue resolves the binary relative to src/ when imported from source;
+    // the integration suite's pattern — hand it the dist binary explicitly.
+    const decoder = new LibheifDecoder({ wasmBinary: readFileSync(WASM_PATH).buffer as ArrayBuffer });
+    await decoder.initialize();
+    try {
+      const decoded = await decoder.decode(readFixture(name));
+      const info = await getHeicInfo(readFixture(name));
+      expect(info, name).not.toBeNull();
+      const peek = [info!.width, info!.height].sort((a, b) => a - b);
+      const real = [decoded.width, decoded.height].sort((a, b) => a - b);
+      expect(real[0]).toBeLessThanOrEqual(peek[0]);
+      expect(real[1]).toBeLessThanOrEqual(peek[1]);
+      expect(info!.orientation, name).toBe(decoded.orientation);
+    } finally {
+      decoder.free();
+    }
+  });
+});

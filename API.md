@@ -11,6 +11,8 @@ For installation, bundler/CDN setup, CSP headers, and task-oriented walkthroughs
   - [`convertHeicInWorker`](#convertheicinworkerinput-options)
   - [`convertManyInWorker`](#convertmanyinworkerinputs-options)
   - [`freeSharedDecoder`](#freeshareddecoder)
+  - [`isHeic`](#isheicinput)
+  - [`getHeicInfo`](#getheicinfoinput)
 - [Shared options](#shared-options)
 - [Types](#types)
 - [Decoders](#decoders)
@@ -31,6 +33,8 @@ import {
   convertHeicInWorker,
   convertManyInWorker,
   freeSharedDecoder,
+  isHeic,
+  getHeicInfo,
   LibheifDecoder,
   HeicConverterError,
   SUPPORTED_FORMATS,
@@ -42,6 +46,7 @@ import {
   type CropOptions,
   type DecodedImage,
   type HeicConverterErrorCode,
+  type HeicInfo,
   type HeicInput,
   type IHeicDecoder,
   type ImageFormat,
@@ -62,11 +67,14 @@ import {
 | Function | [`convertHeicInWorker`](#convertheicinworkerinput-options) | Convert one image in a Web Worker (browser-only) |
 | Function | [`convertManyInWorker`](#convertmanyinworkerinputs-options) | Convert a batch, one Web Worker per item (browser-only) |
 | Function | [`freeSharedDecoder`](#freeshareddecoder) | API-compatibility no-op |
+| Function | [`isHeic`](#isheicinput) | Magic-byte HEIC detection via the `ftyp` brand scan |
+| Function | [`getHeicInfo`](#getheicinfoinput) | Header-only peek: dimensions, orientation, brand — no WASM decoder |
 | Class | [`LibheifDecoder`](#libheifdecoder) | Default WASM decoder (`libheif` + `libde265`) |
 | Class | [`HeicConverterError`](#heicconvertererror) | The error type every failure is reported as |
 | Constant | [`SUPPORTED_FORMATS`](#supported_formats) | `readonly ImageFormat[]` accepted by `to` |
 | Constant | [`DEFAULT_QUALITY`](#default_quality) | `0.92`, used when `quality` is omitted |
 | Type | [`HeicInput`](#heicinput) | Accepted input forms |
+| Type | [`HeicInfo`](#heicinfo) | Shape [`getHeicInfo`](#getheicinfoinput) resolves to |
 | Type | [`ImageFormat`](#imageformat) | Output format union |
 | Type | [`OutputShape`](#outputshape) / [`ConvertResult`](#convertresult) | Result representation and its mapped type |
 | Type | [`ConvertOptions`](#convertoptions) / [`ConvertManyOptions`](#convertmanyoptions) | Option bags for the two in-process APIs |
@@ -240,6 +248,49 @@ function freeSharedDecoder(): void;
 
 Kept for **API compatibility only**; it is a no-op. Decoders are created and released per conversion, so there is no shared instance to free. Existing call sites are safe to leave in place.
 
+### `isHeic(input)`
+
+Detects whether an input is a HEIF-family image by magic bytes, without decoding it.
+
+```ts
+function isHeic(input: HeicInput): Promise<boolean>;
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `input` | [`HeicInput`](#heicinput) | The file to inspect — the same accepted forms as `convertHeic` |
+
+The verdict comes from the bytes: it parses the ISO-BMFF `ftyp` box — the major brand and the compatible-brands list — and returns `true` when a HEIF-family brand (`heic`, `heix`, `hevc`, `heim`, `heis`, `heit`, `hevm`, `hevs`, `mif1`, `msf1`, `miaf`) appears and no AVIF brand (`avif`, `avis`) appears anywhere. Renamed files and uploads whose `file.type` is empty work, because the extension and the MIME type are never trusted.
+
+Container content never throws: non-HEIC, truncated, and garbage bytes all resolve to `false` (a truncated file whose major brand is still visible reports `true` — it is a HEIC, just incomplete). The only rejection is `invalid_input` for an unsupported input **type** — the same contract as [`convertHeic`](#convertheicinput-options)'s input handling (`Blob` including `File`, `ArrayBuffer`, or `ArrayBufferView`).
+
+```ts
+if (!(await isHeic(file))) {
+  // show a friendly "not a HEIC" message instead of a decode failure
+}
+```
+
+### `getHeicInfo(input)`
+
+Reads the container header without decoding: never boots the WASM decoder. The first call lazy-loads a small inspection chunk (`dist/inspect-walker-*.mjs` — deploy `dist/` as a whole; a fetch failure rejects with `inspect_load_failed`), and every later peek is pure JavaScript over bytes already in memory.
+
+```ts
+function getHeicInfo(input: HeicInput): Promise<HeicInfo | null>;
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `input` | [`HeicInput`](#heicinput) | The file to inspect — the same accepted forms as `convertHeic` |
+
+Resolves a [`HeicInfo`](#heicinfo): the coded dimensions, the EXIF orientation under the library's policy, transform presence, the image count, and the `ftyp` brand. Throws `invalid_input` when the input is definitively not HEIC — the same brand verdict as [`isHeic`](#isheicinput) — or for an unsupported input type (shared resolver); returns `null`, never throws, when the container is HEIC-branded but malformed (fail-safe: a broken header is a property of the file, not a caller bug).
+
+```ts
+const info = await getHeicInfo(file); // null for a malformed header
+if (info === null) {
+  // HEIC-branded but unreadable — treat as unusable
+}
+```
+
 ---
 
 ## Shared options
@@ -308,6 +359,31 @@ type HeicInput = Blob | ArrayBuffer | ArrayBufferView;
 ```
 
 `File` is a `Blob`, so the union's first arm covers it. `ArrayBufferView` covers `Uint8Array`, `DataView`, and every other typed array (read as raw bytes via `byteOffset`/`byteLength`, including `SharedArrayBuffer`-backed views). At runtime the resolver also accepts cross-realm `Blob`/`File` objects (duck-typed via `arrayBuffer()`). A bare `SharedArrayBuffer` (not a view) and anything else reject with `invalid_input`.
+
+### `HeicInfo`
+
+```ts
+interface HeicInfo {
+  width: number;
+  height: number;
+  orientation?: number;
+  hasTransform: boolean;
+  imageCount: number;
+  brand: string;
+}
+```
+
+The shape [`getHeicInfo`](#getheicinfoinput) resolves to — header-only facts parsed from the container bytes, with no decoder involved.
+
+| Field | Notes |
+| --- | --- |
+| `width`, `height` | Coded extents (`ispe`) of the primary image item. An **upper bound** on the display dimensions `convertHeic` produces, modulo the orientation axis swap for EXIF orientations 5–8: clean-aperture crops and grid composition can only shrink or rearrange them, never grow them |
+| `orientation` | EXIF tag 274 semantics, reported only when in `2`–`8` and no `irot`/`imir` transform appears in the container (`1` and absent both mean upright — the decoder withholds `1` the same way, so the two agree by construction). Worst case is "not rotated", never double-rotated — the same suppression policy as [`DecodedImage.orientation`](#decodedimage) |
+| `hasTransform` | `true` when an `irot` or `imir` appears anywhere in the container — presence semantics matching the decoder's own container scan; an identity rotation counts |
+| `imageCount` | Top-level image items: `iinf` entries in an image format (`hvc1`, `avc1`, `av01`, `grid`) minus items referenced as `dimg` tiles by another image item (a `tmap` gain-map item deriving from the photo does not exclude it), minus `auxl` auxiliary sources (gain maps, masks — the referencing side), minus `thmb` thumbnails (the referencing side) |
+| `brand` | The `ftyp` major brand, a four-character string (e.g. `"heic"`) |
+
+Peek cost is pure JavaScript over the container bytes — a 3 MB real-world iPhone fixture peeks in milliseconds — which makes it the recommended pre-decode gate for large uploads: check the dimensions before paying decoder-boot cost.
 
 ### `ImageFormat`
 
@@ -605,6 +681,7 @@ Every failure the library raises is a `HeicConverterError` (`name` = `'HeicConve
 type HeicConverterErrorCode =
   | 'invalid_input' | 'invalid_quality' | 'invalid_resize' | 'invalid_format'
   | 'invalid_crop' | 'invalid_concurrency' | 'decoder_init_failed' | 'decode_failed'
+  | 'inspect_load_failed'
   | 'progress_callback_failed' | 'render_encode_failed' | 'unsupported_environment'
   | 'format_unsupported' | 'aborted' | 'worker_unsupported' | 'worker_load_failed'
   | 'worker_create_failed' | 'worker_post_failed' | 'worker_failed' | 'worker_timeout'
@@ -621,6 +698,7 @@ type HeicConverterErrorCode =
 | `invalid_concurrency` | all conversion APIs | `concurrency` (batch) or `maxConcurrentWorkers` (worker APIs) is not an integer between 1 and 64 |
 | `decoder_init_failed` | `convertHeic`, `convertMany` | WASM module could not be loaded (missing asset, CSP block) |
 | `decode_failed` | `convertHeic`, `convertMany` | Invalid/corrupt HEIC bytes, or a fault inside the WASM module |
+| `inspect_load_failed` | `getHeicInfo` | The lazily imported container-inspection chunk (`dist/inspect-walker-*.mjs`) could not be fetched — deploy every file in `dist/` together, inspect `error.cause`; `isHeic()` needs no chunk |
 | `unsupported_environment` | `convertHeic`, `convertMany` | No canvas APIs (e.g. Node.js); the worker APIs reject with `worker_unsupported` there instead. Decode raw RGBA via `LibheifDecoder` |
 | `render_encode_failed` | `convertHeic`, `convertMany` | Canvas render/encode failure (bad dimensions, `toBlob` returned null) |
 | `format_unsupported` | `convertHeic`, `convertMany` | The canvas cannot encode the requested format (e.g. `avif` on Safari) |

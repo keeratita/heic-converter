@@ -21,8 +21,9 @@ const isCI = !!process.env.CI;
 
 // 23_500 (from 23_000): the native-chunk breadcrumb and fallback error-class
 // discrimination are entry-thread logic — they decide what the lazy chunks do
-// and cannot be deferred. ESM (what browsers load) is ~21.6 K; the CJS pass
-// crossed the old ceiling via its interop helpers.
+// and cannot be deferred. ESM (what browsers load) is ~21.9 K with the
+// inspect verdict included; the CJS pass crossed the old ceiling via its
+// interop helpers.
 const EAGER_BUDGET_BYTES = 23_500;
 // A hoisted implementation leaves a re-export stub on the dynamic edge, so the
 // `import()` check alone passes.
@@ -33,6 +34,8 @@ const DEFERRED_MODULES: Array<{ prefix: string; min: number }> = [
   { prefix: 'exif', min: DEFERRED_CHUNK_MIN_BYTES },
   { prefix: 'heic-decoder', min: DEFERRED_CHUNK_MIN_BYTES },
   { prefix: 'native', min: 600 },
+  // The container walker is ~3.5 KB raw; the floor still catches a hoist stub.
+  { prefix: 'inspect-walker', min: DEFERRED_CHUNK_MIN_BYTES },
 ];
 
 // Deliberately loose (~15-20%): catches a dropped build flag, not version drift

@@ -19,6 +19,10 @@ export const Messages = {
     `${name} must be a boolean, got: ${value}`,
   UnsupportedInputType: (type: string): string =>
     `Unsupported input type. Expected Blob (incl. File), ArrayBuffer, or ArrayBufferView. Got: ${type}`,
+  NotHeicInput: (brand: string): string =>
+    `getHeicInfo requires a HEIC/HEIF container; detected ftyp major brand: ${brand}`,
+  InspectLoadFailed: (message: string): string =>
+    `Failed to load the container-inspection chunk (dist/inspect-walker-*.mjs): ${message}`,
   DecoderInitFailed: (message: string): string =>
     `Failed to initialize HEIC decoder: ${message} — verify heic-decoder.wasm is served (dist/heic-decoder.wasm; see the README "Serving and Locating WASM" section / locateFile option) and that your CSP allows 'wasm-unsafe-eval'`,
   WorkerChunkLoadFailed: (message: string): string =>
