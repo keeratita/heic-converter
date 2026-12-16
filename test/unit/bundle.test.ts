@@ -39,8 +39,8 @@ const DEFERRED_MODULES: Array<{ prefix: string; min: number }> = [
 // — losing `-s FILESYSTEM=0` trips the glue ceilings, losing the `-Oz` archives
 // or codec exclusions trips the WASM one.
 // Raw C ABI (no `--bind`, see `build-wasm/wrapper/main.cpp`). Measured pair
-// 2026-12-06 (`emsdk` 7.0.3, archives at `-Oz -DNDEBUG`): glue
-// 7,720 raw / 3,205 gz; wasm 233,906 gz; first-decode 245,330 gz. Dropping
+// 2026-12-16 (`emsdk` 7.0.5, archives at `-Oz -DNDEBUG`): glue
+// 7,720 raw / 3,205 gz; wasm 233,864 gz; first-decode 245,288 gz. Dropping
 // `-DNDEBUG` costs 5,877 B gz — below these ceilings' resolution, so that flag
 // is pinned by build-wasm-script.test.ts instead. Ceilings sit well under the
 // embind shapes (glue 28,657 raw / 10,215 gz; first-decode 265,693), so a

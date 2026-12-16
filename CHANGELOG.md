@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **The Emscripten toolchain moves 7.0.3 → 7.0.5.** The emsdk compare again reads as infrastructure (compiler-rt build changes, download handling), and again the image itself says otherwise: the bundled clang advances from `24.0.0git` at llvm-project `3a13d53c` to `24.0.0git` at `57e4f606`, and binaryen moves 30 commits within 134 (`-3-gae047485c` → `-33-g9db90750b`) — `em++` 7.0.5 expects 134, so the `unexpected binaryen version` warning that rode the 7.0.3 build is gone. The decoder ships **42 B gz smaller**: packaged binary 625,902 → 625,963 raw / 233,906 → **233,864 gz** / 188,284 → 188,419 br, and the first-decode payload 245,330 → **245,288 gz** / 198,502 → 198,637 br. The emcc-emitted glue is byte-identical, so the lazily-loaded JS a consumer fetches is unchanged from 0.6.3. Decoded pixels are byte-identical: `npm run wasm:goldens` reports every fixture's exact RGBA and all 66 mutation rows unchanged, the unit suite runs green at 100% coverage on all four axes, and the browser E2E passes in the CSP sandbox on the rebuilt pair.
+
 ### Build
 
 - **Dev dependencies refreshed.** `eslint` 10.16 → 10.17, `playwright` 1.65 → 1.66 (the browser E2E runs on the matching Chrome Headless Shell 160), `typescript-eslint` 8.74 → 8.76, `@types/node` 26.6.11 → 26.6.12. Nothing new fell out of `npm audit` — the tree was already clean from the 0.6.3 sweep — and every other pin re-verified current: the TypeScript alias pair (7.0.2 / 6.0.2 / 6.0.3), the esbuild/fsevents install-script allowlist, all seven SHA-pinned GitHub actions, libheif 1.23.7, and libde265 1.1.3.
