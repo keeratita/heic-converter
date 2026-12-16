@@ -5,6 +5,12 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Build
+
+- **Dev dependencies refreshed.** `eslint` 10.16 → 10.17, `playwright` 1.65 → 1.66 (the browser E2E runs on the matching Chrome Headless Shell 160), `typescript-eslint` 8.74 → 8.76, `@types/node` 26.6.11 → 26.6.12. Nothing new fell out of `npm audit` — the tree was already clean from the 0.6.3 sweep — and every other pin re-verified current: the TypeScript alias pair (7.0.2 / 6.0.2 / 6.0.3), the esbuild/fsevents install-script allowlist, all seven SHA-pinned GitHub actions, libheif 1.23.7, and libde265 1.1.3.
+
 ## [0.6.3] - 2026-12-06
 
 ### Changed
