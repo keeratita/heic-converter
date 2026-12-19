@@ -20,7 +20,7 @@ Designed specifically for environments with strict **Content Security Policy (CS
 - **Batch Conversion**: Convert many images at once with bounded concurrency via `convertMany` — with per-item results (`continueOnError`) and pooled decoders (`reuseDecoders`) for large batches.
 - **Raw Pixel Decoding**: `decodeHeic()` returns the `DecodedImage` (RGBA pixels, raw EXIF block, pending orientation) with no encode stage — one-shot lifecycle management for pipelines that want pixels rather than files (WebGL, custom encoders, Node-side toolchains).
 - **Web Worker Helpers**: Offload single conversions (`convertHeicInWorker`) or whole batches (`convertManyInWorker`) to Web Workers to keep the UI thread responsive — live workers are reused across batch items, not booted per file.
-- **Native Decode Opt-in**: `nativeDecode: true` decodes with the platform's HEIC stack (`createImageBitmap` on Safari/iOS, Edge, Windows) instead of the bundled WASM decoder, skipping its ~300 KB payload; hosts without native HEIC support fall back to libheif automatically.
+- **Native Decode Opt-in**: `nativeDecode: true` (or the probe-first `nativeDecode: 'auto'` — functionally identical today) decodes with the platform's HEIC stack (`createImageBitmap` on Safari/iOS, Edge, Windows) instead of the bundled WASM decoder, skipping its ~300 KB payload; hosts without native HEIC support fall back to libheif automatically.
 - **Output Shapes & Cancellation**: Return Blobs, base64 data URLs, or ArrayBuffers (`output`), and cancel in-flight work with an `AbortSignal` (`signal`) — worker conversions terminate immediately.
 - **Container Inspection**: `isHeic()` answers whether input bytes are a HEIC/HEIF container from the magic-byte `ftyp` scan, and `getHeicInfo()` reads coded dimensions, orientation policy, transform presence, image count, and gain-map presence (the Apple UDR marker on new iPhones) from the container header — both without booting the WebAssembly decoder.
 - **Target-Size Encoding**: `maxBytes` searches encoder quality within a bounded budget so output fits an upload cap; lossy formats only, best-effort when the budget is unreachable.
@@ -186,7 +186,7 @@ const jpegBlob = await convertHeic(heicBlob, {
 | `heic-decoder.wasm` (+ `.gz` / `.br`) | the decoder binary |
 | `worker-*.mjs` / `worker-*.js` | `convertHeicInWorker` / `convertManyInWorker` |
 | `exif-*.mjs` / `exif-*.js` | `preserveExif: true` |
-| `native-*.mjs` / `native-*.js` | `nativeDecode: true` |
+| `native-*.mjs` / `native-*.js` | `nativeDecode: true` / `'auto'` |
 
 - Chunk names are **content-hashed and hard-referenced by the entry**, so a partial upload — or a `dist/` mixed across releases — 404s instead of degrading quietly. Deploy the whole directory per release.
 - Serve chunks as `text/javascript`. A wrong MIME type surfaces as `worker_load_failed` from the worker APIs, and as `preserveExif` silently dropping metadata (it warns once).
@@ -213,7 +213,7 @@ Fetching a `.gz`/`.br` variant URL directly will not work — see the compressio
 
 #### Reducing the download size
 
-The WASM binary (~623 KB, ~231 KB gzipped) dominates the payload; everything else is small and lazy. The Emscripten glue is a separate chunk fetched only on the first decode, and the Web Worker implementation, the opt-in EXIF injectors, the opt-in native-decode strategy, the container inspector (`getHeicInfo`), and the `maxBytes` budget search are separate chunks fetched only when you first call `convertHeicInWorker`/`convertManyInWorker`, pass `preserveExif: true` / `nativeDecode: true` / `maxBytes`, or call `getHeicInfo`. `isHeic()` needs no chunk at all. What every consumer pays for up front is a few kilobytes of gzipped JavaScript — `test/unit/bundle.test.ts` fails the build if one of those boundaries moves or the eager budget grows, so the numbers live in the tests rather than here.
+The WASM binary (~623 KB, ~231 KB gzipped) dominates the payload; everything else is small and lazy. The Emscripten glue is a separate chunk fetched only on the first decode, and the Web Worker implementation, the opt-in EXIF injectors, the opt-in native-decode strategy, the container inspector (`getHeicInfo`), and the `maxBytes` budget search are separate chunks fetched only when you first call `convertHeicInWorker`/`convertManyInWorker`, pass `preserveExif: true` / `nativeDecode: true` or `'auto'` / `maxBytes`, or call `getHeicInfo`. `isHeic()` needs no chunk at all. What every consumer pays for up front is a few kilobytes of gzipped JavaScript — `test/unit/bundle.test.ts` fails the build if one of those boundaries moves or the eager budget grows, so the numbers live in the tests rather than here.
 
 On HEIC-capable hosts (Safari/iOS, Edge, Windows) `nativeDecode: true` skips the WASM binary entirely — the platform decodes. Pages that instantiate decoders repeatedly (or re-instantiate after `free()`) can instead compile the WASM once and share it via `moduleOverrides.instantiateWasm` — see the recipe in [API.md](API.md#libheifdecoderoptions).
 
@@ -596,7 +596,7 @@ Converts a HEIC image file to a standard web format.
   - `preserveExif`: `boolean` (Re-inject the source EXIF block into JPEG (APP1) / PNG (`eXIf`) output. Metadata may contain GPS — opt-in. Default: `false`. Fail-safe: unparsable encoder output, a malformed block, or an oversized payload returns the image without metadata rather than failing — as does a missing `dist/exif-*.mjs` chunk, which logs a one-time warning so a deployment problem is distinguishable from a file that simply had no Exif item)
   - `output`: `'blob' | 'dataUrl' | 'arrayBuffer'` (Result representation. Default: `'blob'`; see [Usage section 10](#10-output-shapes-blob-data-url-arraybuffer))
   - `signal`: `AbortSignal` (Cancel pending work; fails with `aborted`. Default: none)
-  - `nativeDecode`: `boolean` (Decode via the platform's native HEIC stack — `createImageBitmap` on Safari/iOS, Edge, Windows — skipping the WASM payload; falls back to libheif transparently where unavailable. Ignored with an injected `decoder`, `preserveExif: true`, or `applyOrientation: false`. Default: `false`)
+  - `nativeDecode`: `boolean | 'auto'` (Decode via the platform's native HEIC stack — `createImageBitmap` on Safari/iOS, Edge, Windows — skipping the WASM payload; falls back to libheif transparently where unavailable. `'auto'` is the probe-first spelling, functionally identical to `true` today. Ignored with an injected `decoder`, `preserveExif: true`, or `applyOrientation: false`. Default: `false`)
 - **Returns**: `Promise<Blob>` — or `Promise<string>` / `Promise<ArrayBuffer>` with the typed `output` overloads
 
 ### `convertMany(inputs, options?)`

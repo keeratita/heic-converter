@@ -48,6 +48,27 @@ describe('convertHeic - native decode strategy', () => {
     expect(mockState.decoderInstances).toHaveLength(0);
   });
 
+  it('treats the probe-first "auto" value like an opt-in true', async () => {
+    await expect(convertHeic(INPUT, { nativeDecode: 'auto' })).resolves.toBeInstanceOf(Blob);
+    expect(nativeMockState.instances).toHaveLength(1);
+    expect(mockState.decoderInstances).toHaveLength(0);
+  });
+
+  it('falls back for "auto" on a decode-class failure without marking the realm', async () => {
+    nativeMockState.decodeShouldThrow = true;
+    await expect(convertHeic(INPUT, { nativeDecode: 'auto' })).resolves.toBeInstanceOf(Blob);
+    expect(nativeMockState.markRefused).not.toHaveBeenCalled();
+    expect(mockState.decoderInstances).toHaveLength(1);
+  });
+
+  it('pins the libheif path for "auto" + preserveExif', async () => {
+    await expect(
+      convertHeic(INPUT, { nativeDecode: 'auto', preserveExif: true })
+    ).resolves.toBeInstanceOf(Blob);
+    expect(nativeMockState.instances).toHaveLength(0);
+    expect(mockState.decoderInstances).toHaveLength(1);
+  });
+
   it('falls back to libheif when the native decode fails, without poisoning the refusal cache', async () => {
     // A decode-class failure is a property of the input (corrupt file, size
     // cap), not the realm: caching it would cost the page its native path
@@ -197,11 +218,18 @@ describe('convertHeic - native decode strategy', () => {
     expect(mockState.decoderInstances).toHaveLength(2);
   });
 
-  it('rejects a non-boolean nativeDecode with invalid_input', async () => {
-    const error = await convertHeic(INPUT, { nativeDecode: 'yes' as unknown as boolean }).catch((e) => e);
+  it.each([
+    ['a string', 'yes'],
+    ['a number', 1],
+    ['null', null],
+    ['an object', {}],
+  ])('rejects nativeDecode: %s with invalid_input', async (_label, value) => {
+    const error = await convertHeic(INPUT, {
+      nativeDecode: value as unknown as boolean,
+    }).catch((e) => e);
     expect(error).toBeInstanceOf(HeicConverterError);
     expect((error as HeicConverterError).code).toBe('invalid_input');
-    expect((error as Error).message).toContain('nativeDecode must be a boolean');
+    expect((error as Error).message).toContain("nativeDecode must be true, false, or 'auto'");
   });
 
   it('bypasses the reuseDecoders pool so nativeDecode is not silently defeated', async () => {
@@ -218,6 +246,18 @@ describe('convertHeic - native decode strategy', () => {
     ).resolves.toHaveLength(2);
     expect(nativeMockState.instances).toHaveLength(2); // one Strategy per item
     expect(mockState.decoderInstances).toHaveLength(0); // pool never leased
+  });
+
+  it('bypasses the reuseDecoders pool for "auto" batches too', async () => {
+    await expect(
+      convertMany([new Uint8Array([1]), new Uint8Array([2])], {
+        reuseDecoders: true,
+        nativeDecode: 'auto',
+        concurrency: 1,
+      })
+    ).resolves.toHaveLength(2);
+    expect(nativeMockState.instances).toHaveLength(2);
+    expect(mockState.decoderInstances).toHaveLength(0);
   });
 
   it('pools libheif for reuseDecoders batches whose nativeDecode is policy-pinned to libheif', async () => {

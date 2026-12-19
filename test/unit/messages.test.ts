@@ -28,6 +28,9 @@ describe('Messages', () => {
       expect(Messages.BooleanOptionInvalid('applyOrientation', 'yes')).toBe(
         'applyOrientation must be a boolean, got: yes'
       );
+      expect(Messages.NativeDecodeInvalid('yes')).toBe(
+        "nativeDecode must be true, false, or 'auto', got: yes"
+      );
       expect(Messages.UnsupportedInputType('[object Object]')).toContain('Got: [object Object]');
       expect(Messages.DecoderInitFailed('boom')).toContain('Failed to initialize HEIC decoder: boom');
       expect(Messages.DecoderInitFailed('boom')).toContain('wasm-unsafe-eval');

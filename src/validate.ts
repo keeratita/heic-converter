@@ -30,7 +30,7 @@ export function validateConvertOptions(options?: {
   signal?: AbortSignal;
   crop?: CropOptions;
   preserveExif?: boolean;
-  nativeDecode?: boolean;
+  nativeDecode?: boolean | 'auto';
   maxBytes?: number;
   maxWidth?: number;
   maxHeight?: number;
@@ -54,7 +54,7 @@ export function validateConvertOptions(options?: {
   validateSignal(options?.signal);
   validateCrop(options?.crop);
   validateBooleanFlag('preserveExif', options?.preserveExif);
-  validateBooleanFlag('nativeDecode', options?.nativeDecode);
+  validateNativeDecode(options?.nativeDecode);
   // `validateResize` no-ops when no knob is set — a "does any knob exist"
   // pre-check would duplicate that knowledge at every call site.
   validateResize(options);
@@ -133,6 +133,15 @@ function validateOutputShape(output: unknown): void {
 function validateBooleanFlag(name: string, value: unknown): void {
   if (value !== undefined && typeof value !== 'boolean') {
     throw new HeicConverterError('invalid_input', Messages.BooleanOptionInvalid(name, value));
+  }
+}
+
+// `nativeDecode` accepts the two booleans plus the probe-first `'auto'`
+// value; the generic boolean message would misdescribe it, so it gets its
+// own validation and message.
+function validateNativeDecode(value: unknown): void {
+  if (value !== undefined && value !== true && value !== false && value !== 'auto') {
+    throw new HeicConverterError('invalid_input', Messages.NativeDecodeInvalid(value));
   }
 }
 

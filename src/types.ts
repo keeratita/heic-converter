@@ -252,9 +252,15 @@ export interface ConvertOptions extends ResizeOptions {
    * Ignored (libheif used) with an injected `decoder`, `preserveExif: true`
    * or `applyOrientation: false`. Native output is upright and progress
    * fires only at completion (tile progress is a libheif feature).
+   *
+   * `'auto'` is the probe-first posture: functionally identical to `true`
+   * today — try the platform decoder, fall back to libheif on any failure —
+   * and it exists so a future native-first default can adopt it without a
+   * breaking change. Any value outside `true`/`false`/`'auto'` rejects with
+   * `invalid_input`.
    * @default false
    */
-  nativeDecode?: boolean;
+  nativeDecode?: boolean | 'auto';
 }
 
 export interface ConvertManyOptions extends Omit<ConvertOptions, 'onProgress'> {

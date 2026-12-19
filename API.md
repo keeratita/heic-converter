@@ -344,7 +344,7 @@ These fields are shared by [`convertHeic`](#convertheicinput-options) and [`conv
 | `applyOrientation` | `boolean` | `true` | Rotate/flip the output to match the source's EXIF orientation. `false` keeps the exact stored-pixel geometry | `invalid_input` |
 | `crop` | [`CropOptions`](#cropoptions) | — | Rectangle cut from the image **before** resize | `invalid_crop` |
 | `preserveExif` | `boolean` | `false` | Re-inject the source EXIF block into JPEG (APP1) / PNG (`eXIf`) output | `invalid_input` |
-| `nativeDecode` | `boolean` | `false` | Decode with the platform's native HEIC support (`createImageBitmap`) instead of the bundled libheif WASM; falls back to libheif transparently. Ignored when `decoder` is injected, `preserveExif: true`, or `applyOrientation: false` | `invalid_input` |
+| `nativeDecode` | `boolean \| 'auto'` | `false` | Decode with the platform's native HEIC support (`createImageBitmap`) instead of the bundled libheif WASM; falls back to libheif transparently. `'auto'` is the probe-first spelling — functionally identical to `true` today, reserved for a future native-first default. Ignored when `decoder` is injected, `preserveExif: true`, or `applyOrientation: false` | `invalid_input` |
 | `output` | [`OutputShape`](#outputshape) | `'blob'` | Representation of the result; also selects the return type | `invalid_input` |
 | `signal` | `AbortSignal` | — | Cooperative cancellation; rejects with `aborted` | `invalid_input` |
 | `decoder` | [`IHeicDecoder`](#iheicdecoder) | fresh `LibheifDecoder` | Inject a custom decoder. The library never calls `free()` on an injected instance | — (worker APIs: `invalid_input`) |
@@ -389,7 +389,7 @@ The search itself ships as a lazy chunk (`dist/encode-budget-*.mjs`) — consume
 
 ### Decode strategy (`nativeDecode`)
 
-HEIC is a system format on Apple platforms and Windows; `nativeDecode: true` lets those hosts decode with the platform's own stack via `createImageBitmap` + `OffscreenCanvas` — hardware decode, and the ~300 KB gzipped libheif payload is never fetched. It is **opt-in** (default `false`): the libheif path stays the byte-for-byte reference everywhere.
+HEIC is a system format on Apple platforms and Windows; `nativeDecode: true` lets those hosts decode with the platform's own stack via `createImageBitmap` + `OffscreenCanvas` — hardware decode, and the ~300 KB gzipped libheif payload is never fetched. It is **opt-in** (default `false`): the libheif path stays the byte-for-byte reference everywhere. The `'auto'` value is the probe-first spelling of the same posture — functionally identical to `true` today (try the platform decoder, fall back to libheif on any failure), reserved so a future native-first default can adopt it without a breaking change.
 
 There is no HEIC-support API, so support is discovered by trying: the first opted-in conversion doubles as the probe. If the platform lacks the APIs (`createImageBitmap` / `OffscreenCanvas`), the library marks the realm native-ineligible, skips the attempt for later calls, and logs a one-time `console.warn` breadcrumb. A refusal of an individual file — corrupt data, a declared size beyond the decode caps (16384 px per side and 64 MP total, the same budgets the WASM path enforces), a transient 2D-context failure — is treated as a property of the input, not the realm: that conversion retries with libheif and later files still try natively. Cancellation via `signal` is never a verdict. The caller sees the same successful result either way; native errors never surface.
 

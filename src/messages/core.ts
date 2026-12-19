@@ -17,6 +17,8 @@ export const Messages = {
     `Quality must be a number between 0.0 and 1.0, got: ${value}`,
   BooleanOptionInvalid: (name: string, value: unknown): string =>
     `${name} must be a boolean, got: ${value}`,
+  NativeDecodeInvalid: (value: unknown): string =>
+    `nativeDecode must be true, false, or 'auto', got: ${value}`,
   UnsupportedInputType: (type: string): string =>
     `Unsupported input type. Expected Blob (incl. File), ArrayBuffer, or ArrayBufferView. Got: ${type}`,
   NotHeicInput: (brand: string): string =>
