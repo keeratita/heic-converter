@@ -165,9 +165,10 @@ export function peekContainer(b: Uint8Array, brand: string): HeicInfo | null {
           items.set(id, format);
           order.push(id);
           formats.push(format);
-          // Apple's UDR gain map is an `iinf` item of type `tmap` (the same
-          // marker the imageCount refinement below excludes); record its
-          // presence before the classification pass runs.
+          // Apple's UDR gain map is an `iinf` item of type `tmap`; the
+          // count loop below never counts it (`tmap` is not an
+          // `IMAGE_ITEM_FORMATS` member) — record its presence during this
+          // walk, before the reference classification pass runs.
           if (format === 'tmap') state.hasGainMap = true;
           return true;
         });

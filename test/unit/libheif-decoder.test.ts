@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { LibheifDecoder } from '../../src/wasm/wrapper';
+import { LibheifDecoder, MAX_DECODE_ALL_PAYLOAD_BYTES } from '../../src/wasm/wrapper';
 import { isDecoderPoisoned } from '../../src/wasm/fault';
 import { HeicConverterError } from '../../src/errors';
 
@@ -794,15 +794,47 @@ describe('LibheifDecoder (mocked glue)', () => {
       expect(mockState.state.heicDecodeAt).not.toHaveBeenCalled();
     });
 
-    it('reports the enumeration failure as decode_failed without decoding', async () => {
+    it('reports the enumeration failure as decode_failed, routed through heic_decode for detail', async () => {
+      // The int32 ABI carries no detail channel: with the default mock the
+      // fallback decode returns 0 (no result), so the generic enumeration
+      // message stands.
       mockState.state.count = -1;
       const error = await new LibheifDecoder().decodeAll(new Uint8Array([1])).catch((e) => e);
       expect(error.code).toBe('decode_failed');
       expect(error.message).toContain('Failed to enumerate the images');
+      expect(mockState.state.heicDecode).toHaveBeenCalled();
       expect(mockState.state.heicDecodeAt).not.toHaveBeenCalled();
     });
 
-    it('surfaces a per-image error result with its detail, releasing every acquired result', async () => {
+    it('surfaces libheif parse detail when the enumeration fallback produces one', async () => {
+      mockState.state.count = -1;
+      // mockReturnValue on the original fn (beforeEach's mockReset clears
+      // it); defaultHeicDecode consumes the return synchronously.
+      mockState.state.decode.mockReturnValue('crafted parse boom');
+      const error = await new LibheifDecoder().decodeAll(new Uint8Array([1])).catch((e) => e);
+      expect(error.code).toBe('decode_failed');
+      expect(error.message).toContain('crafted parse boom');
+      // The fallback's result was released exactly once.
+      expect(mockState.state.resultFree).toHaveBeenCalledTimes(1);
+    });
+
+    it('falls back to the generic enumeration message when the fallback unexpectedly succeeds', async () => {
+      // count < 0 says unparseable, yet the single-image decode produced a
+      // success result (a transient allocation failure class): the generic
+      // message stands rather than returning a stray image.
+      mockState.state.count = -1;
+      mockState.state.decode.mockReturnValue({
+        width: 1,
+        height: 1,
+        data: new Uint8Array(4),
+      });
+      const error = await new LibheifDecoder().decodeAll(new Uint8Array([1])).catch((e) => e);
+      expect(error.code).toBe('decode_failed');
+      expect(error.message).toContain('Failed to enumerate the images');
+      expect(mockState.state.resultFree).toHaveBeenCalledTimes(1);
+    });
+
+    it('surfaces a per-image error result with its detail, naming the position', async () => {
       mockState.state.count = 2;
       mockState.state.multi = [
         { width: 1, height: 1, data: new Uint8Array(4) },
@@ -810,6 +842,9 @@ describe('LibheifDecoder (mocked glue)', () => {
       ];
       const error = await new LibheifDecoder().decodeAll(new Uint8Array([1])).catch((e) => e);
       expect(error.code).toBe('decode_failed');
+      // The position is named: a bare per-image failure on a collection of up
+      // to 1000 items is undiagnosable without it.
+      expect(error.message).toContain('image 2 of 2');
       expect(error.message).toContain('tile decode failed');
       // Both acquired results are released exactly once — the erroring
       // image's included (the release runs in a finally, per image).
@@ -847,9 +882,11 @@ describe('LibheifDecoder (mocked glue)', () => {
         [0, 50, 100],
         [0, 100],
       ];
+      const seen: number[] = [];
       const decoder = new LibheifDecoder();
       const error = await decoder
-        .decodeAll(new Uint8Array([1]), () => {
+        .decodeAll(new Uint8Array([1]), (percent) => {
+          seen.push(percent);
           throw new Error('host boom');
         })
         .catch((e) => e);
@@ -859,6 +896,10 @@ describe('LibheifDecoder (mocked glue)', () => {
       // Both images still decoded — the slot was nulled after the first
       // throw, so the remaining events stopped without escaping.
       expect(mockState.state.heicDecodeAt).toHaveBeenCalledTimes(2);
+      // And the callback is never re-armed: image 1 installs no callback,
+      // so "the remaining events stop" holds container-wide (one call —
+      // image 0's first event; its 50/100 and image 1's events never fire).
+      expect(seen).toHaveLength(1);
     });
 
     it('faults the instance when a per-image decode traps', async () => {
@@ -927,6 +968,100 @@ describe('LibheifDecoder (mocked glue)', () => {
       expect(error.code).toBe('decode_failed');
       expect(error.message).toContain('Decoder was freed before decoding completed');
       expect(mockState.state.heicDecodeAt).not.toHaveBeenCalled();
+    });
+
+    it('pins the aggregate payload budget', () => {
+      // 1 GiB = 4× the single-image RGBA cap (64 MP × 4 B = 256 MB) — the
+      // derivation recorded at the constant's declaration in wrapper.ts.
+      expect(MAX_DECODE_ALL_PAYLOAD_BYTES).toBe(1024 * 1024 * 1024);
+    });
+
+    it('rejects an over-budget container before paying for the pixel copy', async () => {
+      // A header-only result: declared dimensions big enough to blow the
+      // aggregate payload budget on their own (16384×16385 pixels ≈ 1 GiB +
+      // 64 KB > MAX_DECODE_ALL_PAYLOAD_BYTES), plane pointer zero. The
+      // budget peek runs BEFORE readResult, so the copy is never paid for.
+      mockState.state.count = 1;
+      mockState.state.heicDecodeAt.mockImplementation(() => {
+        const at = 1024; // unused fake-heap address (the cursor starts at 256)
+        const view = new DataView(mockState.state.heap.buffer, at, 36);
+        view.setInt32(0, 16384, true);
+        view.setInt32(4, 16385, true);
+        view.setInt32(8, 1, true);
+        view.setUint32(12, 0, true);
+        view.setUint32(16, 0, true);
+        view.setUint32(20, 0, true);
+        view.setUint32(24, 0, true);
+        view.setUint32(28, 0, true);
+        view.setUint32(32, 0, true);
+        return at;
+      });
+      const error = await new LibheifDecoder().decodeAll(new Uint8Array([1])).catch((e) => e);
+      expect(error).toBeInstanceOf(HeicConverterError);
+      expect(error.code).toBe('decode_failed');
+      expect(error.message).toContain('payload budget');
+      // The result was still released exactly once.
+      expect(mockState.state.resultFree).toHaveBeenCalledWith(1024);
+    });
+
+    it('keeps the typed error when cleanup traps on a faulted module', async () => {
+      // A trap inside the indexed decode poisons the arena; the outer
+      // finally's `_free` can trap again on it — the guard must keep the
+      // typed HeicConverterError in flight (decode()'s contract, carried
+      // over). SECURITY.md's typed-error promise must not depend on which
+      // cleanup call traps first.
+      twoImages();
+      mockState.state.heicDecodeAt.mockImplementation(() => {
+        throw new WebAssembly.RuntimeError('trap');
+      });
+      mockState.state.free.mockImplementation(() => {
+        throw new WebAssembly.RuntimeError('free trap');
+      });
+      const decoder = new LibheifDecoder();
+      const error = await decoder.decodeAll(new Uint8Array([1])).catch((e) => e);
+      expect(error).toBeInstanceOf(HeicConverterError);
+      expect(error.code).toBe('decode_failed');
+      expect(error.message).toContain('faulted');
+      expect(isDecoderPoisoned(decoder)).toBe(true);
+    });
+
+    it('keeps the typed per-image error when the result release traps', async () => {
+      mockState.state.count = 1;
+      mockState.state.multi = ['tile decode failed'];
+      mockState.state.resultFree.mockImplementation(() => {
+        throw new WebAssembly.RuntimeError('release trap');
+      });
+      const error = await new LibheifDecoder().decodeAll(new Uint8Array([1])).catch((e) => e);
+      expect(error).toBeInstanceOf(HeicConverterError);
+      expect(error.code).toBe('decode_failed');
+      expect(error.message).toContain('tile decode failed');
+      expect(error.message).toContain('image 1 of 1');
+    });
+
+    it('wraps an unexpected JS-level failure with the image position', async () => {
+      // A result pointer too close to the heap end makes the budget peek's
+      // DataView throw a raw RangeError — the wrap must name the position
+      // and type it, never leak the raw error (the `String(error)` arm).
+      mockState.state.count = 1;
+      mockState.state.heicDecodeAt.mockImplementation(
+        () => mockState.state.heap.buffer.byteLength - 10
+      );
+      const error = await new LibheifDecoder().decodeAll(new Uint8Array([1])).catch((e) => e);
+      expect(error).toBeInstanceOf(HeicConverterError);
+      expect(error.code).toBe('decode_failed');
+      expect(error.message).toContain('image 1 of 1');
+      expect(error.message).toContain('RangeError');
+    });
+
+    it('degrades to a microtask yield when MessageChannel is unavailable', async () => {
+      twoImages();
+      vi.stubGlobal('MessageChannel', undefined);
+      try {
+        const images = await new LibheifDecoder().decodeAll(new Uint8Array([1]));
+        expect(images).toHaveLength(2);
+      } finally {
+        vi.unstubAllGlobals();
+      }
     });
   });
 

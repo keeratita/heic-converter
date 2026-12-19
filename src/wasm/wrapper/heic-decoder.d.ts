@@ -30,10 +30,13 @@ export interface HeicDecoderModule {
   _heic_decode: (heapPtr: number, len: number) => number;
   /**
    * Number of top-level images in the file at `heapPtr` (thumbnails, grid
-   * tiles, and aux sources excluded — libheif's semantics, the same ones the
-   * JS container walker mirrors). `-1` when the container cannot be parsed.
-   * Same input protocol as `_heic_decode`: the bytes must be on the heap and
-   * stay valid for the duration of this synchronous call.
+   * tiles, and aux sources excluded — libheif's semantics; matches the JS
+   * container walker's `imageCount` on standard containers, exotic item
+   * types can diverge). `-1` when the container cannot be parsed — the int32
+   * ABI carries no detail channel; the JS wrapper routes the failure through
+   * `_heic_decode` to surface libheif's own detail. Same input protocol as
+   * `_heic_decode`: the bytes must be on the heap and stay valid for the
+   * duration of this synchronous call.
    */
   _heic_image_count: (heapPtr: number, len: number) => number;
   /**

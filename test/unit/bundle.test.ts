@@ -19,16 +19,18 @@ const isBuilt = existsSync(`${DIST}/index.mjs`);
 // publicDir would silently delete every guard in this file.
 const isCI = !!process.env.CI;
 
-// 27_500 (from 25_500): decodeHeicAll's irreducible eager surface — the
-// multi-image entry point validates, resolves, gates progress, and
+// 28_500 (from 27_500): the review-cycle hardening of decodeAll — guarded
+// cleanup (a finally trap must never replace the in-flight typed error), the
+// aggregate payload budget with its pre-copy header peek, per-image position
+// diagnostics, macrotask yields, the shared upload/fault helpers, and two
+// message builders — grew the eager graph by ~670 B CJS. Measured 2026-12-19:
+// CJS 27,873 B, ESM 26,010 B raw / 9,788 gz. Third raise this cycle, each
+// recorded per this test's own instruction for deliberate growth; ~620 B of
+// headroom keeps the tripwire sensitive.
+// Earlier: 27_500 (from 25_500): decodeHeicAll's irreducible eager surface —
+// the multi-image entry point validates, resolves, gates progress, and
 // orchestrates the owned-decoder lifecycle on the main thread by contract,
-// like every other entry point; measured 2026-12-19: CJS 27,204 B, ESM
-// 25,257 B (the CJS pass amplifies the new surface through interop
-// helpers). Raised per this test's own instruction for deliberate growth
-// (the second raise this cycle, after decodeHeic's — both entry points are
-// eager by contract; their optional machinery, not their orchestration, is
-// what gets lazy chunks). ~296 B headroom keeps the tripwire sensitive for
-// the next addition.
+// like every other entry point; measured CJS 27,204 B, ESM 25,257 B.
 // Earlier: 25_500 (from 24_500): decodeHeic's irreducible eager surface —
 // main-thread validation, input resolution, the shared progress gate, and
 // decoder-lifecycle orchestration; CJS landed at 25,017 B (ESM 23,370).
@@ -41,7 +43,7 @@ const isCI = !!process.env.CI;
 // Earlier history: 23_500 (from 23_000)
 // covered the native-chunk breadcrumb and fallback error-class
 // discrimination, which are entry-thread logic for the same reason.
-const EAGER_BUDGET_BYTES = 27_500;
+const EAGER_BUDGET_BYTES = 28_500;
 // A hoisted implementation leaves a re-export stub on the dynamic edge, so the
 // `import()` check alone passes.
 const DEFERRED_CHUNK_MIN_BYTES = 1_000;
@@ -65,13 +67,13 @@ const DEFERRED_MODULES: Array<{ prefix: string; min: number }> = [
 // 2026-12-16 (`emsdk` 7.0.5, archives at `-Oz -DNDEBUG`): glue
 // 7,720 raw / 3,205 gz; wasm 233,864 gz; first-decode 246,011 gz (eager grew
 // with the inspect verdict and the maxBytes validation surface; glue/wasm
-// unchanged). Re-measured 2026-12-19 (node 26.12.1, post-link `--flatten
-// --rereloop` adopted): glue 7,720 raw / 3,202 gz; wasm 622,887 raw /
-// 231,230 gz / 188,036 br; first-decode 243,409 gz / 198,950 br; eager
-// 8,977 gz. The gz sidecar bytes are node/zlib-version-dependent — the same
-// 625,963 B raw gzipped to 233,864 on node 26.8.1 and 231,730 on 26.12.1;
-// the raw hash (`wasm-artifacts.json`) is the pinned identity, sidecars are
-// not. Dropping
+// unchanged). Re-measured 2026-12-19 (node 26.12.1): post-link `--flatten
+// --rereloop` — glue 7,720 raw / 3,202 gz; wasm 622,887 raw / 231,230 gz /
+// 188,036 br; first-decode 243,409 gz / 198,950 br; eager 8,977 gz. Then the
+// multi-image exports (563d047): wasm 624,243 raw / 232,231 gz / 188,818 br;
+// and the review-hardening batch: glue 7,766 raw / 3,221 gz; eager 26,010 B
+// raw / 9,788 gz (ESM; CJS 27,873); first-decode 245,240 gz / 200,498 br.
+// Dropping
 // `-DNDEBUG` costs 5,877 B gz — below these ceilings' resolution, so that flag
 // is pinned by build-wasm-script.test.ts instead. Ceilings sit well under the
 // embind shapes (glue 28,657 raw / 10,215 gz; first-decode 265,693), so a

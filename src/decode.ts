@@ -7,6 +7,24 @@ import { throwIfAborted, validateDecodeOptions } from './validate';
 import type { DecodeAllOptions, DecodeOptions, DecodedImage, HeicInput, IHeicDecoder } from './types';
 
 /**
+ * The shared initialize wrap for the raw-decode entry points (and
+ * `convertHeic`'s decode stage): a failure to load the WASM module is a
+ * `decoder_init_failed` with the original error on `cause`. The contract is
+ * pinned by three suites, so it exists once and cannot drift.
+ */
+export async function initializeDecoder(decoder: IHeicDecoder): Promise<void> {
+  try {
+    await decoder.initialize();
+  } catch (error) {
+    throw new HeicConverterError(
+      'decoder_init_failed',
+      Messages.DecoderInitFailed(error instanceof Error ? error.message : String(error)),
+      { cause: error }
+    );
+  }
+}
+
+/**
  * Decodes HEIC image data to raw RGBA pixels — the {@link IHeicDecoder.decode}
  * `DecodedImage` contract as a one-shot entry point — without the render and
  * encode stage `convertHeic` runs. Use it when you want the pixels themselves:
@@ -67,15 +85,7 @@ export async function decodeHeic(
   const progress = progressGateFor(options?.onProgress);
 
   try {
-    try {
-      await decoder.initialize();
-    } catch (error) {
-      throw new HeicConverterError(
-        'decoder_init_failed',
-        Messages.DecoderInitFailed(error instanceof Error ? error.message : String(error)),
-        { cause: error }
-      );
-    }
+    await initializeDecoder(decoder);
     throwIfAborted(signal);
     const decoded = await decoder.decode(buffer, progress ? progress.report : undefined);
     throwIfAborted(signal);
@@ -98,19 +108,36 @@ export async function decodeHeic(
  * Decodes every top-level image of a HEIC container to raw RGBA pixels —
  * the multi-image counterpart of {@link decodeHeic} for burst-shaped
  * containers (HEIC collections, image sequences saved as multiple items).
- * Thumbnails, grid tiles, and aux sources are excluded (libheif's top-level
- * enumeration — the same semantics `getHeicInfo`'s `imageCount` reports),
- * and the primary item comes first: `images[0]` is always what
- * {@link decodeHeic} returns for the same file.
+ * Thumbnails, grid tiles, and aux sources are excluded (libheif's
+ * top-level enumeration); the primary item comes first: `images[0]` is
+ * always what {@link decodeHeic} returns for the same file. Enumeration
+ * matches `getHeicInfo`'s `imageCount` on standard containers, but exotic
+ * ones can diverge — libheif additionally enumerates item types this build
+ * cannot decode (`jpeg`, `j2k1`, `vvc1`, error items such as `unci`) and
+ * omits hidden items, while the walker counts only its format whitelist
+ * and ignores the hidden flag. Enumeration is bounded by libheif's
+ * `max_items` security limit (1000 in the pinned 1.23.7); containers above
+ * it fail with `decode_failed` carrying libheif's own detail.
  *
  * Per-image semantics are exactly {@link decodeHeic}'s: stored pixels,
  * orientation reported not applied, the raw EXIF block carried when the
- * image carries one. Each image is decoded to an owned copy and released
- * before the next begins, so peak memory is one image's worth.
+ * image carries one. Each image's WASM-side result is released before the
+ * next begins — but the returned array retains every image's pixels. The
+ * cumulative payload (pixels + EXIF bytes) is capped at
+ * `MAX_DECODE_ALL_PAYLOAD_BYTES` (1 GiB ≈ 4× the single-image RGBA cap);
+ * exceeding it rejects the whole call with `decode_failed` before the next
+ * copy is paid for.
+ *
+ * Scheduling: between images the loop yields a macrotask so progress events
+ * can paint and input can drain; each image's WASM decode itself stays
+ * synchronous. For a fully responsive UI on large collections, call this
+ * entry point inside a Web Worker.
  *
  * libheif-only, like {@link decodeHeic} — no decoder injection: the public
  * `IHeicDecoder` contract is single-image, so the multi-image surface lives
- * on the bundled decoder.
+ * on the bundled decoder. Custom WASM hosting (CDN route, pre-compiled
+ * bytes) multi-images by calling `LibheifDecoder.decodeAll()` directly on
+ * an instance configured with `locateFile`/`wasmBinary`.
  *
  * @param input HEIC image as a Blob (incl. File), ArrayBuffer, or ArrayBufferView
  *   (typed array or DataView).
@@ -139,15 +166,7 @@ export async function decodeHeicAll(
   const progress = progressGateFor(options?.onProgress);
 
   try {
-    try {
-      await decoder.initialize();
-    } catch (error) {
-      throw new HeicConverterError(
-        'decoder_init_failed',
-        Messages.DecoderInitFailed(error instanceof Error ? error.message : String(error)),
-        { cause: error }
-      );
-    }
+    await initializeDecoder(decoder);
     throwIfAborted(signal);
     // decodeAll maps each image's 0-100 events into one global percentage;
     // the gate withholds the final 100 until the whole loop succeeds.

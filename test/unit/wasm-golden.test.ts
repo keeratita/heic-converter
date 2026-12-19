@@ -335,6 +335,34 @@ describe.skipIf(!hasArtifacts && !isCI)('WASM output goldens', { timeout: 30_000
     expect(aborts).toEqual([]);
   });
 
+  it('reports malformed input as a typed error on the multi-image surface too', async () => {
+    // The single-image sweep above pins `decode()`; this pins the NEW C-ABI
+    // surface (`heic_image_count` / `heic_decode_at`) against the same
+    // hostile corpus — a miscompile there would otherwise pass every test,
+    // because the mutation corpus never exercised `decodeAll`. Fresh
+    // decoder per input (a trap retypes AND poisons the instance by design);
+    // the final healthy decode on a fresh instance proves the rebuilt binary
+    // is not wedged.
+    const aborts: string[] = [];
+    for (const [label, bytes] of buildMutations()) {
+      const decoder = new LibheifDecoder({ wasmBinary: fs.readFileSync(WASM_PATH) });
+      try {
+        await decoder.decodeAll(bytes);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (!(error instanceof HeicConverterError) || /Aborted|RuntimeError/.test(message)) {
+          aborts.push(`${label}: ${error instanceof Error ? `${error.constructor.name}: ${message}` : message}`);
+        }
+      } finally {
+        decoder.free();
+      }
+    }
+    expect(aborts).toEqual([]);
+
+    const healthy = await decodeFresh(fs.readFileSync(path.join(FIXTURE_DIR, 'example.heic')));
+    expect(healthy.width).toBe(1280);
+  });
+
   it('survives a dense truncation sweep without aborting or wedging the module', async () => {
     // The table above samples truncation at four ratios; this sweeps the box
     // parser much finer — every offset in the container header plus a linear

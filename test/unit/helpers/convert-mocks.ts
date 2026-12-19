@@ -22,6 +22,12 @@ export type DecodeImpl = (
   self?: MockDecoderInstance
 ) => Promise<DecodedImage>;
 
+/** The multi-image sibling: `LibheifDecoder.decodeAll`'s shape, typed so a mock that drifts from it fails here. */
+export type DecodeAllImpl = (
+  data: Uint8Array,
+  onProgress?: (percent: number) => void
+) => Promise<DecodedImage[]>;
+
 export interface MockDecoderInstance {
   initialize: ReturnType<typeof vi.fn>;
   decode: ReturnType<typeof vi.fn>;
@@ -36,9 +42,7 @@ interface ConvertMockState {
   defaultDecodedImage: DecodedImage;
   decoderInstances: MockDecoderInstance[];
   decodeImpl: DecodeImpl | null;
-  decodeAllImpl:
-    | ((data: Uint8Array, onProgress?: (percent: number) => void) => Promise<DecodedImage[]>)
-    | null;
+  decodeAllImpl: DecodeAllImpl | null;
   initializeShouldThrow: boolean;
   initializeThrowValue: unknown;
 }
@@ -176,10 +180,7 @@ export function resetConvertMocks(overrides?: {
   // Typed as the real signature so a mock that drifts from it fails here.
   renderAndEncode?: (...args: Parameters<typeof renderAndEncode>) => Promise<Blob>;
   decodeImpl?: DecodeImpl;
-  decodeAllImpl?: (
-    data: Uint8Array,
-    onProgress?: (percent: number) => void
-  ) => Promise<DecodedImage[]>;
+  decodeAllImpl?: DecodeAllImpl;
   decodedImage?: DecodedImage;
 }): void {
   mockState.renderAndEncodeMock.mockReset();

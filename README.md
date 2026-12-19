@@ -20,7 +20,7 @@ Designed specifically for environments with strict **Content Security Policy (CS
 - **Batch Conversion**: Convert many images at once with bounded concurrency via `convertMany` — with per-item results (`continueOnError`) and pooled decoders (`reuseDecoders`) for large batches.
 - **Raw Pixel Decoding**: `decodeHeic()` returns the `DecodedImage` (RGBA pixels, raw EXIF block, pending orientation) with no encode stage — one-shot lifecycle management for pipelines that want pixels rather than files (WebGL, custom encoders, Node-side toolchains). `decodeHeicAll()` returns every top-level image of a container (burst-shaped HEIC collections), primary first.
 - **Web Worker Helpers**: Offload single conversions (`convertHeicInWorker`) or whole batches (`convertManyInWorker`) to Web Workers to keep the UI thread responsive — live workers are reused across batch items, not booted per file.
-- **Native Decode Opt-in**: `nativeDecode: true` (or the probe-first `nativeDecode: 'auto'` — functionally identical today) decodes with the platform's HEIC stack (`createImageBitmap` on Safari/iOS, Edge, Windows) instead of the bundled WASM decoder, skipping its ~300 KB payload; hosts without native HEIC support fall back to libheif automatically.
+- **Native Decode Opt-in**: `nativeDecode: true` (or the probe-first `nativeDecode: 'auto'` — functionally identical today) decodes with the platform's HEIC stack (`createImageBitmap` on Safari/iOS, Edge, Windows) instead of the bundled WASM decoder, skipping the ~231 KB gzipped WASM payload and its glue chunk; hosts without native HEIC support fall back to libheif automatically.
 - **Output Shapes & Cancellation**: Return Blobs, base64 data URLs, or ArrayBuffers (`output`), and cancel in-flight work with an `AbortSignal` (`signal`) — worker conversions terminate immediately.
 - **Container Inspection**: `isHeic()` answers whether input bytes are a HEIC/HEIF container from the magic-byte `ftyp` scan, and `getHeicInfo()` reads coded dimensions, orientation policy, transform presence, image count, and gain-map presence (the Apple UDR marker on new iPhones) from the container header — both without booting the WebAssembly decoder.
 - **Target-Size Encoding**: `maxBytes` searches encoder quality within a bounded budget so output fits an upload cap; lossy formats only, best-effort when the budget is unreachable.
@@ -32,6 +32,8 @@ Designed specifically for environments with strict **Content Security Policy (CS
 As of December 2026, the decoder is built from pinned upstream sources: libheif 1.23.7 and libde265 1.1.3, cross-compiled with Emscripten 7.0.5 in CI. The `wasm-provenance` CI job rebuilds the decoder from the pinned submodules and diffs SHA-256 hashes against the committed artifacts, so the shipped bytes are verifiable against the sources they were built from.
 
 This is verified, not asserted: a real 24.5 MP photo from an iPhone 17 Pro Max — a tiled HEVC grid with a `tmap` gain map and Apple HDR auxiliary items — decodes in ~0.7 s on a laptop and is pinned byte-for-byte in the test corpus as `test/fixtures/iphone17-pro-max-udr.heic`, with a golden row recording the exact decoded-RGBA sha256.
+
+One honest caveat: `getHeicInfo()` reports such containers via `hasGainMap`, but the conversion path renders the **SDR base layer** — libheif 1.23.7's C API exposes no gain-map surface, so HDR highlights are not tone-mapped. The flag tells you what the file carries; the output is what the decoder can honestly produce.
 
 In general, HEIC decode failures on recent iPhone photos are usually an outdated decoder build rather than an unsupported format. This library rebuilds against upstream, so current iPhone containers decode without waiting on a dependency bump.
 
@@ -609,7 +611,7 @@ Converts multiple HEIC images with bounded concurrency. Results are returned in 
   - `onProgress`: `(index: number, percent: number) => void` (Per-item progress callback; sub-100 may fire for failing items, `100` only on success)
   - `decoder`: `IHeicDecoder` (Optional. When provided, the same instance is shared by all concurrent conversions and must be safe for concurrent `decode()` calls; the library never frees an injected decoder; `reuseDecoders` is ignored)
   - `continueOnError`: `boolean` (Return per-item `{ index, ok, result | error }` entries instead of failing on the first failure. Default: `false`)
-  - `reuseDecoders`: `boolean` (Hand each batch runner one pooled `LibheifDecoder` reused across items — amortizes WASM init for large batches while keeping exclusive use. Ignored when `decoder` is set or `nativeDecode: true`. Default: `false`)
+  - `reuseDecoders`: `boolean` (Hand each batch runner one pooled `LibheifDecoder` reused across items — amortizes WASM init for large batches while keeping exclusive use. Ignored when `decoder` is set or `nativeDecode` selects the native path (`true` / `'auto'`). Default: `false`)
 - **Returns**: `Promise<Blob[]>` — or `Promise<string[]>` / `Promise<ArrayBuffer[]>` with the typed `output` overloads; `Promise<ConvertItemResult[]>` with `continueOnError` (also typed by `output`)
 
 ### `decodeHeic(input, options?)`
@@ -625,13 +627,13 @@ Decodes to raw RGBA pixels with no encode stage — the `DecodedImage` contract 
 
 ### `decodeHeicAll(input, options?)`
 
-Decodes every top-level image of a HEIC container to raw RGBA pixels — the multi-image counterpart of `decodeHeic` for burst-shaped containers (HEIC collections, image sequences saved as multiple items). Thumbnails, grid tiles, and aux sources are excluded; the primary item comes first (`images[0]` is what `decodeHeic` returns for the same file). Per-image semantics are identical to `decodeHeic`: stored pixels, orientation reported not applied, raw EXIF block carried. Each image is released before the next begins — peak memory is one image's worth. libheif-only (no `decoder` injection: the `IHeicDecoder` contract is single-image). A container with no top-level images resolves to an empty array.
+Decodes every top-level image of a HEIC container to raw RGBA pixels — the multi-image counterpart of `decodeHeic` for burst-shaped containers (HEIC collections, image sequences saved as multiple items). Thumbnails, grid tiles, and aux sources are excluded; the primary item comes first (`images[0]` is what `decodeHeic` returns for the same file). Per-image semantics are identical to `decodeHeic`: stored pixels, orientation reported not applied, raw EXIF block carried. Memory: each image's WASM-side result is released before the next begins, but the returned array retains every image's pixels — the cumulative payload (pixels + EXIF bytes) is capped at 1 GiB (≈ 4× the single-image RGBA cap); exceeding it rejects the whole call with `decode_failed` before the next copy is paid for. The loop yields between images (a macrotask, so progress events can paint and input can drain) — for a fully responsive UI on large collections, call this entry point inside a Web Worker. Enumeration is bounded by libheif's `max_items` security limit (1000 in the pinned 1.23.7); containers above it fail with `decode_failed` carrying libheif's own detail. libheif-only (no `decoder` injection: the `IHeicDecoder` contract is single-image) — custom WASM hosting (CDN route, pre-compiled bytes) multi-images by calling `LibheifDecoder.decodeAll()` directly on an instance configured with `locateFile`/`wasmBinary`. A container with no top-level images resolves to an empty array.
 
 - **`input`**: `Blob` (including `File`), `ArrayBuffer`, or any `ArrayBufferView`
 - **`options`**: (optional) `DecodeAllOptions`
   - `onProgress`: `(percent: number) => void` (one monotonic 0–100 across the whole container — each image's events are mapped into its `[i, i+1)/count` band. Same contract as `convertHeic`: clamped, `100` only on success)
-  - `signal`: `AbortSignal` (checked before the decode loop and after it completes; v1 does not preempt between images. Fails with `aborted`. Default: none)
-- **Returns**: `Promise<DecodedImage[]>` — fails with `invalid_input`, `decoder_init_failed`, `decode_failed`, `aborted`, or `progress_callback_failed`
+  - `signal`: `AbortSignal` (checked before the decode loop and after it completes; the per-image yields keep the UI breathing but cancellation still lands at those boundaries. Fails with `aborted`. Default: none)
+- **Returns**: `Promise<DecodedImage[]>` — fails with `invalid_input`, `decoder_init_failed`, `decode_failed` (including per-image failures, which name the position: "image *i* of *N*"), `aborted`, or `progress_callback_failed`
 
 ### `convertHeicInWorker(input, options)`
 
@@ -667,6 +669,7 @@ The default WASM-based implementation of `IHeicDecoder`.
 - **Methods**:
   - `initialize(): Promise<void>`: Loads and initializes the WASM wrapper. Safe to call concurrently; the module loads at most once per instance.
   - `decode(data: Uint8Array, onProgress?: (percent: number) => void): Promise<DecodedImage>`: Decodes the HEIC bytes to raw RGBA, with optional progress callback (normalized to finite `0`–`100`). Returns JS-owned pixel data — safe to use after `free()`. The result carries an optional `orientation` field (`2`–`8`, EXIF semantics) when the stored pixels need a rotation for display that the decoder did not itself apply (EXIF-tag-only files); absent or `1` means the pixels are upright. Safe to call after `free()`: the instance transparently re-initializes.
+  - `decodeAll(data: Uint8Array, onProgress?: (percent: number) => void): Promise<DecodedImage[]>`: Decodes every top-level image of one container — primary first; thumbnails, grid tiles, and aux sources excluded. Each image's 0–100 progress events map into the global `[i, i+1)/count` band; the loop yields between images so the UI can breathe; per-image failures name their position ("image *i* of *N*"). The cumulative payload (pixels + EXIF bytes) is capped at 1 GiB — exceeding it rejects with `decode_failed`. This is also the multi-image path for custom WASM hosting: configure `wasmBinary`/`locateFile` on the instance and call `decodeAll` directly (`decodeHeicAll` has no decoder injection).
   - `free(): void`: Releases the WASM module and decoder instance. Idempotent, and safe to call while `initialize()` is in flight (the in-flight load is discarded).
 
 ### Error handling
@@ -675,7 +678,7 @@ All errors thrown by this library are `HeicConverterError` instances (`extends E
 
 | `code` | Thrown by | Meaning |
 | --- | --- | --- |
-| `invalid_input` | all conversion APIs | Unsupported input type; non-boolean `applyOrientation`/`continueOnError`/`reuseDecoders`/`preserveExif`, unknown `output`, malformed `signal`; or worker helper called with a `decoder` |
+| `invalid_input` | all APIs (conversion + raw decode) | Unsupported input type; non-boolean `applyOrientation`/`continueOnError`/`reuseDecoders`/`preserveExif`, `nativeDecode` outside `true`/`false`/`'auto'`, unknown `output`, malformed `signal`; or worker helper called with a `decoder` |
 | `invalid_quality` | all conversion APIs | `quality` outside `0.0`–`1.0` or not a finite number |
 | `invalid_resize` | all conversion APIs | `scale`/`maxWidth`/`maxHeight` not positive finite numbers, or target size exceeds 16384 px |
 | `invalid_format` | all conversion APIs | Unknown `to` value, or `maxBytes` combined with `to: 'png'`/`'svg'` |
@@ -683,14 +686,14 @@ All errors thrown by this library are `HeicConverterError` instances (`extends E
 | `invalid_concurrency` | all conversion APIs | `concurrency` (batch) or `maxConcurrentWorkers` (worker APIs) is not an integer between 1 and 64 |
 | `invalid_max_bytes` | all conversion APIs | `maxBytes` is not a positive safe integer |
 | `max_bytes_load_failed` | all conversion APIs with `maxBytes` | The lazily imported encode-budget chunk (`dist/encode-budget-*.mjs`) could not be fetched — deploy every file in `dist/` together, or omit `maxBytes`; inspect `error.cause` |
-| `decoder_init_failed` | `convertHeic`, `convertMany` | WASM module could not be loaded (missing asset, CSP block) |
-| `decode_failed` | `convertHeic`, `convertMany` | Invalid/corrupt HEIC bytes |
+| `decoder_init_failed` | all APIs (conversion + raw decode) | WASM module could not be loaded (missing asset, CSP block) |
+| `decode_failed` | all APIs (conversion + raw decode) | Invalid/corrupt HEIC bytes; on `decodeHeicAll`, also an unparseable container, a per-image failure (the message names the position), or an over-budget collection |
 | `inspect_load_failed` | `getHeicInfo` | The lazily imported container-inspection chunk (`dist/inspect-walker-*.mjs`) could not be fetched — deploy every file in `dist/` together; `isHeic()` needs no chunk |
 | `unsupported_environment` | `convertHeic`, `convertMany` | No canvas APIs (e.g. Node.js); the worker APIs fail with `worker_unsupported` there instead. Decode raw RGBA via `LibheifDecoder` |
 | `render_encode_failed` | `convertHeic`, `convertMany` | Canvas render/encode failure (bad dimensions, `toBlob` returned null) |
 | `format_unsupported` | `convertHeic`, `convertMany` | The canvas cannot encode the requested format (e.g. `avif` on Safari) |
-| `aborted` | all conversion APIs | The `AbortSignal` was aborted before the work completed |
-| `progress_callback_failed` | all conversion APIs | The host `onProgress` callback threw; message attributes the failure |
+| `aborted` | all APIs (conversion + raw decode) | The `AbortSignal` was aborted before the work completed |
+| `progress_callback_failed` | all APIs (conversion + raw decode) | The host `onProgress` callback threw; message attributes the failure |
 | `worker_unsupported` | `convertHeicInWorker`, `convertManyInWorker` | No global `Worker` (e.g. Node.js) |
 | `worker_create_failed` | `convertHeicInWorker`, `convertManyInWorker` | `new Worker(...)` threw (wrong URL, MIME type) |
 | `worker_post_failed` | `convertHeicInWorker`, `convertManyInWorker` | `postMessage` threw (non-cloneable option) |
@@ -699,7 +702,7 @@ All errors thrown by this library are `HeicConverterError` instances (`extends E
 | `worker_load_failed` | `convertHeicInWorker`, `convertManyInWorker` | The lazily imported worker chunk (`dist/worker-*.mjs`) could not be fetched — deploy every file in `dist/` together, check your bundler emitted the chunk, and inspect `error.cause`; use `convertHeic` to convert in the current thread |
 | `batch_item_failed` | `convertMany`, `convertManyInWorker` | One or more items failed; see `itemIndex`/`itemTotal`/`failedCount`/`cause` |
 
-Option validation for **all four** conversion APIs runs on the main thread before any worker is created, so a bad option keeps its own code. One ordering note: `convertHeicInWorker`/`convertManyInWorker` resolve the worker chunk before the implementation runs, so when that chunk itself cannot be fetched the failure is `worker_load_failed` regardless of other option problems — the original failure stays on `cause`. Stage errors raised *inside* a worker (decode, render, unsupported format) come back stringified under `worker_failed` — the numeric `code` does not survive the worker boundary; match on the message instead.
+Option validation runs on the main thread in **all six entry points** — the four conversion APIs (before any worker is created) and the two raw-decode entry points — so a bad option keeps its own code. One ordering note: `convertHeicInWorker`/`convertManyInWorker` resolve the worker chunk before the implementation runs, so when that chunk itself cannot be fetched the failure is `worker_load_failed` regardless of other option problems — the original failure stays on `cause`. Stage errors raised *inside* a worker (decode, render, unsupported format) come back stringified under `worker_failed` — the numeric `code` does not survive the worker boundary; match on the message instead.
 
 ```typescript
 import { convertHeic, type HeicConverterErrorCode } from '@keeratita/heic-converter';

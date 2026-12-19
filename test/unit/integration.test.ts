@@ -2,7 +2,7 @@ import { describe, it, expect, beforeAll, vi } from 'vitest';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { convertHeic, LibheifDecoder, decodeHeic } from '../../src/index';
+import { convertHeic, LibheifDecoder, decodeHeic, getHeicInfo } from '../../src/index';
 import { normalizeOrientationTag } from '../../src/render/exif';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -398,6 +398,99 @@ describe.skipIf((!hasWasm || !hasFixture) && !isCI)('Integration Tests - Real WA
         expect(image.width).toBeGreaterThan(0);
         expect(image.data.length).toBe(image.width * image.height * 4);
       }
+    } finally {
+      decoder.free();
+    }
+  });
+
+  it('should map per-image progress into one monotonic 0-100 band through the real hooks', async () => {
+    // The mocked suite pins the band math at the wrapper seam; this proves
+    // the per-image __progressCb install/restore loop across consecutive
+    // _heic_decode_at calls against libheif's actual hooks — the one joint
+    // the mocks cannot represent.
+    const bytes = new Uint8Array(fs.readFileSync(MULTI_IMAGE_FIXTURE_PATH));
+    const decoder = new LibheifDecoder({ wasmBinary });
+    try {
+      const seen: number[] = [];
+      const images = await decoder.decodeAll(bytes, (percent) => seen.push(percent));
+      expect(images).toHaveLength(2);
+      expect(seen.length).toBeGreaterThan(0);
+      for (const percent of seen) {
+        expect(percent).toBeGreaterThanOrEqual(0);
+        expect(percent).toBeLessThanOrEqual(100);
+      }
+      // libheif's start hook fires 0 for the first image; the last image's
+      // end hook maps to exactly 100.
+      expect(seen[0]).toBe(0);
+      expect(seen[seen.length - 1]).toBe(100);
+    } finally {
+      decoder.free();
+    }
+  });
+
+  it('should put the primary first even when pitm names a non-first item', async () => {
+    // The committed fixtures trivialize the C++ swap (pitm is already at the
+    // top of their top-level order). Byte-edit a COPY of the fixture's pitm
+    // id 1 → 2 in memory: the reordering must make images[0] the green item,
+    // matching what the single-image decode returns.
+    const edited = new Uint8Array(fs.readFileSync(MULTI_IMAGE_FIXTURE_PATH));
+    // Locate the pitm box: the 'pitm' fourcc is the type field; v0 content is
+    // version+flags (4 bytes) then the u16 big-endian item id.
+    let pitmAt = -1;
+    for (let i = 0; i + 10 <= edited.length; i++) {
+      if (
+        edited[i] === 0x70 /* p */ &&
+        edited[i + 1] === 0x69 /* i */ &&
+        edited[i + 2] === 0x74 /* t */ &&
+        edited[i + 3] === 0x6d /* m */
+      ) {
+        pitmAt = i;
+        break;
+      }
+    }
+    expect(pitmAt, 'fixture has no pitm box').toBeGreaterThan(-1);
+    const idOff = pitmAt + 8; // type(4) + version/flags(4)
+    expect((edited[idOff] << 8) | edited[idOff + 1], 'sanity: pitm reads 1').toBe(1);
+    edited[idOff] = 0;
+    edited[idOff + 1] = 2;
+
+    const decoder = new LibheifDecoder({ wasmBinary });
+    try {
+      const images = await decoder.decodeAll(edited);
+      expect(images).toHaveLength(2);
+      const { createHash } = await import('crypto');
+      const sha = (d: Uint8ClampedArray): string =>
+        createHash('sha256')
+          .update(Buffer.from(d.buffer, d.byteOffset, d.length))
+          .digest('hex');
+      // images[0] is the single-image decode's result (now the green item),
+      // and the remaining image follows.
+      const single = await decoder.decode(edited);
+      expect(sha(images[0].data)).toBe(sha(single.data));
+      expect(sha(images[1].data)).not.toBe(sha(single.data));
+      // Green-dominant first pixel (the edited primary), not red.
+      expect(images[0].data[1]).toBeGreaterThan(images[0].data[0]);
+    } finally {
+      decoder.free();
+    }
+  });
+
+  it('should keep decodeAll and the peek walker in parity on the UDR fixture', async () => {
+    // The two classifiers diverge on exotic containers by design (the docs
+    // say so); this pins the parity on the fixture most likely to move on a
+    // libheif bump: the real iPhone 17 Pro Max UDR capture (grid + gain map +
+    // aux items → 1 top-level image on both sides).
+    const udr = new Uint8Array(
+      fs.readFileSync(path.resolve(__dirname, '../fixtures/iphone17-pro-max-udr.heic'))
+    );
+    const info = await getHeicInfo(udr);
+    expect(info).not.toBeNull();
+    expect(info!.imageCount).toBe(1);
+    const decoder = new LibheifDecoder({ wasmBinary });
+    try {
+      const images = await decoder.decodeAll(udr);
+      expect(images).toHaveLength(info!.imageCount);
+      expect([images[0].width, images[0].height]).toEqual([5712, 4284]);
     } finally {
       decoder.free();
     }

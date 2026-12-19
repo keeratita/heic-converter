@@ -1,6 +1,7 @@
 import { LibheifDecoder } from './wasm';
 import { DecoderPool } from './wasm/pool';
 import { nativeDecodeEligible, pickDecodeStrategy } from './strategy';
+import { initializeDecoder } from './decode';
 import {
   renderAndEncode,
   assertEncodeEnvironment,
@@ -291,18 +292,10 @@ export async function convertHeic<S extends OutputShape = 'blob'>(
     // 4. Initialize and decode. A failed native attempt degrades
     // transparently: retry once with libheif, the reference decoder.
     const progress = progressGateFor(options?.onProgress);
-    const initAndDecode = async (strategy: IHeicDecoder): Promise<DecodedImage> => {
-      try {
-        await strategy.initialize();
-      } catch (error) {
-        throw new HeicConverterError(
-          'decoder_init_failed',
-          Messages.DecoderInitFailed(error instanceof Error ? error.message : String(error)),
-          { cause: error }
-        );
-      }
+    const initAndDecode = async (candidate: IHeicDecoder): Promise<DecodedImage> => {
+      await initializeDecoder(candidate);
       throwIfAborted(signal);
-      return strategy.decode(buffer, progress ? progress.report : undefined);
+      return candidate.decode(buffer, progress ? progress.report : undefined);
     };
 
     let decoded: DecodedImage;

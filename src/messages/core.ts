@@ -120,6 +120,11 @@ export const Messages = {
     `HEIC decoding failed: ${detail} (input: ${bytes} bytes)`,
   DecodeCountFailed: (bytes: number): string =>
     `Failed to enumerate the images in the HEIC data (${bytes} bytes — is the container truncated or malformed?)`,
+  DecodeImageFailed: (index: number, total: number, message: string): string =>
+    `HEIC decoding failed at image ${index} of ${total}: ${message}`,
+  DecodeAllPayloadExceeded: (bytes: number, budget: number, images: number): string =>
+    `HEIC decoding failed: the multi-image payload budget was exceeded — ${images} image(s) decoded, ` +
+    `${bytes} of ${budget} bytes (the container is adversarial or the collection is unusually large)`,
   DecodeFaulted: (bytes: number): string =>
     `Decoder faulted on a ${bytes}-byte image (out of memory, or a corrupted WebAssembly instance); retry — a faulted pooled decoder is discarded, not reused`,
   ProgressCallbackThrew: (message: string): string =>

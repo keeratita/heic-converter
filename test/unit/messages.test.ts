@@ -31,6 +31,12 @@ describe('Messages', () => {
       expect(Messages.NativeDecodeInvalid('yes')).toBe(
         "nativeDecode must be true, false, or 'auto', got: yes"
       );
+      expect(Messages.DecodeImageFailed(2, 3, 'boom')).toBe(
+        'HEIC decoding failed at image 2 of 3: boom'
+      );
+      expect(Messages.DecodeAllPayloadExceeded(1024, 2048, 1)).toBe(
+        'HEIC decoding failed: the multi-image payload budget was exceeded — 1 image(s) decoded, 1024 of 2048 bytes (the container is adversarial or the collection is unusually large)'
+      );
       expect(Messages.UnsupportedInputType('[object Object]')).toContain('Got: [object Object]');
       expect(Messages.DecoderInitFailed('boom')).toContain('Failed to initialize HEIC decoder: boom');
       expect(Messages.DecoderInitFailed('boom')).toContain('wasm-unsafe-eval');

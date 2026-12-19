@@ -535,10 +535,15 @@ DecodeResult* heic_decode(uintptr_t heap_ptr, uint32_t len) {
 }
 
 // Number of top-level images in the file (thumbnails, grid tiles, and aux
-// sources excluded — libheif's semantics, the same ones the JS container
-// walker mirrors for its imageCount). -1 when the container cannot be
-// parsed; JS maps that to decode_failed. Bounded by libheif's max_items
-// security limit, so a crafted file cannot inflate the enumeration.
+// sources excluded — libheif's semantics; this matches the JS container
+// walker's imageCount on standard containers, but libheif additionally
+// enumerates item types this build cannot decode and omits hidden items, so
+// exotic containers can diverge). -1 when the container cannot be parsed;
+// JS maps that to decode_failed. The int32 ABI carries no detail channel:
+// the parse detail is discarded here deliberately — JS routes the failure
+// through heic_decode to surface it (see src/wasm/wrapper.ts decodeAll).
+// Bounded by libheif's max_items security limit, so a crafted file cannot
+// inflate the enumeration.
 int32_t heic_image_count(uintptr_t heap_ptr, uint32_t len) {
     if (heap_ptr == 0 || len == 0) {
         return -1;
