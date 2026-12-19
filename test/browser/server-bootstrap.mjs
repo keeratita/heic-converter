@@ -14,7 +14,10 @@ const SERVER_PATH = path.join(__dirname, 'server.mjs');
 
 async function isServerUp() {
   try {
-    const res = await fetch(`${BASE_URL}/`);
+    // Bounded probe: a listener that accepts connections but never responds
+    // must not hang the harness — the catch maps the timeout to "not up",
+    // so the wait loop fails fast (and startServerIfAbsent kills the child).
+    const res = await fetch(`${BASE_URL}/`, { signal: AbortSignal.timeout(2000) });
     return res.ok;
   } catch {
     return false;

@@ -378,6 +378,12 @@ export class LibheifDecoder implements IHeicDecoder {
     onProgress?: (percent: number) => void,
     signal?: AbortSignal
   ): Promise<DecodedImage[]> {
+    // Cancellation first: a guaranteed-aborted call must not pay for the
+    // WASM module load — every other entry point lets `aborted` win over
+    // init-stage errors.
+    if (signal?.aborted) {
+      throw new HeicConverterError('aborted', Messages.Aborted);
+    }
     if (!this.module) {
       await this.initialize();
     }
@@ -385,9 +391,6 @@ export class LibheifDecoder implements IHeicDecoder {
     if (!module) {
       // A concurrent `free()` (or a raced initialization) dropped the module.
       throw new HeicConverterError('decode_failed', Messages.DecoderFreedDuringDecode);
-    }
-    if (signal?.aborted) {
-      throw new HeicConverterError('aborted', Messages.Aborted);
     }
 
     let inputPtr = 0;

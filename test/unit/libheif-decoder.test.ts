@@ -943,6 +943,9 @@ describe('LibheifDecoder (mocked glue)', () => {
         .decodeAll(new Uint8Array([1]), undefined, controller.signal)
         .catch((e) => e);
       expect(error.code).toBe('aborted');
+      // Cancellation beats init-stage work: the module load itself is
+      // skipped, so nothing is allocated or decoded.
+      expect(mockState.factory).not.toHaveBeenCalled();
       expect(mockState.state.malloc).not.toHaveBeenCalled();
       expect(mockState.state.heicDecodeAt).not.toHaveBeenCalled();
     });
@@ -963,6 +966,10 @@ describe('LibheifDecoder (mocked glue)', () => {
         .catch((e) => e);
       expect(error.code).toBe('aborted');
       expect(mockState.state.heicDecodeAt).toHaveBeenCalledTimes(1);
+      // The abort path still releases: image 0's result and the uploaded
+      // input slot (the guarded cleanups run on every exit).
+      expect(mockState.state.resultFree).toHaveBeenCalledTimes(1);
+      expect(mockState.state.free).toHaveBeenCalledTimes(1);
     });
 
     it('faults the instance when a per-image decode traps', async () => {
