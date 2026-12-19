@@ -40,6 +40,7 @@ interface ConvertMockState {
   renderAndEncodeMock: ReturnType<typeof vi.fn>;
   assertEncodeEnvironmentMock: ReturnType<typeof vi.fn>;
   assertEncodeCapabilityMock: ReturnType<typeof vi.fn>;
+  assertBackgroundColorMock: ReturnType<typeof vi.fn>;
   defaultDecodedImage: DecodedImage;
   decoderInstances: MockDecoderInstance[];
   decodeImpl: DecodeImpl | null;
@@ -58,6 +59,7 @@ export const mockState: ConvertMockState = {
   renderAndEncodeMock: vi.fn(async () => defaultBlob()),
   assertEncodeEnvironmentMock: vi.fn(),
   assertEncodeCapabilityMock: vi.fn(),
+  assertBackgroundColorMock: vi.fn(),
   defaultDecodedImage: {
     width: 1,
     height: 1,
@@ -194,6 +196,7 @@ export function resetConvertMocks(overrides?: {
   mockState.renderAndEncodeMock.mockImplementation(overrides?.renderAndEncode ?? (async () => defaultBlob()));
   mockState.assertEncodeEnvironmentMock.mockReset();
   mockState.assertEncodeCapabilityMock.mockReset();
+  mockState.assertBackgroundColorMock.mockReset();
   mockState.decoderInstances.length = 0;
   mockState.decodeImpl = overrides?.decodeImpl ?? null;
   mockState.decodeAllImpl = overrides?.decodeAllImpl ?? null;

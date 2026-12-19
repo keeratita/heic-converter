@@ -19,7 +19,16 @@ const isBuilt = existsSync(`${DIST}/index.mjs`);
 // publicDir would silently delete every guard in this file.
 const isCI = !!process.env.CI;
 
-// 32_000 (from 31_500): the Live Photo wrappers (`src/livp.ts`) — the thin
+// 33_000 (from 32_000): the N6 render options' irreducible eager surface —
+// `assertBackgroundColor`'s canary gate (a pre-decode contract: it must reject
+// an unparsable color before any decoder work in all four entry points), the
+// `colorSpace`/`background` union+type validators, two message builders, and
+// the conditional render-options tail in `convertHeic`. Measured 2026-12-19:
+// CJS 32,581 B, ESM 30,407 B raw / 11,202 gz. Audited: the bag rides ONLY
+// when an option is set (nine-positional call shape preserved), and nothing
+// here is deferrable — validation-before-decode is the repo's own rule.
+// ~419 B of headroom keeps the tripwire sensitive.
+// Earlier: 32_000 (from 31_500): the Live Photo wrappers (`src/livp.ts`) — the thin
 // eager side of `isLivp`/`heicFromLivp` (input-type resolution, the lazy
 // `livp-walker` fetch, and the `LivpLoadFailed` builder). Measured 2026-12-19:
 // CJS 31,415 B, ESM 29,356 B raw / 10,887 gz. Audited: the ZIP/EOCD/CD parser,
@@ -64,7 +73,7 @@ const isCI = !!process.env.CI;
 // Earlier history: 23_500 (from 23_000)
 // covered the native-chunk breadcrumb and fallback error-class
 // discrimination, which are entry-thread logic for the same reason.
-const EAGER_BUDGET_BYTES = 32_000;
+const EAGER_BUDGET_BYTES = 33_000;
 // A hoisted implementation leaves a re-export stub on the dynamic edge, so the
 // `import()` check alone passes.
 const DEFERRED_CHUNK_MIN_BYTES = 1_000;
@@ -106,7 +115,10 @@ const DEFERRED_MODULES: Array<{ prefix: string; min: number }> = [
 // (`isLivp`/`heicFromLivp` + `LivpLoadFailed`) then grew the eager graph to
 // 29,356 B raw / 10,887 gz ESM (CJS 31,415 — budget raised to 32,000; the ZIP
 // parser stayed in the lazy `livp-walker-*.mjs`, 5,183 raw / 2,254 gz) and
-// first-decode to 246,339 gz (glue/wasm unchanged).
+// first-decode to 246,339 gz (glue/wasm unchanged). The N6 render options
+// (`assertBackgroundColor` canary gate + union/type validators + conditional
+// bag tail) then grew the eager graph to 30,407 B raw / 11,202 gz ESM
+// (CJS 32,581 — budget raised to 33,000) and first-decode to 246,654 gz.
 // Dropping
 // `-DNDEBUG` costs 5,877 B gz — below these ceilings' resolution, so that flag
 // is pinned by build-wasm-script.test.ts instead. Ceilings sit well under the

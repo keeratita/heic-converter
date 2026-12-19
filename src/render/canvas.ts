@@ -262,6 +262,69 @@ function createCanvas(width: number, height: number): HTMLCanvasElement | Offscr
   throw new HeicConverterError('unsupported_environment', Messages.CanvasUnsupported);
 }
 
+/**
+ * The render-stage options bag — the 10th `renderAndEncode` parameter. Named
+ * fields so future render options never churn the frozen nine-positional
+ * prefix. Internal: not re-exported from the package entry.
+ */
+export interface RenderOptions {
+  colorSpace?: 'srgb' | 'display-p3';
+  background?: string;
+}
+
+// The single 2D-context seam: the color space rides on the creation-time
+// settings (the OffscreenCanvas constructor takes only (width, height) —
+// there is no constructor-level color space). Engines that ignore the request
+// yield an sRGB context and we proceed silently — unlike AVIF there is no
+// mislabel hazard. The settings argument is passed ONLY when requested so
+// existing getContext('2d') call shapes (and their test mocks) stay exact.
+function getContext2D(
+  canvas: HTMLCanvasElement | OffscreenCanvas,
+  colorSpace?: 'srgb' | 'display-p3'
+): CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | null {
+  if (colorSpace !== undefined) {
+    return canvas.getContext('2d', { colorSpace }) as
+      | CanvasRenderingContext2D
+      | OffscreenCanvasRenderingContext2D
+      | null;
+  }
+  return canvas.getContext('2d') as CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | null;
+}
+
+/**
+ * Pre-decode semantic gate for `background`: parses the CSS color on a
+ * throwaway 1×1 canvas so an unparsable value rejects with `invalid_input`
+ * BEFORE any decoder work (the repo's validate-before-decode rule). An
+ * unparsable assignment leaves `fillStyle` unchanged, so the candidate is
+ * tried against three distinct canaries: a valid color normalizes to one of
+ * them at most (and differs from the others), while an invalid one never
+ * moves — three distinct canaries make the verdict collision-free (two
+ * would falsely reject a candidate equal to the second canary). DOM-less
+ * realms never reach here — the environment gate (`assertEncodeEnvironment`)
+ * fires first, as with every canvas-dependent path.
+ */
+export function assertBackgroundColor(background?: string): void {
+  if (background === undefined) return;
+  const canvas = createCanvas(1, 1);
+  const ctx = getContext2D(canvas);
+  if (!ctx) {
+    throw new HeicConverterError('render_encode_failed', Messages.ContextUnavailable);
+  }
+  let parsed = false;
+  for (const canary of ['#f0f1f2', '#e0e1e2', '#d0d1d2']) {
+    ctx.fillStyle = canary;
+    ctx.fillStyle = background;
+    if (ctx.fillStyle !== canary) {
+      parsed = true;
+      break;
+    }
+  }
+  releaseCanvas(canvas);
+  if (!parsed) {
+    throw new HeicConverterError('invalid_input', Messages.BackgroundInvalid(background));
+  }
+}
+
 // Releases the backing store of a canvas so its memory can be reclaimed
 // before a long-running encode step.
 function releaseCanvas(canvas: HTMLCanvasElement | OffscreenCanvas): void {
@@ -397,7 +460,11 @@ async function withExif(
  * Renders `DecodedImage` pixel data onto a canvas and encodes it into the
  * target format. `maxBytes` (validated lossy-only) turns the encode stage
  * into a bounded quality search over the SAME raster; `signal` lets an
- * abort land between encode attempts.
+ * abort land between encode attempts. `renderOptions` (the 10th, trailing
+ * bag) carries the render-stage options that must not churn the frozen
+ * nine-positional prefix: `colorSpace` tags every canvas of the conversion
+ * through the context-creation settings, and `background` composites the
+ * raster over a matte color before encode.
  */
 export async function renderAndEncode(
   decoded: DecodedImage,
@@ -408,7 +475,8 @@ export async function renderAndEncode(
   crop?: CropOptions,
   preserveExif = false,
   maxBytes?: number,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  renderOptions?: RenderOptions
 ): Promise<Blob> {
   // Reject unknown formats before any canvas or pixel work.
   validateFormat(format);
@@ -467,22 +535,34 @@ export async function renderAndEncode(
   const needsResize = target.width !== regionWidth || target.height !== regionHeight;
   const needsTransform = matrix !== null || crop !== undefined;
 
+  const colorSpace = renderOptions?.colorSpace;
+  const background = renderOptions?.background;
   const canvas = createCanvas(target.width, target.height);
-  const ctx = canvas.getContext('2d') as CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | null;
+  const ctx = getContext2D(canvas, colorSpace);
   if (!ctx) {
     throw new HeicConverterError('render_encode_failed', Messages.ContextUnavailable);
   }
 
-  if (needsTransform || needsResize) {
+  // `background` forces the source-canvas path even without transform/resize:
+  // `putImageData` on the target would OVERWRITE the matte, so the raster is
+  // drawn through instead (alpha composites naturally over the fill).
+  if (needsTransform || needsResize || background !== undefined) {
     // Pixels land on a full-resolution source canvas first; the browser's
     // high-quality resampling (and, when pending, the EXIF orientation and
     // the crop translation) is applied by drawing it through a transform.
     const sourceCanvas = createCanvas(width, height);
-    const sourceCtx = sourceCanvas.getContext('2d') as CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | null;
+    const sourceCtx = getContext2D(sourceCanvas, colorSpace);
     if (!sourceCtx) {
       throw new HeicConverterError('render_encode_failed', Messages.ContextUnavailable);
     }
     writeImageData(sourceCtx, data, width, height);
+    if (background !== undefined) {
+      // Fill BEFORE any transform/draw: the fill covers the post-transform
+      // target geometry in device space, and the source then composites
+      // over it. (The target ctx has no transform set yet at this point.)
+      ctx.fillStyle = background;
+      ctx.fillRect(0, 0, target.width, target.height);
+    }
     if (needsTransform) {
       // Compose stored → display (orientation matrix) → crop translate →
       // resize scale in one canvas transform: `setTransform` maps stored

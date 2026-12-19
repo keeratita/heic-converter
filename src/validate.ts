@@ -32,6 +32,8 @@ export function validateConvertOptions(options?: {
   preserveExif?: boolean | 'safe';
   nativeDecode?: boolean | 'auto';
   maxBytes?: number;
+  colorSpace?: 'srgb' | 'display-p3';
+  background?: string;
   exif?: ExifEditOptions;
   maxWidth?: number;
   maxHeight?: number;
@@ -57,6 +59,8 @@ export function validateConvertOptions(options?: {
   validatePreserveExif(options?.preserveExif);
   validateExifEdits(options);
   validateNativeDecode(options?.nativeDecode);
+  validateColorSpace(options?.colorSpace);
+  validateBackground(options?.background);
   // `validateResize` no-ops when no knob is set — a "does any knob exist"
   // pre-check would duplicate that knowledge at every call site.
   validateResize(options);
@@ -152,6 +156,21 @@ function validateNativeDecode(value: unknown): void {
 function validatePreserveExif(value: unknown): void {
   if (value !== undefined && value !== true && value !== false && value !== 'safe') {
     throw new HeicConverterError('invalid_input', Messages.PreserveExifInvalid(value));
+  }
+}
+
+function validateColorSpace(value: unknown): void {
+  if (value !== undefined && value !== 'srgb' && value !== 'display-p3') {
+    throw new HeicConverterError('invalid_input', Messages.ColorSpaceInvalid(value));
+  }
+}
+
+// Type-only up front: the SEMANTIC parse (a real CSS color the canvas
+// accepts) is the pre-decode `assertBackgroundColor` gate in render/canvas.ts,
+// which needs a canvas realm.
+function validateBackground(value: unknown): void {
+  if (value !== undefined && (typeof value !== 'string' || value.length === 0)) {
+    throw new HeicConverterError('invalid_input', Messages.BackgroundInvalid(value));
   }
 }
 

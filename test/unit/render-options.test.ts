@@ -1,0 +1,408 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { renderAndEncode, assertBackgroundColor } from '../../src/render/canvas';
+import { HeicConverterError } from '../../src/errors';
+import type { DecodedImage } from '../../src/types';
+
+// Canvas-realm mocks: `document.createElement` yields independent canvases
+// (target first, source second on the composite path), each with its own
+// context spy; `OffscreenCanvas` is undefined so the HTMLCanvasElement path
+// runs. The shared context emulates the one behavior the canary gate depends
+// on: an unparsable `fillStyle` assignment leaves the previous value.
+
+interface MockContext {
+  fillStyle: string;
+  fillRect: ReturnType<typeof vi.fn>;
+  putImageData: ReturnType<typeof vi.fn>;
+  createImageData: ReturnType<typeof vi.fn>;
+  drawImage: ReturnType<typeof vi.fn>;
+  setTransform: ReturnType<typeof vi.fn>;
+}
+
+interface MockCanvasObject {
+  width: number;
+  height: number;
+  getContext: ReturnType<typeof vi.fn>;
+  toBlob: ReturnType<typeof vi.fn>;
+}
+
+const decodedImage = (width = 2, height = 2): DecodedImage => ({
+  width,
+  height,
+  data: new Uint8ClampedArray(width * height * 4).fill(255),
+});
+
+// The mock's CSS-color acceptance: the same shape a real engine validates
+// loosely (hex, rgb()/rgba(), a few named colors); everything else is
+// "unparsable" and leaves fillStyle unchanged.
+const VALID_COLOR =
+  /^(#([0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$|rgba?\(\s*[\d.,%\s]+\)$|white$|black$|red$|transparent$)/;
+
+const makeContext = (calls?: string[]): MockContext => {
+  let fillStyle = '#000000';
+  const ctx: MockContext = {
+    get fillStyle() {
+      return fillStyle;
+    },
+    set fillStyle(value: string) {
+      // An invalid assignment is ignored, exactly like the real property.
+      if (VALID_COLOR.test(value)) fillStyle = value;
+    },
+    fillRect: vi.fn(() => calls?.push('fillRect')),
+    putImageData: vi.fn(() => calls?.push('putImageData')),
+    createImageData: vi.fn((w: number, h: number) => ({ data: new Uint8ClampedArray(w * h * 4) })),
+    drawImage: vi.fn(() => calls?.push('drawImage')),
+    setTransform: vi.fn(() => calls?.push('setTransform')),
+  } as unknown as MockContext;
+  return ctx;
+};
+
+describe('assertBackgroundColor — pre-decode semantic gate', () => {
+  let originalDocument: typeof document;
+  let originalOffscreenCanvas: typeof OffscreenCanvas;
+  let originalImageData: typeof ImageData;
+  let createdCanvases: MockCanvasObject[];
+
+  beforeEach(() => {
+    originalDocument = global.document;
+    originalOffscreenCanvas = global.OffscreenCanvas;
+    originalImageData = global.ImageData;
+    createdCanvases = [];
+    global.document = {
+      createElement: vi.fn(() => {
+        const canvas: MockCanvasObject = {
+          width: 0,
+          height: 0,
+          getContext: vi.fn(() => makeContext()),
+          toBlob: vi.fn(),
+        };
+        createdCanvases.push(canvas);
+        return canvas as unknown as HTMLCanvasElement;
+      }),
+    } as unknown as typeof document;
+    global.OffscreenCanvas = undefined as unknown as typeof OffscreenCanvas;
+    global.ImageData = class MockImageData {
+      data: Uint8ClampedArray;
+      width: number;
+      height: number;
+      constructor(data: Uint8ClampedArray, width: number, height: number) {
+        this.data = data;
+        this.width = width;
+        this.height = height;
+      }
+    } as unknown as typeof ImageData;
+  });
+
+  afterEach(() => {
+    global.document = originalDocument;
+    global.OffscreenCanvas = originalOffscreenCanvas;
+    global.ImageData = originalImageData;
+  });
+
+  it('no-ops for an absent background (no canvas created)', () => {
+    assertBackgroundColor(undefined);
+    expect(createdCanvases).toHaveLength(0);
+  });
+
+  it.each(['#000', 'white', 'rgb(10 20 30)', 'rgba(0, 0, 0, 0.5)', 'transparent'])(
+    'accepts the valid color %s',
+    (color) => {
+      expect(() => assertBackgroundColor(color)).not.toThrow();
+      expect(createdCanvases).toHaveLength(1);
+      // The throwaway canvas is released (HTMLCanvasElement path zeroes it).
+      expect(createdCanvases[0].width).toBe(0);
+    }
+  );
+
+  it.each(['#f0f1f2', '#e0e1e2', '#d0d1d2'])(
+    'accepts %s despite equaling a canary (collision-free disambiguation)',
+    (color) => {
+      // A two-canary scheme would falsely reject these; three distinct
+      // canaries make every valid color move off at least one.
+      expect(() => assertBackgroundColor(color)).not.toThrow();
+    }
+  );
+
+  it.each(['not-a-color', '#12345', 'rgb(10 20 30', 'blueish', '42'])(
+    'rejects the unparsable color %s with invalid_input',
+    (color) => {
+      const error = (() => {
+        try {
+          assertBackgroundColor(color);
+          return null;
+        } catch (e) {
+          return e;
+        }
+      })();
+      expect(error).toBeInstanceOf(HeicConverterError);
+      expect((error as HeicConverterError).code).toBe('invalid_input');
+      expect((error as Error).message).toContain('background must be a non-empty CSS color');
+    }
+  );
+
+  it('maps a context-unavailable realm to render_encode_failed', () => {
+    global.document = {
+      createElement: vi.fn(() => ({
+        width: 0,
+        height: 0,
+        getContext: vi.fn(() => null),
+        toBlob: vi.fn(),
+      })),
+    } as unknown as typeof document;
+    const error = (() => {
+      try {
+        assertBackgroundColor('#000');
+        return null;
+      } catch (e) {
+        return e;
+      }
+    })();
+    expect(error).toBeInstanceOf(HeicConverterError);
+    expect((error as HeicConverterError).code).toBe('render_encode_failed');
+  });
+});
+
+describe('renderAndEncode — render options bag', () => {
+  let mockCtx: MockContext;
+  let createdCanvases: MockCanvasObject[];
+  let contextResults: unknown[];
+  let toBlobImpl: (
+    callback: (blob: Blob | null) => void,
+    type?: string,
+    quality?: number
+  ) => void;
+  let callOrder: string[];
+  let originalDocument: typeof document;
+  let originalOffscreenCanvas: typeof OffscreenCanvas;
+  let originalImageData: typeof ImageData;
+
+  beforeEach(() => {
+    originalDocument = global.document;
+    originalOffscreenCanvas = global.OffscreenCanvas;
+    originalImageData = global.ImageData;
+    createdCanvases = [];
+    contextResults = [];
+    callOrder = [];
+    mockCtx = makeContext(callOrder);
+    toBlobImpl = (callback) => callback(new Blob(['blob'], { type: 'image/jpeg' }));
+    global.document = {
+      createElement: vi.fn(() => {
+        const canvas: MockCanvasObject = {
+          width: 0,
+          height: 0,
+          getContext: vi.fn().mockImplementation(() => {
+            if (contextResults.length > 0) return contextResults.shift();
+            return mockCtx;
+          }),
+          toBlob: vi.fn((callback, type?, quality?) => toBlobImpl(callback, type, quality)),
+        };
+        createdCanvases.push(canvas);
+        return canvas as unknown as HTMLCanvasElement;
+      }),
+    } as unknown as typeof document;
+    global.OffscreenCanvas = undefined as unknown as typeof OffscreenCanvas;
+    global.ImageData = class MockImageData {
+      data: Uint8ClampedArray;
+      width: number;
+      height: number;
+      constructor(data: Uint8ClampedArray, width: number, height: number) {
+        this.data = data;
+        this.width = width;
+        this.height = height;
+      }
+    } as unknown as typeof ImageData;
+  });
+
+  afterEach(() => {
+    global.document = originalDocument;
+    global.OffscreenCanvas = originalOffscreenCanvas;
+    global.ImageData = originalImageData;
+  });
+
+  it('passes the color space through the context-creation settings, not the constructor', async () => {
+    // HTMLCanvasElement path: the constructor shape is (createElement, w, h)
+    // — no settings there — and getContext receives the settings object.
+    const getContextSpies: ReturnType<typeof vi.fn>[] = [];
+    global.document = {
+      createElement: vi.fn(() => {
+        const canvas: MockCanvasObject = {
+          width: 0,
+          height: 0,
+          getContext: vi.fn(() => {
+            getContextSpies.push(canvas.getContext as ReturnType<typeof vi.fn>);
+            return mockCtx;
+          }),
+          toBlob: vi.fn((callback) => toBlobImpl(callback)),
+        };
+        createdCanvases.push(canvas);
+        return canvas as unknown as HTMLCanvasElement;
+      }),
+    } as unknown as typeof document;
+
+    await renderAndEncode(decodedImage(), 'jpeg', 0.92, undefined, true, undefined, false, undefined, undefined, {
+      colorSpace: 'display-p3',
+    });
+    expect(getContextSpies).toHaveLength(1);
+    expect(getContextSpies[0]).toHaveBeenCalledWith('2d', { colorSpace: 'display-p3' });
+  });
+
+  it('passes the color space through getContext on OffscreenCanvas too (constructor stays (w, h))', async () => {
+    const ctorArgs: unknown[][] = [];
+    const settingsSeen: unknown[] = [];
+    class MockOffscreenCanvas {
+      width: number;
+      height: number;
+      constructor(w: number, h: number) {
+        ctorArgs.push([w, h]);
+        this.width = w;
+        this.height = h;
+      }
+      getContext(_type: string, settings?: unknown) {
+        settingsSeen.push(settings);
+        return mockCtx;
+      }
+      convertToBlob = vi.fn(
+        async (options?: { type?: string }) =>
+          new Blob(['blob'], { type: options?.type ?? 'image/jpeg' })
+      );
+    }
+    global.OffscreenCanvas = MockOffscreenCanvas as unknown as typeof OffscreenCanvas;
+
+    const decoded: DecodedImage = { ...decodedImage(), orientation: 6 };
+    await renderAndEncode(decoded, 'jpeg', 0.92, undefined, true, undefined, false, undefined, undefined, {
+      colorSpace: 'display-p3',
+    });
+    // Both canvases of the conversion share the requested space; the
+    // constructor never sees settings.
+    expect(ctorArgs).toEqual([
+      [2, 2],
+      [2, 2],
+    ]);
+    expect(settingsSeen).toEqual([{ colorSpace: 'display-p3' }, { colorSpace: 'display-p3' }]);
+  });
+
+  it('keeps the plain getContext("2d") shape when no color space is requested', async () => {
+    const getContextSpy = vi.fn(() => mockCtx);
+    global.document = {
+      createElement: vi.fn(() => {
+        const canvas: MockCanvasObject = {
+          width: 0,
+          height: 0,
+          getContext: getContextSpy,
+          toBlob: vi.fn((callback) => toBlobImpl(callback)),
+        };
+        createdCanvases.push(canvas);
+        return canvas as unknown as HTMLCanvasElement;
+      }),
+    } as unknown as typeof document;
+
+    await renderAndEncode(decodedImage(), 'jpeg', 0.92);
+    expect(getContextSpy).toHaveBeenCalledWith('2d');
+  });
+
+  it('composites the raster over the background on the source-canvas path', async () => {
+    const targetCtx = makeContext(callOrder);
+    const sourceCtx = makeContext(callOrder);
+    contextResults = [targetCtx, sourceCtx];
+
+    await renderAndEncode(decodedImage(), 'jpeg', 0.92, undefined, true, undefined, false, undefined, undefined, {
+      background: '#000',
+    });
+
+    // The matte fills the POST-transform target geometry first, then the
+    // source draws over it; putImageData lands on the SOURCE context (the
+    // direct-write fast path would overwrite the matte).
+    expect(callOrder).toEqual(['putImageData', 'fillRect', 'drawImage']);
+    expect(targetCtx.fillStyle).toBe('#000');
+    expect(targetCtx.fillRect).toHaveBeenCalledWith(0, 0, 2, 2);
+    expect(sourceCtx.putImageData).toHaveBeenCalledOnce();
+    expect(targetCtx.putImageData).not.toHaveBeenCalled();
+  });
+
+  it('fills before the orientation transform (device-space fill)', async () => {
+    const targetCtx = makeContext(callOrder);
+    const sourceCtx = makeContext(callOrder);
+    contextResults = [targetCtx, sourceCtx];
+    const decoded: DecodedImage = { ...decodedImage(), orientation: 6 };
+
+    await renderAndEncode(decoded, 'jpeg', 0.92, undefined, true, undefined, false, undefined, undefined, {
+      background: 'white',
+    });
+    expect(callOrder).toEqual(['putImageData', 'fillRect', 'setTransform', 'drawImage']);
+  });
+
+  it('fills the post-crop and post-resize target geometry', async () => {
+    const targetCtx = makeContext(callOrder);
+    const sourceCtx = makeContext(callOrder);
+    contextResults = [targetCtx, sourceCtx];
+
+    await renderAndEncode(
+      decodedImage(4, 4),
+      'jpeg',
+      0.92,
+      { scale: 0.5 },
+      true,
+      { x: 1, y: 1, width: 2, height: 2 },
+      false,
+      undefined,
+      undefined,
+      { background: '#000' }
+    );
+    // Crop 2×2 → resize scale 0.5 → 1×1 target.
+    expect(targetCtx.fillRect).toHaveBeenCalledWith(0, 0, 1, 1);
+  });
+
+  it('keeps the direct-write fast path when no background is set', async () => {
+    await renderAndEncode(decodedImage(), 'jpeg', 0.92);
+    expect(callOrder).toEqual(['putImageData']);
+    expect(mockCtx.fillStyle).toBe('#000000');
+  });
+
+  it('fills once even when the maxBytes search re-encodes', async () => {
+    let attempts = 0;
+    toBlobImpl = (callback) => {
+      attempts++;
+      // Shrink past the budget on the second attempt so the search ends.
+      callback(new Blob(['x'.repeat(attempts >= 2 ? 10 : 1000)], { type: 'image/jpeg' }));
+    };
+    const targetCtx = makeContext(callOrder);
+    const sourceCtx = makeContext(callOrder);
+    contextResults = [targetCtx, sourceCtx];
+
+    await renderAndEncode(decodedImage(), 'jpeg', 0.92, undefined, true, undefined, false, 50, undefined, {
+      background: '#000',
+    });
+    expect(attempts).toBeGreaterThanOrEqual(2);
+    expect(targetCtx.fillRect).toHaveBeenCalledOnce();
+    expect(sourceCtx.putImageData).toHaveBeenCalledOnce();
+  });
+
+  it('tags every canvas of the conversion with the requested color space', async () => {
+    const targetGetContext = vi.fn(() => {
+      if (contextResults.length > 0) return contextResults.shift();
+      return mockCtx;
+    });
+    const sourceGetContext = vi.fn(() => mockCtx);
+    contextResults = [mockCtx];
+    const canvases: MockCanvasObject[] = [];
+    global.document = {
+      createElement: vi.fn(() => {
+        const canvas: MockCanvasObject = {
+          width: 0,
+          height: 0,
+          getContext: canvases.length === 0 ? targetGetContext : sourceGetContext,
+          toBlob: vi.fn((callback) => toBlobImpl(callback)),
+        };
+        canvases.push(canvas);
+        return canvas as unknown as HTMLCanvasElement;
+      }),
+    } as unknown as typeof document;
+    const decoded: DecodedImage = { ...decodedImage(), orientation: 3 };
+
+    await renderAndEncode(decoded, 'jpeg', 0.92, undefined, true, undefined, false, undefined, undefined, {
+      colorSpace: 'display-p3',
+      background: '#000',
+    });
+    expect(targetGetContext).toHaveBeenCalledWith('2d', { colorSpace: 'display-p3' });
+    expect(sourceGetContext).toHaveBeenCalledWith('2d', { colorSpace: 'display-p3' });
+  });
+});

@@ -6,6 +6,7 @@ import {
   renderAndEncode,
   assertEncodeEnvironment,
   assertEncodeCapability,
+  assertBackgroundColor,
   blobToBase64,
   notifyExifChunkLoadFailure,
 } from './render/canvas';
@@ -253,6 +254,9 @@ export async function convertHeic<S extends OutputShape = 'blob'>(
   // re-check for worker realms).
   assertEncodeEnvironment();
   await assertEncodeCapability(format);
+  // The background color's SEMANTIC parse is a pre-decode gate too: an
+  // unparsable CSS color rejects before any decoder work.
+  assertBackgroundColor(options?.background);
   const signal = options?.signal;
   throwIfAborted(signal);
 
@@ -358,6 +362,17 @@ export async function convertHeic<S extends OutputShape = 'blob'>(
     // 5. Render to canvas and encode to target format.
     const quality = options?.quality !== undefined ? options.quality : DEFAULT_QUALITY;
 
+    // The render-options bag rides ONLY when a render-stage option is set:
+    // conversions that never touch `colorSpace`/`background` keep the frozen
+    // nine-positional call shape (their tests pin it), and the bag's named
+    // fields give future render options a churn-free home.
+    const renderOptions =
+      options?.colorSpace !== undefined || options?.background !== undefined
+        ? { colorSpace: options?.colorSpace, background: options?.background }
+        : undefined;
+    const renderTail =
+      renderOptions !== undefined ? ([renderOptions] as const) : ([] as const);
+
     let blob: Blob;
     try {
       blob = await renderAndEncode(
@@ -369,7 +384,8 @@ export async function convertHeic<S extends OutputShape = 'blob'>(
         options?.crop,
         preserveExif,
         options?.maxBytes,
-        signal
+        signal,
+        ...renderTail
       );
     } catch (error) {
       // Pass library errors through unchanged so their specific code
@@ -445,6 +461,7 @@ export async function convertMany<S extends OutputShape = 'blob'>(
   validateBatchOptions(options);
   assertEncodeEnvironment();
   await assertEncodeCapability(options?.to ?? 'jpeg');
+  assertBackgroundColor(options?.background);
 
   // Keep batch-only knobs out of the per-item options spread.
   const {

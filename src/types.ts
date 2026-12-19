@@ -238,6 +238,33 @@ export interface ConvertOptions extends ResizeOptions {
   maxBytes?: number;
 
   /**
+   * Canvas color space for the render stage: `'srgb'` (default) or
+   * `'display-p3'`. `'display-p3'` requests a P3-tagged 2D context via the
+   * context-creation settings; engines that ignore the request silently
+   * yield an sRGB context (no probe, no error — a JPEG from an sRGB context
+   * is still a valid JPEG, just narrower gamut). The option tags the
+   * canvas/encode path wider; it does NOT color-convert decoded sRGB pixel
+   * values, and whether the encoder embeds a P3 ICC profile is engine-
+   * dependent (a `toBlob` output may be untagged P3 — consumers may need
+   * external tagging). Recommended for P3-tagged sources; verify per engine.
+   * Every canvas of one conversion is created with the same requested space.
+   * Any value outside the union rejects up front with `invalid_input`.
+   * @default 'srgb'
+   */
+  colorSpace?: 'srgb' | 'display-p3';
+
+  /**
+   * CSS color (e.g. `'#000'`, `'white'`, `'rgb(10 20 30)'`) the raster is
+   * composited over before encode — useful for formats that drop alpha
+   * (JPEG/WebP/AVIF) or for intentional matte effects. The color is parsed
+   * on a throwaway canvas BEFORE any decode work: an unparsable value
+   * rejects with `invalid_input` without booting the decoder. Works for
+   * every target format; with `applyOrientation`/`crop`/`resize` the fill
+   * covers the post-transform target geometry.
+   */
+  background?: string;
+
+  /**
    * Custom decoder to inject; a default `LibheifDecoder` is used otherwise.
    * The library never calls `free()` on an injected decoder.
    */

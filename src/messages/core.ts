@@ -19,6 +19,10 @@ export const Messages = {
     `${name} must be a boolean, got: ${value}`,
   NativeDecodeInvalid: (value: unknown): string =>
     `nativeDecode must be true, false, or 'auto', got: ${value}`,
+  ColorSpaceInvalid: (value: unknown): string =>
+    `colorSpace must be 'srgb' or 'display-p3', got: ${value}`,
+  BackgroundInvalid: (value: unknown): string =>
+    `background must be a non-empty CSS color string, got: ${value}`,
   ExifInvalid: (detail: string): string => `Invalid exif option: ${detail}`,
   PreserveExifInvalid: (value: unknown): string =>
     `preserveExif must be true, false, or 'safe', got: ${value}`,

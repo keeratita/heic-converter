@@ -52,6 +52,12 @@ describe('Messages', () => {
       expect(Messages.NativeDecodeInvalid('yes')).toBe(
         "nativeDecode must be true, false, or 'auto', got: yes"
       );
+      expect(Messages.ColorSpaceInvalid('p3')).toBe(
+        "colorSpace must be 'srgb' or 'display-p3', got: p3"
+      );
+      expect(Messages.BackgroundInvalid(42)).toBe(
+        'background must be a non-empty CSS color string, got: 42'
+      );
       expect(Messages.ExifInvalid('exif.set must be an object')).toBe(
         'Invalid exif option: exif.set must be an object'
       );

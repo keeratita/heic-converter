@@ -686,6 +686,8 @@ Converts a HEIC image file to a standard web format.
   - `output`: `'blob' | 'dataUrl' | 'arrayBuffer'` (Result representation. Default: `'blob'`; see [Usage section 10](#10-output-shapes-blob-data-url-arraybuffer))
   - `signal`: `AbortSignal` (Cancel pending work; fails with `aborted`. Default: none)
   - `nativeDecode`: `boolean | 'auto'` (Decode via the platform's native HEIC stack — `createImageBitmap` on Safari/iOS, Edge, Windows — skipping the WASM payload; falls back to libheif transparently where unavailable. `'auto'` is the probe-first spelling, functionally identical to `true` today. Ignored with an injected `decoder`, any truthy `preserveExif` (incl. `'safe'`), or `applyOrientation: false`. Default: `false`)
+  - `colorSpace`: `'srgb' | 'display-p3'` (Canvas color space for the render stage — `'display-p3'` requests a P3-tagged 2D context via the context-creation settings; engines that ignore the request silently yield sRGB. Tags the canvas/encode path wider; it does NOT color-convert decoded pixel values, and whether the encoder embeds a P3 ICC profile is engine-dependent. Any value outside the union rejects with `invalid_input`. Default: `'srgb'`)
+  - `background`: `string` (CSS color the raster is composited over before encode — useful for alpha-dropping formats (JPEG/WebP/AVIF) or intentional mattes. Parsed on a throwaway canvas BEFORE any decode: an unparsable value rejects with `invalid_input`. Works for every target format; the fill covers the post-transform target geometry)
 - **Returns**: `Promise<Blob>` — or `Promise<string>` / `Promise<ArrayBuffer>` with the typed `output` overloads
 
 ### `convertMany(inputs, options?)`
@@ -765,7 +767,7 @@ All errors thrown by this library are `HeicConverterError` instances (`extends E
 
 | `code` | Thrown by | Meaning |
 | --- | --- | --- |
-| `invalid_input` | all APIs (conversion + raw decode) | Unsupported input type; non-boolean `applyOrientation`/`continueOnError`/`reuseDecoders`, `preserveExif` outside `true`/`false`/`'safe'`, `nativeDecode` outside `true`/`false`/`'auto'`, unknown `output`, malformed `signal`; malformed `exif` option (unknown keys, bad types/ranges, non-ASCII strings, bad `strip` members, or `exif` without a truthy `preserveExif`); or worker helper called with a `decoder` |
+| `invalid_input` | all APIs (conversion + raw decode) | Unsupported input type; non-boolean `applyOrientation`/`continueOnError`/`reuseDecoders`, `preserveExif` outside `true`/`false`/`'safe'`, `nativeDecode` outside `true`/`false`/`'auto'`, `colorSpace` outside `'srgb'`/`'display-p3'`, `background` not a non-empty string or not a parsable CSS color (semantic parse runs pre-decode), unknown `output`, malformed `signal`; malformed `exif` option (unknown keys, bad types/ranges, non-ASCII strings, bad `strip` members, or `exif` without a truthy `preserveExif`); or worker helper called with a `decoder` |
 | `invalid_quality` | all conversion APIs | `quality` outside `0.0`–`1.0` or not a finite number |
 | `invalid_resize` | all conversion APIs | `scale`/`maxWidth`/`maxHeight` not positive finite numbers, or target size exceeds 16384 px |
 | `invalid_format` | all conversion APIs | Unknown `to` value, `maxBytes` combined with `to: 'png'`/`'svg'`, or `exif` with a non-EXIF target (`webp`/`avif`/`svg`) |

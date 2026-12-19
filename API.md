@@ -438,6 +438,8 @@ These fields are shared by [`convertHeic`](#convertheicinput-options) and [`conv
 | `preserveExif` | `boolean \| 'safe'` | `false` | Re-inject the source EXIF block into JPEG (APP1) / PNG (`eXIf`) output; `'safe'` strips GPS + standard owner/serial/unique-id identifiers first | `invalid_input` |
 | `exif` | [`ExifEditOptions`](#exifeditoptions) | — | Rewrite tags / strip GPS or standard serial identifiers in the preserved EXIF block before injection. Requires a truthy `preserveExif` (`true` or `'safe'`; `invalid_input`) and a JPEG/PNG target (`invalid_format`) | `invalid_input`, `invalid_format` |
 | `nativeDecode` | `boolean \| 'auto'` | `false` | Decode with the platform's native HEIC support (`createImageBitmap`) instead of the bundled libheif WASM; falls back to libheif transparently. `'auto'` is the probe-first spelling — functionally identical to `true` today, reserved for a future native-first default. Ignored when `decoder` is injected, any truthy `preserveExif` (incl. `'safe'`), or `applyOrientation: false` | `invalid_input` |
+| `colorSpace` | `'srgb' \| 'display-p3'` | `'srgb'` | Canvas color space for the render stage — `'display-p3'` requests a P3-tagged 2D context via the context-creation settings. Every canvas of one conversion is created with the same requested space. See [Render options](#render-options-colorspace--background) | `invalid_input` |
+| `background` | `string` | — | CSS color the raster is composited over before encode. Parsed on a throwaway canvas BEFORE any decode work — an unparsable value rejects up front. See [Render options](#render-options-colorspace--background) | `invalid_input` |
 | `output` | [`OutputShape`](#outputshape) | `'blob'` | Representation of the result; also selects the return type | `invalid_input` |
 | `signal` | `AbortSignal` | — | Cooperative cancellation; rejects with `aborted` | `invalid_input` |
 | `decoder` | [`IHeicDecoder`](#iheicdecoder) | fresh `LibheifDecoder` | Inject a custom decoder. The library never calls `free()` on an injected instance | — (worker APIs: `invalid_input`) |
@@ -494,6 +496,24 @@ RATIONAL values are always offset-only (8 bytes per component per TIFF 6.0) — 
 - **`'serial'`** zeroes the payload of the standard EXIF 2.3 ASCII identifier tags in the Exif sub-IFD: `ImageUniqueID` (42016), `CameraOwnerName` (42032), `BodySerialNumber` (42033), `LensSerialNumber` (42037). Inline values (count ≤ 4) have their 4-byte value field zeroed; external values have `count` bytes zeroed at the tag's offset. The entry and its `count` remain, so readers see an empty string. Absent tags are a no-op; wrong TIFF types, non-ASCII payloads, or a failing bounds/overlap check skip that tag only.
 
 Orientation (274) and vendor MakerNote fields are intentionally excluded — the pipeline normalizes orientation to upright output, and MakerNote serials/AF data are proprietary. If the lazy `exif` chunk cannot be fetched, the pre-pass degrades to the unedited block and shares the injector's one-time warning.
+
+### Render options (`colorSpace` / `background`)
+
+Two render-stage options ride the conversion's trailing options bag (the frozen nine-positional internal prefix is untouched; these are named fields on the 10th `renderOptions` parameter):
+
+**`colorSpace: 'srgb' | 'display-p3'`** (default `'srgb'`) — `'display-p3'` requests a P3-tagged 2D context via the context-creation settings (`getContext('2d', { colorSpace })`; the `OffscreenCanvas` constructor takes only `(width, height)` — there is no constructor-level color space). Fresh canvases are created per conversion, so the creation-time-only attribute always applies. Honest semantics:
+
+- The option **tags the canvas/encode path wider; it does not color-convert decoded sRGB pixel values**. Every canvas of one conversion (target + the source canvas the transform/background path draws through) is created with the same requested space, so pixel values are placed into the requested canvas color space without gamut mapping of the source values.
+- Engines that ignore the request yield an sRGB context and the conversion **proceeds silently** — no probe, no error (unlike AVIF there is no mislabel hazard: a JPEG from an sRGB context is still a valid JPEG, just narrower gamut).
+- Whether the encoder embeds a P3 ICC profile is **engine-dependent** — `toBlob` may emit untagged P3, and consumers may need external tagging. Recommended for P3-tagged sources; verify per engine. No capability claim beyond measurement.
+- Any value outside the union rejects up front with `invalid_input`.
+
+**`background: string`** — a CSS color (e.g. `'#000'`, `'white'`, `'rgb(10 20 30)'`) the raster is composited over before encode:
+
+- The color is **parsed on a throwaway 1×1 canvas before any decode work** (a pre-decode gate alongside the environment/capability probes): an unparsable value rejects with `invalid_input` without booting the decoder. In DOM-less realms the environment gate fires first (`unsupported_environment`), as with every canvas-dependent path.
+- When set, the render stage always takes the source-canvas path — the matte fills the **post-transform target geometry** (orientation/crop/resize applied) first, then the raster is drawn over it so alpha composites naturally. (`putImageData` on the target would overwrite the matte, so the direct-write fast path is used only when no background is set.)
+- Works for every target format; JPEG/WebP/AVIF drop the alpha (the matte replaces transparency), PNG/SVG keep it (the matte sits under the raster's transparent regions only where alpha < 255).
+- The `maxBytes` budget search runs on the filled raster — the fill happens once, before the encode loop.
 
 ### Output size budget (`maxBytes`)
 
@@ -960,7 +980,7 @@ type HeicConverterErrorCode =
 
 | `code` | Thrown by | Meaning |
 | --- | --- | --- |
-| `invalid_input` | all APIs (conversion + raw decode) | Unsupported input type; non-boolean `applyOrientation`/`continueOnError`/`reuseDecoders`, `preserveExif` outside `true`/`false`/`'safe'`, `nativeDecode` outside `true`/`false`/`'auto'`, unknown `output`, malformed `signal`; malformed `exif` option (unknown keys, bad types/ranges, non-ASCII strings, bad `strip` members, or `exif` without a truthy `preserveExif`); or a worker helper called with a `decoder` |
+| `invalid_input` | all APIs (conversion + raw decode) | Unsupported input type; non-boolean `applyOrientation`/`continueOnError`/`reuseDecoders`, `preserveExif` outside `true`/`false`/`'safe'`, `nativeDecode` outside `true`/`false`/`'auto'`, `colorSpace` outside `'srgb'`/`'display-p3'`, `background` not a non-empty string or not a parsable CSS color (semantic parse runs pre-decode), unknown `output`, malformed `signal`; malformed `exif` option (unknown keys, bad types/ranges, non-ASCII strings, bad `strip` members, or `exif` without a truthy `preserveExif`); or a worker helper called with a `decoder` |
 | `invalid_quality` | all conversion APIs | `quality` outside `0.0`–`1.0` or not a finite number |
 | `invalid_resize` | all conversion APIs | `scale`/`maxWidth`/`maxHeight` not positive finite numbers, or target size exceeds 16384 px |
 | `invalid_format` | all conversion APIs | Unknown `to` value, `maxBytes` combined with `to: 'png'`/`'svg'`, or `exif` with a non-EXIF target (`webp`/`avif`/`svg`) |
