@@ -6,14 +6,8 @@
 // instead; `--require-native` turns that degradation into a failure, which is
 // what the macOS CI job passes so the native path is executed, not skipped.
 import { webkit } from 'playwright';
-import { spawn } from 'child_process';
-import path from 'path';
-import { fileURLToPath } from 'url';
+import { BASE_URL, startServerIfAbsent } from './server-bootstrap.mjs';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-const BASE_URL = 'http://localhost:3000';
-const SERVER_PATH = path.join(__dirname, 'server.mjs');
 const REQUIRE_NATIVE = process.argv.includes('--require-native');
 
 // The decoder payload: the WASM binary and the glue chunk that boots it. The
@@ -25,35 +19,11 @@ function fail(message) {
   throw new Error(`WebKit E2E assertion failed: ${message}`);
 }
 
-async function isServerUp() {
-  try {
-    const res = await fetch(`${BASE_URL}/`);
-    return res.ok;
-  } catch {
-    return false;
-  }
-}
-
-async function waitForServer(timeoutMs = 20000) {
-  const start = Date.now();
-  while (Date.now() - start < timeoutMs) {
-    if (await isServerUp()) return;
-    await new Promise((resolve) => setTimeout(resolve, 250));
-  }
-  throw new Error('CSP sandbox server did not start in time');
-}
-
 async function runTest() {
   let serverProcess = null;
   let browser = null;
   try {
-    if (await isServerUp()) {
-      console.log('Reusing an already-running CSP sandbox server on :3000');
-    } else {
-      console.log('Starting CSP sandbox server...');
-      serverProcess = spawn(process.execPath, [SERVER_PATH], { stdio: 'inherit' });
-      await waitForServer();
-    }
+    serverProcess = await startServerIfAbsent();
 
     browser = await webkit.launch({ headless: true });
     const page = await browser.newPage();
@@ -75,17 +45,33 @@ async function runTest() {
     });
 
     await page.goto(`${BASE_URL}/webkit-native.html`);
-    await page.waitForFunction(() => window.__webkitNative !== undefined, { timeout: 10000 });
+    try {
+      await page.waitForFunction(() => window.__webkitNative !== undefined, { timeout: 10000 });
+    } catch {
+      // An explicit failure beats a bare Playwright timeout: the module never
+      // initializing means the page, the served script, or the browser
+      // console holds the answer — not WebKit capability.
+      fail(
+        'the page module never initialized (window.__webkitNative missing) — check that /webkit-native.html loads, /webkit-native.js is served, and the browser console'
+      );
+    }
 
     // 1. Probe: is this realm's createImageBitmap a HEIC decoder?
     const probe = await page.evaluate(() => window.__webkitNative.probeNative());
-    console.log(
-      `\n--- WebKit native probe: ${probe.capable ? `capable (${probe.dims.width}x${probe.dims.height})` : 'NOT capable'} ---`
-    );
-    if (!probe.capable && REQUIRE_NATIVE) {
-      fail(
-        'this runner cannot decode HEIC natively — --require-native demands a macOS-class realm, otherwise the native success path would not be executed'
-      );
+    if (probe.capable) {
+      console.log(`\n--- WebKit native probe: capable (${probe.dims.width}x${probe.dims.height}) ---`);
+    } else if (probe.setupError !== undefined) {
+      // An infrastructure failure (fixture fetch), NOT a capability verdict:
+      // blaming the realm here would point maintainers at WebKit instead of
+      // the broken page, server, or fixture.
+      fail(`the probe could not fetch the fixture: ${probe.setupError}`);
+    } else {
+      console.log(`\n--- WebKit native probe: NOT capable (${probe.reason ?? 'no reason reported'}) ---`);
+      if (REQUIRE_NATIVE) {
+        fail(
+          `this runner cannot decode HEIC natively (${probe.reason ?? 'no reason reported'}) — --require-native demands a macOS-class realm, otherwise the native success path would not be executed`
+        );
+      }
     }
 
     // 2. Convert with the probe-first value and watch the decoder payload.

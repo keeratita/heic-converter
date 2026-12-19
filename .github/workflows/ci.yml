@@ -119,6 +119,17 @@ jobs:
     - name: Build Library
       run: npm run build
 
+    # The WebKit build (~60-90 MB) is byte-identical per lockfile; caching the
+    # browser directory keeps the 10×-billed macOS runner off the download
+    # path. `npx playwright install` still runs — it no-ops on a cache hit.
+    - name: Cache Playwright browsers
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/Library/Caches/ms-playwright
+        key: ${{ runner.os }}-playwright-${{ hashFiles('package-lock.json') }}
+        restore-keys: |
+          ${{ runner.os }}-playwright-
+
     - name: Install Playwright WebKit
       run: npx playwright install webkit
 

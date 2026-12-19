@@ -11,6 +11,12 @@
   </head>
   <body>
     <h1>WebKit native-decode E2E</h1>
-    <p id="status">running</p>
+    <p id="status" role="status" aria-live="polite">running</p>
+    <noscript>
+      <p>
+        This E2E page requires JavaScript: the harness drives the page through
+        <code>window.__webkitNative</code>.
+      </p>
+    </noscript>
   </body>
 </html>

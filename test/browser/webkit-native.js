@@ -21,14 +21,27 @@ async function fetchFixture() {
 
 window.__webkitNative = {
   async probeNative() {
+    let blob;
     try {
-      const blob = await fetchFixture();
+      blob = await fetchFixture();
+    } catch (error) {
+      // An infrastructure failure (fixture fetch, server, build), NOT a
+      // capability verdict — the harness reports this distinctly so a failed
+      // run never points at WebKit when the page/server/fixture is broken.
+      return {
+        capable: false,
+        setupError: error instanceof Error ? error.message : String(error)
+      };
+    }
+    try {
       const bitmap = await createImageBitmap(blob);
       const dims = { width: bitmap.width, height: bitmap.height };
       bitmap.close?.();
       return { capable: true, dims };
-    } catch {
-      return { capable: false };
+    } catch (error) {
+      // A genuine createImageBitmap refusal: the realm lacks a native HEIC
+      // decoder (or this particular file — both are capability verdicts).
+      return { capable: false, reason: error instanceof Error ? error.message : String(error) };
     }
   },
 
