@@ -33,3 +33,20 @@ TIFF payload by signature, walks IFD0 → GPS IFD (tag 34853), and zeroes every
 GPS entry's value bytes in place. Fails without touching the file if the
 container does not parse as expected. Run the wasm-golden suite afterwards;
 the pinned `rgbaSha256` is the durable proof the surgery moved no pixels.
+
+## `multi-image.heic`
+
+- **Source:** generated locally 2026-12-19 with the host `heif-enc`
+  (libheif 1.23.4): `heif-enc -o multi-image.heic red.png green.png`, where
+  `red.png`/`green.png` are 64×64 solid-color PNGs (`magick -size 64x64
+  xc:red` / `xc:rgb(0,255,0)`).
+- **Why it exists:** a two-image HEIC collection — the burst-shaped container
+  every single-image fixture lacks. `getHeicInfo` counts 2 top-level images;
+  the decoder returns the **primary** item (id=1, red). The fixture for the
+  multi-image decode work (`decodeHeicAll`, 0.8.0 plan phase D).
+- **sha256 as committed:** `c73a1651bcad2f55d568e57c69b003bfd67bbbd648dea6a6d3cfc650313d9615` (482 bytes).
+- **Decode pin:** 64×64 primary, `orientation: undefined`, no Exif item (see
+  `FIXTURE_GOLDENS`). Also listed in `MUTATED_FIXTURES` — its rows extend the
+  hostile corpus to a multi-image container; the file is small, so the suite
+  runtime concern that kept the 2.9 MB iPhone fixture out of the mutation
+  corpus does not apply here.

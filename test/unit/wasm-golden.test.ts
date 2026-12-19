@@ -62,6 +62,19 @@ const FIXTURE_GOLDENS: Record<string, FixtureGolden> = {
     exifBytes: 32,
     rgbaSha256: 'ca12eb7a0dee9e38d6b227382e18573548a19b7624774ef539456cd244c3ac45'
   },
+  // Two-image HEIC collection (burst-shaped container): generated locally by
+  // `heif-enc -o multi-image.heic red.png green.png` (libheif 1.23.4 host
+  // tooling, 64x64 solid-color PNGs), 482 B, sha256
+  // c73a1651bcad2f55d568e57c69b003bfd67bbbd648dea6a6d3cfc650313d9615.
+  // The decoder returns the PRIMARY item (id=1, red); `getHeicInfo` counts 2
+  // top-level images. Provenance in test/fixtures/README.md.
+  'multi-image.heic': {
+    width: 64,
+    height: 64,
+    orientation: null,
+    exifBytes: 0,
+    rgbaSha256: '0d6fec348423d65383a7856a656ad2f5769206ed24015a5a0dd3fdc44633c781'
+  },
   // Real iPhone 17 Pro Max capture: 24.5 MP tiled HEVC grid + `tmap` gain map
   // + Apple UDR aux items. GPS IFD zeroed in place by `zero-gps.mjs` (pixels
   // unaffected — this row is the proof); provenance in test/fixtures/README.md.
@@ -84,7 +97,10 @@ const FIXTURE_GOLDENS: Record<string, FixtureGolden> = {
  *
  * Last regenerated wholesale for the libheif 1.23.7 rebuild: 65 of 66 rows
  * reproduced unchanged and exactly one moved (`exif-orientation-6.heic:trunc0.999`,
- * explained by the test that pins it below).
+ * explained by the test that pins it below). Regenerated again 2026-12-19 to
+ * admit `multi-image.heic` to the mutation corpus: 22 rows added, every
+ * pre-existing row byte-identical (fixture-only addition — the decoder did
+ * not move).
  */
 const MUTATION_GOLDENS: Record<string, string> = {
   'example.heic:full': 'OK:7f8f77c3e33f',
@@ -152,7 +168,29 @@ const MUTATION_GOLDENS: Record<string, string> = {
   'exif-orientation-6.heic:flip10@10284': 'OK:f3948b897822',
   'exif-orientation-6.heic:flip11@1832': 'OK:acc7688c9147',
   'exif-orientation-6.heic:flip12@2688': 'OK:b9b194a11532',
-  'exif-orientation-6.heic:flip13@12794': 'OK:f3a28db4364b'
+  'exif-orientation-6.heic:flip13@12794': 'OK:f3a28db4364b',
+  'multi-image.heic:full': 'OK:0d6fec348423',
+  'multi-image.heic:trunc0.25': 'ERR:decode_failed',
+  'multi-image.heic:trunc0.5': 'ERR:decode_failed',
+  'multi-image.heic:trunc0.75': 'ERR:decode_failed',
+  'multi-image.heic:trunc0.999': 'OK:0d6fec348423',
+  'multi-image.heic:empty': 'ERR:decode_failed',
+  'multi-image.heic:garbage': 'ERR:decode_failed',
+  'multi-image.heic:headeronly': 'ERR:decode_failed',
+  'multi-image.heic:flip0@195': 'ERR:decode_failed',
+  'multi-image.heic:flip1@276': 'ERR:decode_failed',
+  'multi-image.heic:flip2@470': 'OK:0d6fec348423',
+  'multi-image.heic:flip3@225': 'OK:0d6fec348423',
+  'multi-image.heic:flip4@130': 'ERR:decode_failed',
+  'multi-image.heic:flip5@55': 'OK:0d6fec348423',
+  'multi-image.heic:flip6@245': 'ERR:decode_failed',
+  'multi-image.heic:flip7@434': 'OK:9ddad2209d3b',
+  'multi-image.heic:flip8@383': 'OK:0d6fec348423',
+  'multi-image.heic:flip9@200': 'ERR:decode_failed',
+  'multi-image.heic:flip10@326': 'OK:0d6fec348423',
+  'multi-image.heic:flip11@121': 'OK:0d6fec348423',
+  'multi-image.heic:flip12@365': 'ERR:decode_failed',
+  'multi-image.heic:flip13@448': 'OK:7f5bedc03b4f'
 };
 
 // Derived from the golden table, so a fixture added there is automatically
@@ -212,10 +250,10 @@ describe('golden tables are well-formed', () => {
   });
 });
 
-// 30s per test: each instantiates the real module per input (5 fixtures, 66
-// mutations, 41 truncations), and the 5s default is close enough to the edge
-// under the parallel suite to flake — a flaking real-decode suite gets ignored,
-// which defeats its entire purpose.
+// 30s per test: each instantiates the real module per input (7 fixture
+// decodes; 88 mutation inputs across the 4 mutated fixtures), and the 5s
+// default is close enough to the edge under the parallel suite to flake — a
+// flaking real-decode suite gets ignored, which defeats its entire purpose.
 describe.skipIf(!hasArtifacts && !isCI)('WASM output goldens', { timeout: 30_000 }, () => {
   it('decodes every fixture to the golden dimensions, orientation and RGBA', async () => {
     for (const [name, golden] of Object.entries(FIXTURE_GOLDENS)) {

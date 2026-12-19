@@ -645,7 +645,7 @@ describe('hostile box geometry', () => {
 // --- corpus, fuzz, performance, and integration gates ---
 
 describe('mutation corpus verdicts', () => {
-  it('never throws an unexpected error across the 66 mutated inputs', async () => {
+  it('never throws an unexpected error across the mutated-input corpus', async () => {
     for (const [label, bytes] of buildMutations()) {
       const heic = await isHeic(bytes);
       expect(typeof heic, label).toBe('boolean');

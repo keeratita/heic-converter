@@ -14,7 +14,7 @@ const DIST_DIR = path.join(rootDir, 'dist');
 // the table is machine-owned data.
 const TABLE_START = 'const MUTATION_GOLDENS: Record<string, string> = {';
 
-const MUTATED_FIXTURES = ['example.heic', 'colors-with-alpha.heic', 'exif-orientation-6.heic'];
+const MUTATED_FIXTURES = ['example.heic', 'colors-with-alpha.heic', 'exif-orientation-6.heic', 'multi-image.heic'];
 const MUTATION_FRACTIONS = [0.25, 0.5, 0.75, 0.999];
 const FLIPS_PER_FIXTURE = 14;
 const FLIP_SEED = 0x5eed;
