@@ -16,7 +16,7 @@ Designed specifically for environments with strict **Content Security Policy (CS
 - **Format Support**: Convert to `jpeg` (with quality configuration), `png`, `webp`, `avif`, and `svg` (the encoded raster wrapped in an SVG document). AVIF degrades gracefully with a clear `format_unsupported` error where the canvas cannot encode it.
 - **Resize & Crop**: Downscale with `maxWidth`/`maxHeight` or apply a uniform `scale` factor; cut any region with `crop` (in display pixels, composed with orientation).
 - **EXIF-Orientation Aware**: Images stored rotated with an EXIF orientation flag come out upright, matching what viewers display. Opt out with `applyOrientation: false`.
-- **Metadata Preservation**: `preserveExif: true` keeps the source EXIF block in JPEG (APP1) and PNG (`eXIf`) output; raw-decode consumers get the block via `DecodedImage.exif`.
+- **Metadata Preservation**: `preserveExif: true` keeps the source EXIF block in JPEG (APP1) and PNG (`eXIf`) output; raw-decode consumers get the block via `DecodedImage.exif`. `preserveExif: 'safe'` is the privacy preset — same injection with GPS coordinates and the standard EXIF owner/serial/unique-id identifiers stripped.
 - **EXIF Editing & Privacy Stripping**: `exif` rewrites common camera tags in place (f-number, exposure time, ISO, focal length, timestamps, camera/lens names) and strips GPS or standard EXIF identifier tags before the block is injected into JPEG/PNG output.
 - **Batch Conversion**: Convert many images at once with bounded concurrency via `convertMany` — with per-item results (`continueOnError`) and pooled decoders (`reuseDecoders`) for large batches.
 - **Raw Pixel Decoding**: `decodeHeic()` returns the `DecodedImage` (RGBA pixels, raw EXIF block, pending orientation) with no encode stage — one-shot lifecycle management for pipelines that want pixels rather than files (WebGL, custom encoders, Node-side toolchains). `decodeHeicAll()` returns every top-level image of a container (burst-shaped HEIC collections), primary first.
@@ -188,7 +188,7 @@ const jpegBlob = await convertHeic(heicBlob, {
 | `heic-decoder-*.mjs` / `heic-decoder-*.js` | the Emscripten glue, fetched on first decode |
 | `heic-decoder.wasm` (+ `.gz` / `.br`) | the decoder binary |
 | `worker-*.mjs` / `worker-*.js` | `convertHeicInWorker` / `convertManyInWorker` |
-| `exif-*.mjs` / `exif-*.js` | `preserveExif: true` or `exif` |
+| `exif-*.mjs` / `exif-*.js` | `preserveExif: true` / `'safe'` or `exif` |
 | `native-*.mjs` / `native-*.js` | `nativeDecode: true` / `'auto'` |
 
 - Chunk names are **content-hashed and hard-referenced by the entry**, so a partial upload — or a `dist/` mixed across releases — 404s instead of degrading quietly. Deploy the whole directory per release.
@@ -216,7 +216,7 @@ Fetching a `.gz`/`.br` variant URL directly will not work — see the compressio
 
 #### Reducing the download size
 
-The WASM binary (~623 KB, ~231 KB gzipped) dominates the payload; everything else is small and lazy. The Emscripten glue is a separate chunk fetched only on the first decode, and the Web Worker implementation, the EXIF injectors/editors, the opt-in native-decode strategy, the container inspector (`getHeicInfo`), and the `maxBytes` budget search are separate chunks fetched only when you first call `convertHeicInWorker`/`convertManyInWorker`, pass `preserveExif: true` / `exif` / `nativeDecode: true` or `'auto'` / `maxBytes`, or call `getHeicInfo`. `isHeic()` needs no chunk at all. What every consumer pays for up front is a few kilobytes of gzipped JavaScript — `test/unit/bundle.test.ts` fails the build if one of those boundaries moves or the eager budget grows, so the numbers live in the tests rather than here.
+The WASM binary (~623 KB, ~231 KB gzipped) dominates the payload; everything else is small and lazy. The Emscripten glue is a separate chunk fetched only on the first decode, and the Web Worker implementation, the EXIF injectors/editors, the opt-in native-decode strategy, the container inspector (`getHeicInfo`), and the `maxBytes` budget search are separate chunks fetched only when you first call `convertHeicInWorker`/`convertManyInWorker`, pass `preserveExif: true` / `'safe'` / `exif` / `nativeDecode: true` or `'auto'` / `maxBytes`, or call `getHeicInfo`. `isHeic()` needs no chunk at all. What every consumer pays for up front is a few kilobytes of gzipped JavaScript — `test/unit/bundle.test.ts` fails the build if one of those boundaries moves or the eager budget grows, so the numbers live in the tests rather than here.
 
 On HEIC-capable hosts (Safari/iOS, Edge, Windows) `nativeDecode: true` skips the WASM binary entirely — the platform decodes. Pages that instantiate decoders repeatedly (or re-instantiate after `free()`) can instead compile the WASM once and share it via `moduleOverrides.instantiateWasm` — see the recipe in [API.md](API.md#libheifdecoderoptions).
 
@@ -579,7 +579,9 @@ const edited = await convertHeic(heicFile, {
 });
 ```
 
-**Requires `preserveExif: true` and JPEG/PNG output.** `exif` without `preserveExif: true` rejects with `invalid_input`; `exif` with `to: 'webp'`, `'avif'`, or `'svg'` rejects with `invalid_format` — both checked before the file is decoded (the default `to` is `jpeg`).
+**Requires a truthy `preserveExif` (`true` or `'safe'`) and JPEG/PNG output.** `exif` without `preserveExif` rejects with `invalid_input`; `exif` with `to: 'webp'`, `'avif'`, or `'svg'` rejects with `invalid_format` — both checked before the file is decoded (the default `to` is `jpeg`).
+
+**The `preserveExif: 'safe'` preset** is the one-word privacy option: it injects the block with GPS coordinates and the standard EXIF owner/serial/unique-id identifiers stripped — no location, no device identity — while camera parameters survive. It composes with `exif`: the strip list is the union of the preset (`['gps', 'serial']`) and any explicit `strip` entries. It is best-effort privacy reduction, not a sanitizer for every metadata channel — vendor MakerNotes are proprietary and out of scope (see the strip contract below).
 
 **Validation vs. best-effort:** invalid option values (unknown keys, wrong types, non-ASCII strings, out-of-range numbers, malformed `exposureTime` fractions, unknown `strip` members) reject up front with `invalid_input`. Once decoding has succeeded, an edit that cannot apply is **skipped silently** and the conversion still succeeds — metadata loss never fails an image. An edit applies only when the tag already exists in an editable TIFF type; tags are never created, removed (except GPS strip), or resized:
 
@@ -644,11 +646,11 @@ Converts a HEIC image file to a standard web format.
   - `scale`: `number` (Uniform scale factor, e.g. `0.5` halves the image. Takes precedence over `maxWidth`/`maxHeight`)
   - `applyOrientation`: `boolean` (Rotate/flip the output to match the source's EXIF orientation. `irot`/`imir` transforms are already applied by the decoder and never stacked. Default: `true`)
   - `crop`: `{ x?, y?, width, height }` (Cut a rectangle in post-orientation display pixels before resize. Default: none)
-  - `preserveExif`: `boolean` (Re-inject the source EXIF block into JPEG (APP1) / PNG (`eXIf`) output. Metadata may contain GPS — opt-in. Default: `false`. Fail-safe: unparsable encoder output, a malformed block, or an oversized payload returns the image without metadata rather than failing — as does a missing `dist/exif-*.mjs` chunk, which logs a one-time warning so a deployment problem is distinguishable from a file that simply had no Exif item)
-  - `exif`: `ExifEditOptions` (Rewrite tags and strip GPS/serial identifiers in the preserved EXIF block before injection. Requires `preserveExif: true` — otherwise `invalid_input` — and JPEG/PNG output — `webp`/`avif`/`svg` fail with `invalid_format`; both checked up front. Bad option values reject with `invalid_input`; inapplicable edits are skipped silently at runtime. See [Usage section 15](#15-editing-exif-f-stop-iso-) and `ExifEditOptions` / `ExifEdits` in [API.md](API.md). Default: none)
+  - `preserveExif`: `boolean | 'safe'` (Re-inject the source EXIF block into JPEG (APP1) / PNG (`eXIf`) output. `'safe'` additionally strips GPS coordinates and the standard EXIF owner/serial/unique-id identifiers before injection — privacy-first preservation. Plain `true` keeps private data like GPS — opt in deliberately. Any value outside `true`/`false`/`'safe'` rejects with `invalid_input`. Default: `false`. Fail-safe: unparsable encoder output, a malformed block, or an oversized payload returns the image without metadata rather than failing — as does a missing `dist/exif-*.mjs` chunk, which logs a one-time warning so a deployment problem is distinguishable from a file that simply had no Exif item)
+  - `exif`: `ExifEditOptions` (Rewrite tags and strip GPS/serial identifiers in the preserved EXIF block before injection. Requires a truthy `preserveExif` (`true` or `'safe'`) — otherwise `invalid_input` — and JPEG/PNG output — `webp`/`avif`/`svg` fail with `invalid_format`; both checked up front. Bad option values reject with `invalid_input`; inapplicable edits are skipped silently at runtime. See [Usage section 15](#15-editing-exif-f-stop-iso-) and `ExifEditOptions` / `ExifEdits` in [API.md](API.md). Default: none)
   - `output`: `'blob' | 'dataUrl' | 'arrayBuffer'` (Result representation. Default: `'blob'`; see [Usage section 10](#10-output-shapes-blob-data-url-arraybuffer))
   - `signal`: `AbortSignal` (Cancel pending work; fails with `aborted`. Default: none)
-  - `nativeDecode`: `boolean | 'auto'` (Decode via the platform's native HEIC stack — `createImageBitmap` on Safari/iOS, Edge, Windows — skipping the WASM payload; falls back to libheif transparently where unavailable. `'auto'` is the probe-first spelling, functionally identical to `true` today. Ignored with an injected `decoder`, `preserveExif: true`, or `applyOrientation: false`. Default: `false`)
+  - `nativeDecode`: `boolean | 'auto'` (Decode via the platform's native HEIC stack — `createImageBitmap` on Safari/iOS, Edge, Windows — skipping the WASM payload; falls back to libheif transparently where unavailable. `'auto'` is the probe-first spelling, functionally identical to `true` today. Ignored with an injected `decoder`, any truthy `preserveExif` (incl. `'safe'`), or `applyOrientation: false`. Default: `false`)
 - **Returns**: `Promise<Blob>` — or `Promise<string>` / `Promise<ArrayBuffer>` with the typed `output` overloads
 
 ### `convertMany(inputs, options?)`
@@ -728,7 +730,7 @@ All errors thrown by this library are `HeicConverterError` instances (`extends E
 
 | `code` | Thrown by | Meaning |
 | --- | --- | --- |
-| `invalid_input` | all APIs (conversion + raw decode) | Unsupported input type; non-boolean `applyOrientation`/`continueOnError`/`reuseDecoders`/`preserveExif`, `nativeDecode` outside `true`/`false`/`'auto'`, unknown `output`, malformed `signal`; malformed `exif` option (unknown keys, bad types/ranges, non-ASCII strings, bad `strip` members, or `exif` without `preserveExif: true`); or worker helper called with a `decoder` |
+| `invalid_input` | all APIs (conversion + raw decode) | Unsupported input type; non-boolean `applyOrientation`/`continueOnError`/`reuseDecoders`, `preserveExif` outside `true`/`false`/`'safe'`, `nativeDecode` outside `true`/`false`/`'auto'`, unknown `output`, malformed `signal`; malformed `exif` option (unknown keys, bad types/ranges, non-ASCII strings, bad `strip` members, or `exif` without a truthy `preserveExif`); or worker helper called with a `decoder` |
 | `invalid_quality` | all conversion APIs | `quality` outside `0.0`–`1.0` or not a finite number |
 | `invalid_resize` | all conversion APIs | `scale`/`maxWidth`/`maxHeight` not positive finite numbers, or target size exceeds 16384 px |
 | `invalid_format` | all conversion APIs | Unknown `to` value, `maxBytes` combined with `to: 'png'`/`'svg'`, or `exif` with a non-EXIF target (`webp`/`avif`/`svg`) |

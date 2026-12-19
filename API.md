@@ -376,9 +376,9 @@ These fields are shared by [`convertHeic`](#convertheicinput-options) and [`conv
 | `scale` | `number` | — | Uniform factor applied to both dimensions (`0.5` halves). Takes precedence over `maxWidth`/`maxHeight`; may upscale | `invalid_resize` |
 | `applyOrientation` | `boolean` | `true` | Rotate/flip the output to match the source's EXIF orientation. `false` keeps the exact stored-pixel geometry | `invalid_input` |
 | `crop` | [`CropOptions`](#cropoptions) | — | Rectangle cut from the image **before** resize | `invalid_crop` |
-| `preserveExif` | `boolean` | `false` | Re-inject the source EXIF block into JPEG (APP1) / PNG (`eXIf`) output | `invalid_input` |
-| `exif` | [`ExifEditOptions`](#exifeditoptions) | — | Rewrite tags / strip GPS or standard serial identifiers in the preserved EXIF block before injection. Requires `preserveExif: true` (`invalid_input`) and a JPEG/PNG target (`invalid_format`) | `invalid_input`, `invalid_format` |
-| `nativeDecode` | `boolean \| 'auto'` | `false` | Decode with the platform's native HEIC support (`createImageBitmap`) instead of the bundled libheif WASM; falls back to libheif transparently. `'auto'` is the probe-first spelling — functionally identical to `true` today, reserved for a future native-first default. Ignored when `decoder` is injected, `preserveExif: true`, or `applyOrientation: false` | `invalid_input` |
+| `preserveExif` | `boolean \| 'safe'` | `false` | Re-inject the source EXIF block into JPEG (APP1) / PNG (`eXIf`) output; `'safe'` strips GPS + standard owner/serial/unique-id identifiers first | `invalid_input` |
+| `exif` | [`ExifEditOptions`](#exifeditoptions) | — | Rewrite tags / strip GPS or standard serial identifiers in the preserved EXIF block before injection. Requires a truthy `preserveExif` (`true` or `'safe'`; `invalid_input`) and a JPEG/PNG target (`invalid_format`) | `invalid_input`, `invalid_format` |
+| `nativeDecode` | `boolean \| 'auto'` | `false` | Decode with the platform's native HEIC support (`createImageBitmap`) instead of the bundled libheif WASM; falls back to libheif transparently. `'auto'` is the probe-first spelling — functionally identical to `true` today, reserved for a future native-first default. Ignored when `decoder` is injected, any truthy `preserveExif` (incl. `'safe'`), or `applyOrientation: false` | `invalid_input` |
 | `output` | [`OutputShape`](#outputshape) | `'blob'` | Representation of the result; also selects the return type | `invalid_input` |
 | `signal` | `AbortSignal` | — | Cooperative cancellation; rejects with `aborted` | `invalid_input` |
 | `decoder` | [`IHeicDecoder`](#iheicdecoder) | fresh `LibheifDecoder` | Inject a custom decoder. The library never calls `free()` on an injected instance | — (worker APIs: `invalid_input`) |
@@ -404,11 +404,13 @@ Crop coordinates are in **post-orientation display pixels**: the geometry the im
 
 Off by default because EXIF can carry GPS. When enabled, the source Exif item is copied into JPEG (as an APP1 segment after APP0) and PNG (as an `eXIf` chunk before the first IDAT); WebP and SVG ignore it. Because the rendered raster is already upright, tag 274 is rewritten to `1` first so consumers do not rotate a second time — with `applyOrientation: false` the tag stays verbatim.
 
+`preserveExif: 'safe'` is the privacy preset: the same injection, but the GPS IFD (coordinates, external data, and the IFD0 pointer) and the standard EXIF 2.3 ASCII identifier tags (`CameraOwnerName`, `BodySerialNumber`, `LensSerialNumber`, `ImageUniqueID`) are stripped first — no location, no device identity, camera parameters preserved. It composes with [`exif`](#exif-editing-exif): the strip list is the union of the preset (`['gps', 'serial']`) and any explicit `strip` entries. It is best-effort privacy reduction, not a sanitizer for every metadata channel — vendor MakerNotes are proprietary and out of scope. Both values pin the libheif decode path (the native path yields no Exif item to preserve or strip).
+
 Both injectors are **fail-safe**: unparsable encoder output, a malformed block, a payload beyond the 65,533-byte JPEG segment limit, or a missing `dist/exif-*.mjs` chunk all yield the image *without* metadata rather than a failed conversion (the chunk case logs a one-time `console.warn`, since a deployment problem should not look like a file that had no Exif item).
 
 ### EXIF editing (`exif`)
 
-`exif` rewrites common camera tags in place and strips GPS or standard identifier fields from the preserved block **before** orientation normalization and injection. It requires `preserveExif: true` (`invalid_input` otherwise) and an EXIF-carrying target — `jpeg`, `jpg`, or `png` (`invalid_format` for `webp`/`avif`/`svg`). Both constraints are checked up front, before any decode.
+`exif` rewrites common camera tags in place and strips GPS or standard identifier fields from the preserved block **before** orientation normalization and injection. It requires a truthy `preserveExif` — `true` or `'safe'` (`invalid_input` otherwise) — and an EXIF-carrying target — `jpeg`, `jpg`, or `png` (`invalid_format` for `webp`/`avif`/`svg`). Both constraints are checked up front, before any decode. With `'safe'`, the preset strip (`['gps', 'serial']`) is merged with any explicit `strip` entries.
 
 The split between errors and best-effort is deliberate:
 
@@ -457,7 +459,7 @@ There is no HEIC-support API, so support is discovered by trying: the first opte
 
 Constraints by design:
 
-- **Fallback rules** — libheif is always used when a `decoder` is injected, `preserveExif: true` (the native path yields no Exif item), or `applyOrientation: false` (it cannot report stored geometry).
+- **Fallback rules** — libheif is always used when a `decoder` is injected, any truthy `preserveExif` incl. `'safe'` (the native path yields no Exif item), or `applyOrientation: false` (it cannot report stored geometry).
 - **Orientation** — the platform applies the display transform (EXIF and `irot`/`imir`); results are upright with no pending orientation.
 - **Progress** — fires at completion only; tile-level progress is a libheif feature.
 - Node.js has no `createImageBitmap`, so the flag is a no-op there (libheif raw decode as usual).
@@ -548,7 +550,7 @@ The option bag accepted by [`convertHeic`](#convertheicinput-options); see [Shar
 
 ### `ExifEditOptions`
 
-The option bag accepted by [`ConvertOptions.exif`](#exif-editing-exif); requires `preserveExif: true` and a JPEG/PNG target.
+The option bag accepted by [`ConvertOptions.exif`](#exif-editing-exif); requires a truthy `preserveExif` (`true` or `'safe'`) and a JPEG/PNG target.
 
 ```ts
 interface ExifEditOptions {
@@ -849,7 +851,7 @@ type HeicConverterErrorCode =
 
 | `code` | Thrown by | Meaning |
 | --- | --- | --- |
-| `invalid_input` | all APIs (conversion + raw decode) | Unsupported input type; non-boolean `applyOrientation`/`continueOnError`/`reuseDecoders`/`preserveExif`, `nativeDecode` outside `true`/`false`/`'auto'`, unknown `output`, malformed `signal`; malformed `exif` option (unknown keys, bad types/ranges, non-ASCII strings, bad `strip` members, or `exif` without `preserveExif: true`); or a worker helper called with a `decoder` |
+| `invalid_input` | all APIs (conversion + raw decode) | Unsupported input type; non-boolean `applyOrientation`/`continueOnError`/`reuseDecoders`, `preserveExif` outside `true`/`false`/`'safe'`, `nativeDecode` outside `true`/`false`/`'auto'`, unknown `output`, malformed `signal`; malformed `exif` option (unknown keys, bad types/ranges, non-ASCII strings, bad `strip` members, or `exif` without a truthy `preserveExif`); or a worker helper called with a `decoder` |
 | `invalid_quality` | all conversion APIs | `quality` outside `0.0`–`1.0` or not a finite number |
 | `invalid_resize` | all conversion APIs | `scale`/`maxWidth`/`maxHeight` not positive finite numbers, or target size exceeds 16384 px |
 | `invalid_format` | all conversion APIs | Unknown `to` value, `maxBytes` combined with `to: 'png'`/`'svg'`, or `exif` with a non-EXIF target (`webp`/`avif`/`svg`) |

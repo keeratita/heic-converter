@@ -95,29 +95,37 @@ describe('convertHeic - exif option validation', () => {
     resetConvertMocks();
   });
 
-  it('rejects exif without preserveExif: true before decoding', async () => {
+  it('rejects exif without a truthy preserveExif before decoding', async () => {
     await expectRejectedUpFront(
       convertHeic(INPUT, { exif: { set: { make: 'Acme' } } }),
       'invalid_input',
-      /preserveExif: true/
+      /preserveExif: true or 'safe'/
     );
     await expectRejectedUpFront(
       convertHeic(INPUT, { preserveExif: false, exif: {} }),
       'invalid_input',
-      /preserveExif: true/
+      /preserveExif: true or 'safe'/
     );
   });
 
-  it('rejects a non-boolean preserveExif (with or without exif)', async () => {
+  it('rejects preserveExif outside true/false/"safe" with the dedicated message', async () => {
+    const invalid: Array<[unknown, string]> = [
+      ['yes', 'yes'],
+      ['all', 'all'],
+      [1, '1'],
+      [null, 'null'],
+    ];
+    for (const [value, text] of invalid) {
+      await expectRejectedUpFront(
+        convertHeic(INPUT, { preserveExif: value } as unknown as ConvertOptions),
+        'invalid_input',
+        new RegExp(`preserveExif must be true, false, or 'safe', got: ${text}`)
+      );
+    }
     await expectRejectedUpFront(
       convertHeic(INPUT, { preserveExif: 'yes', exif: {} } as unknown as ConvertOptions),
       'invalid_input',
-      /preserveExif must be a boolean, got: yes/
-    );
-    await expectRejectedUpFront(
-      convertHeic(INPUT, { preserveExif: 'safe' } as unknown as ConvertOptions),
-      'invalid_input',
-      /preserveExif must be a boolean, got: safe/
+      /preserveExif must be true, false, or 'safe', got: yes/
     );
   });
 
@@ -505,5 +513,41 @@ describe('convertHeic - exif pre-pass before render', () => {
     expect(passed).toBe(decoded);
     expect(passed.exif).toBe(built.block);
     expect(Array.from(built.block)).toEqual(before);
+  });
+
+  it('runs the gps + serial preset for preserveExif "safe" without an exif option', async () => {
+    const built = buildExif(richSpec());
+    const decoded = decodedWithBlock(built.block);
+    resetConvertMocks({ decodeImpl: async () => decoded });
+
+    await convertHeic(INPUT, { preserveExif: 'safe' });
+
+    expect(mockState.renderAndEncodeMock).toHaveBeenCalledTimes(1);
+    const args = mockState.renderAndEncodeMock.mock.calls[0] as unknown[];
+    expect(args).toHaveLength(9);
+    // The boolean | 'safe' union is coerced to the boolean the render stage
+    // expects at the single call site.
+    expect(args[6]).toBe(true);
+
+    const passed = args[0] as typeof decoded;
+    expect(passed).not.toBe(decoded); // the preset edits changed the block
+    expect(passed.exif).not.toBe(decoded.exif);
+
+    const edited = passed.exif as Uint8Array;
+    const tiff = edited.subarray(6);
+    const { le, offsets } = built;
+    const ifd0 = offsets.ifd0;
+    const exif = offsets.exif as number;
+    const gps = offsets.gps as number;
+    const gpsEntries = entriesOf(built.tiff, le, gps);
+    const pointer = entryOf(tiff, le, ifd0, EXIF_TAGS.gpsIfd);
+    expect(Array.from(tiff.subarray(pointer.fieldAt, pointer.fieldAt + 4))).toEqual([0, 0, 0, 0]);
+    expect(Array.from(tiff.subarray(gps, gps + 2 + gpsEntries.length * 12 + 4))).toEqual(
+      new Array(2 + gpsEntries.length * 12 + 4).fill(0)
+    );
+    const serial = entryOf(tiff, le, exif, EXIF_TAGS.bodySerialNumber);
+    expect(Array.from(tiff.subarray(serial.offset, serial.offset + serial.count))).toEqual(
+      new Array(serial.count).fill(0)
+    );
   });
 });

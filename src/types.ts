@@ -287,19 +287,23 @@ export interface ConvertOptions extends ResizeOptions {
   /**
    * Copy the source HEIC's EXIF block into JPEG (APP1) and PNG (`eXIf`
    * chunk) output so converted files keep camera metadata (orientation, GPS,
-   * timestamps). This **preserves private data** like GPS — set
-   * deliberately. Ignored for `webp`/`svg` output.
+   * timestamps). `'safe'` additionally strips GPS coordinates and the
+   * standard EXIF owner/serial/unique-id identifiers before injection —
+   * privacy-first preservation. Plain `true` **preserves private data** like
+   * GPS — set it deliberately. Ignored for `webp`/`svg` output.
    * @default false
    */
-  preserveExif?: boolean;
+  preserveExif?: boolean | 'safe';
 
   /**
    * Rewrite or strip EXIF tags in the preserved block before it is injected
-   * into JPEG/PNG output. Requires `preserveExif: true` (otherwise
-   * `invalid_input`) and an EXIF-carrying target format — `jpeg`/`jpg` or
-   * `png` (otherwise `invalid_format`), both checked up front before decode.
-   * Edits are best-effort at runtime: inapplicable tags are skipped silently.
-   * See {@link ExifEditOptions} for the strip contract.
+   * into JPEG/PNG output. Requires a truthy `preserveExif` (`true` or
+   * `'safe'`; otherwise `invalid_input`) and an EXIF-carrying target format —
+   * `jpeg`/`jpg` or `png` (otherwise `invalid_format`), both checked up
+   * front before decode. Edits are best-effort at runtime: inapplicable tags
+   * are skipped silently. `'safe'` composes with `strip` as the union of the
+   * preset (`['gps', 'serial']`) and the explicit list. See
+   * {@link ExifEditOptions} for the strip contract.
    */
   exif?: ExifEditOptions;
 
@@ -308,9 +312,10 @@ export interface ConvertOptions extends ResizeOptions {
    * Safari/iOS, Edge, Windows) instead of the bundled libheif WASM decoder,
    * skipping its ~300 KB payload. Hosts without native HEIC support fall
    * back to libheif on the same conversion; the refusal is cached per realm.
-   * Ignored (libheif used) with an injected `decoder`, `preserveExif: true`
-   * or `applyOrientation: false`. Native output is upright and progress
-   * fires only at completion (tile progress is a libheif feature).
+   * Ignored (libheif used) with an injected `decoder`, any truthy
+   * `preserveExif` (incl. `'safe'`), or `applyOrientation: false`. Native
+   * output is upright and progress fires only at completion (tile progress
+   * is a libheif feature).
    *
    * `'auto'` is the probe-first posture: functionally identical to `true`
    * today — try the platform decoder, fall back to libheif on any failure —

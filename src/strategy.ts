@@ -22,7 +22,11 @@ export function nativeDecodeEligible(
 ): boolean {
   return (
     (options?.nativeDecode === true || options?.nativeDecode === 'auto') &&
-    options?.preserveExif !== true &&
+    // Truthiness, not `!== false`: `'safe'` must pin libheif like `true`
+    // (the native path yields no Exif item to strip), while an absent or
+    // `false` value stays eligible — `!== false` would pin every default
+    // conversion and defeat the native-first default.
+    !options?.preserveExif &&
     options?.applyOrientation !== false
   );
 }

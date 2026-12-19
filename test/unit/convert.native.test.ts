@@ -65,8 +65,11 @@ describe('convertHeic - native decode strategy', () => {
     await expect(
       convertHeic(INPUT, { nativeDecode: 'auto', preserveExif: true })
     ).resolves.toBeInstanceOf(Blob);
+    await expect(
+      convertHeic(INPUT, { nativeDecode: 'auto', preserveExif: 'safe' })
+    ).resolves.toBeInstanceOf(Blob);
     expect(nativeMockState.instances).toHaveLength(0);
-    expect(mockState.decoderInstances).toHaveLength(1);
+    expect(mockState.decoderInstances).toHaveLength(2);
   });
 
   it('falls back to libheif when the native decode fails, without poisoning the refusal cache', async () => {
@@ -187,6 +190,7 @@ describe('convertHeic - native decode strategy', () => {
 
   it.each([
     ['preserveExif (native yields no Exif item)', { preserveExif: true }],
+    ['preserveExif "safe" (the preset needs the Exif item to strip)', { preserveExif: 'safe' as const }],
     ['applyOrientation: false (native cannot report stored geometry)', { applyOrientation: false }],
   ])('pins the libheif path for %s even when opted in', async (_label, options) => {
     await expect(convertHeic(INPUT, { nativeDecode: true, ...options })).resolves.toBeInstanceOf(Blob);
@@ -268,6 +272,22 @@ describe('convertHeic - native decode strategy', () => {
         reuseDecoders: true,
         nativeDecode: true,
         preserveExif: true,
+        concurrency: 1,
+      })
+    ).resolves.toHaveLength(2);
+    expect(nativeMockState.instances).toHaveLength(0);
+    expect(mockState.decoderInstances).toHaveLength(1); // one leased instance, reused
+  });
+
+  it('pools libheif for reuseDecoders batches pinned by preserveExif "safe"', async () => {
+    // The `'safe'` preset strips GPS/serial from the Exif item, which only
+    // the libheif path produces — the eligibility guard must treat it as
+    // pinned, not native-eligible.
+    await expect(
+      convertMany([new Uint8Array([1]), new Uint8Array([2])], {
+        reuseDecoders: true,
+        nativeDecode: true,
+        preserveExif: 'safe',
         concurrency: 1,
       })
     ).resolves.toHaveLength(2);

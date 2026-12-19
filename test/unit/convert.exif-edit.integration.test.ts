@@ -279,6 +279,70 @@ describe.skipIf(!hasArtifacts && !isCI)(
       20_000
     );
 
+    it(
+      'preserves parameters while stripping GPS for preserveExif "safe" (no exif option)',
+      async () => {
+        const input = new Uint8Array(readFileSync(UDR_FIXTURE));
+        const original = sourceTiff(input);
+        const le = original[0] === 0x49;
+        const ifd0 = getU32(original, 4, le);
+        const gpsPointer = entryOf(original, le, ifd0, EXIF_TAGS.gpsIfd);
+        const gpsOffset = gpsPointer.offset;
+        const gpsEntries = entriesOf(original, le, gpsOffset);
+        const exifIfdOffset = entryOf(original, le, ifd0, EXIF_TAGS.exifIfd).offset;
+
+        const decoder = new LibheifDecoder({ wasmBinary });
+        try {
+          const blob = await convertHeic(input, {
+            to: 'jpeg',
+            preserveExif: 'safe',
+            decoder,
+          });
+          const block = extractApp1Exif(new Uint8Array(await blob.arrayBuffer()));
+          const tiff = block.subarray(EXIF_MARKER.length);
+
+          // Same byte-level contract as the explicit `strip: ['gps']` run: the
+          // pointer value, the GPS IFD table, and every external GPS data
+          // region zero out; the rest of the block is untouched.
+          const expected = original.slice(0, tiff.length);
+          expected.fill(0, gpsPointer.fieldAt, gpsPointer.fieldAt + 4);
+          expected.fill(0, gpsOffset, gpsOffset + 2 + gpsEntries.length * 12 + 4);
+          for (const entry of gpsEntries) {
+            if (entry.type === 5 && entry.count === 3) {
+              expected.fill(0, entry.offset, entry.offset + 24);
+            }
+          }
+          expect(Array.from(tiff)).toEqual(Array.from(expected));
+
+          // Parameters survive the strip — 'safe' removes identifiers, it
+          // does not blank the block. The Exif sub-IFD offset is fixed-size
+          // editing territory, so source and output share it.
+          expect(
+            rationalOf(tiff, le, entryOf(tiff, le, exifIfdOffset, EXIF_TAGS.fNumber))
+          ).toEqual(
+            rationalOf(original, le, entryOf(original, le, exifIfdOffset, EXIF_TAGS.fNumber))
+          );
+          const iso = entryOf(tiff, le, exifIfdOffset, EXIF_TAGS.isoSpeedRatings);
+          expect(getU16(tiff, iso.fieldAt, le)).toBe(
+            getU16(
+              original,
+              entryOf(original, le, exifIfdOffset, EXIF_TAGS.isoSpeedRatings).fieldAt,
+              le
+            )
+          );
+          expect(asciiText(tiff, entryOf(tiff, le, exifIfdOffset, EXIF_TAGS.dateTimeOriginal))).toBe(
+            asciiText(original, entryOf(original, le, exifIfdOffset, EXIF_TAGS.dateTimeOriginal))
+          );
+          expect(asciiText(tiff, entryOf(tiff, le, exifIfdOffset, EXIF_TAGS.lensModel))).toBe(
+            asciiText(original, entryOf(original, le, exifIfdOffset, EXIF_TAGS.lensModel))
+          );
+        } finally {
+          decoder.free();
+        }
+      },
+      20_000
+    );
+
     it('skips inapplicable edits on the orientation-only fixture while still normalizing orientation to 1', async () => {
       const input = new Uint8Array(readFileSync(ORIENTED_FIXTURE));
       const original = sourceTiff(input);

@@ -329,10 +329,18 @@ export async function convertHeic<S extends OutputShape = 'blob'>(
     freeDecoder();
     throwIfAborted(signal);
 
-    // 4b. Apply EXIF rewrites/strips before render+inject. The editing
-    // machinery lives in the lazy `exif` chunk; a failed fetch degrades to the
-    // unedited block with the same one-time warning as injection.
-    if (options?.exif !== undefined && decoded.exif) {
+    // `preserveExif` is a `boolean | 'safe'` union; the render stage and the
+    // injection stage expect a boolean, so coerce once here.
+    const preserveExif = options?.preserveExif === true || options?.preserveExif === 'safe';
+
+    // 4b. Apply EXIF rewrites/strips before render+inject. `'safe'` rides the
+    // same pre-pass with the `{ strip: ['gps', 'serial'] }` preset (merged in
+    // `resolveExifEdits`); a plain `preserveExif: true` without `exif` hits
+    // the same path with an empty spec and keeps the original block. The
+    // editing machinery lives in the lazy `exif` chunk; a failed fetch
+    // degrades to the unedited block with the same one-time warning as
+    // injection.
+    if ((preserveExif || options?.exif !== undefined) && decoded.exif) {
       const exifModule = await import('./render/exif').catch(() => null);
       if (!exifModule) {
         notifyExifChunkLoadFailure();
@@ -358,7 +366,7 @@ export async function convertHeic<S extends OutputShape = 'blob'>(
         resizeOptions,
         options?.applyOrientation ?? true,
         options?.crop,
-        options?.preserveExif ?? false,
+        preserveExif,
         options?.maxBytes,
         signal
       );

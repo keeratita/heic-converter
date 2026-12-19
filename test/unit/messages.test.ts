@@ -34,8 +34,11 @@ describe('Messages', () => {
       expect(Messages.ExifInvalid('exif.set must be an object')).toBe(
         'Invalid exif option: exif.set must be an object'
       );
+      expect(Messages.PreserveExifInvalid('all')).toBe(
+        "preserveExif must be true, false, or 'safe', got: all"
+      );
       expect(Messages.ExifRequiresPreserveExif).toBe(
-        'exif requires preserveExif: true so edited metadata is actually injected'
+        "exif requires preserveExif: true or 'safe' so edited metadata is actually injected"
       );
       expect(Messages.ExifFormatConflict('WEBP')).toBe(
         'exif requires an EXIF-carrying target format (jpeg or png), got: WEBP'

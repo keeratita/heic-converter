@@ -20,8 +20,10 @@ export const Messages = {
   NativeDecodeInvalid: (value: unknown): string =>
     `nativeDecode must be true, false, or 'auto', got: ${value}`,
   ExifInvalid: (detail: string): string => `Invalid exif option: ${detail}`,
+  PreserveExifInvalid: (value: unknown): string =>
+    `preserveExif must be true, false, or 'safe', got: ${value}`,
   ExifRequiresPreserveExif:
-    'exif requires preserveExif: true so edited metadata is actually injected',
+    "exif requires preserveExif: true or 'safe' so edited metadata is actually injected",
   ExifFormatConflict: (format: string): string =>
     `exif requires an EXIF-carrying target format (jpeg or png), got: ${format}`,
   UnsupportedInputType: (type: string): string =>

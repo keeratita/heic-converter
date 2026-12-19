@@ -29,7 +29,9 @@ const isCI = !!process.env.CI;
 // writers appear in the eager graph; the remaining growth is irreducible
 // up-front validation (it must reject bad options before decode in all four
 // entry points) already Terser-minified. The move leaves ~750 B of headroom
-// over CJS, matching the previous ~2% tripwire sensitivity.
+// over CJS, matching the previous ~2% tripwire sensitivity. The follow-up
+// `preserveExif: 'safe'` union (+~200 B CJS) fit inside the ceiling without a
+// second raise.
 // Earlier: 28_500 (from 27_500): the review-cycle hardening of decodeAll —
 // guarded cleanup (a finally trap must never replace the in-flight typed
 // error), the aggregate payload budget with its pre-copy header peek,
@@ -85,7 +87,11 @@ const DEFERRED_MODULES: Array<{ prefix: string; min: number }> = [
 // the review-hardening batch: glue 7,766 raw / 3,221 gz; eager 26,010 B
 // raw / 9,788 gz (ESM; CJS 27,873); first-decode 245,240 gz / 200,498 br.
 // EXIF editing: eager 28,734 B raw / 10,747 gz ESM (CJS 30,749);
-// first-decode 246,199 gz / 201,340 br; glue and wasm unchanged.
+// first-decode 246,199 gz / 201,340 br; glue and wasm unchanged. `preserveExif:
+// 'safe'` then added ~200 B CJS (dedicated union validator + message builder +
+// eligibility arm): eager 28,930 B raw / 10,778 gz ESM (CJS 30,964),
+// first-decode 246,230 gz / 201,380 br — still inside the 31,500 ceiling with
+// ~536 B CJS headroom, so no second raise was needed.
 // Dropping
 // `-DNDEBUG` costs 5,877 B gz — below these ceilings' resolution, so that flag
 // is pinned by build-wasm-script.test.ts instead. Ceilings sit well under the

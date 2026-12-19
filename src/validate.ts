@@ -29,7 +29,7 @@ export function validateConvertOptions(options?: {
   output?: unknown;
   signal?: AbortSignal;
   crop?: CropOptions;
-  preserveExif?: boolean;
+  preserveExif?: boolean | 'safe';
   nativeDecode?: boolean | 'auto';
   maxBytes?: number;
   exif?: ExifEditOptions;
@@ -54,7 +54,7 @@ export function validateConvertOptions(options?: {
   validateOutputShape(options?.output);
   validateSignal(options?.signal);
   validateCrop(options?.crop);
-  validateBooleanFlag('preserveExif', options?.preserveExif);
+  validatePreserveExif(options?.preserveExif);
   validateExifEdits(options);
   validateNativeDecode(options?.nativeDecode);
   // `validateResize` no-ops when no knob is set — a "does any knob exist"
@@ -144,6 +144,14 @@ function validateBooleanFlag(name: string, value: unknown): void {
 function validateNativeDecode(value: unknown): void {
   if (value !== undefined && value !== true && value !== false && value !== 'auto') {
     throw new HeicConverterError('invalid_input', Messages.NativeDecodeInvalid(value));
+  }
+}
+
+// `preserveExif` is a boolean | 'safe' union, so the generic boolean-flag
+// validator would misdescribe a valid `'safe'` value; it gets its own message.
+function validatePreserveExif(value: unknown): void {
+  if (value !== undefined && value !== true && value !== false && value !== 'safe') {
+    throw new HeicConverterError('invalid_input', Messages.PreserveExifInvalid(value));
   }
 }
 
@@ -275,20 +283,21 @@ function validateExifStrip(strip: unknown): void {
 }
 
 /**
- * Validates `ConvertOptions.exif` (shape, editable values, required
- * `preserveExif: true`, and the JPEG/PNG-only format contract). Runs on the
- * main thread for all four conversion entry points, before any decode.
+ * Validates `ConvertOptions.exif` (shape, editable values, required truthy
+ * `preserveExif` — `true` or `'safe'` — and the JPEG/PNG-only format
+ * contract). Runs on the main thread for all four conversion entry points,
+ * before any decode.
  */
 export function validateExifEdits(options?: {
   exif?: ExifEditOptions;
-  preserveExif?: boolean;
+  preserveExif?: boolean | 'safe';
   to?: ImageFormat;
 }): void {
   const exif = options?.exif;
   if (exif === undefined) {
     return;
   }
-  if (options?.preserveExif !== true) {
+  if (!options?.preserveExif) {
     throw new HeicConverterError('invalid_input', Messages.ExifRequiresPreserveExif);
   }
   const format = String(options?.to ?? 'jpeg').toLowerCase();
