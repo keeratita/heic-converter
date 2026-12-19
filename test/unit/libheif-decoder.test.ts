@@ -950,6 +950,34 @@ describe('LibheifDecoder (mocked glue)', () => {
       expect(mockState.state.heicDecodeAt).not.toHaveBeenCalled();
     });
 
+    it('honors an abort that lands while the module is loading', async () => {
+      // The load window (glue fetch + instantiate) is the slow window
+      // where users actually cancel — the post-load check must observe it,
+      // or a single-image container would resolve successfully despite the
+      // cancellation (the pre-check alone cannot: the signal lands mid-await).
+      let resolveFactory: ((module: unknown) => void) | undefined;
+      mockState.factory.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveFactory = resolve;
+          })
+      );
+      const controller = new AbortController();
+      const decoder = new LibheifDecoder();
+      const decoding = decoder.decodeAll(new Uint8Array([1, 2, 3]), undefined, controller.signal);
+      const settled = decoding.catch((e) => e);
+      await new Promise((r) => setTimeout(r, 0)); // let the glue import reach the factory
+
+      controller.abort(); // the cancellation lands mid-load
+      resolveFactory!(mockState.state.module);
+
+      const error = await settled;
+      expect(error.code).toBe('aborted');
+      // Nothing was allocated or decoded: the check sits before the upload.
+      expect(mockState.state.malloc).not.toHaveBeenCalled();
+      expect(mockState.state.heicDecodeAt).not.toHaveBeenCalled();
+    });
+
     it('stops launching images when the signal aborts at an image boundary', async () => {
       twoImages();
       const controller = new AbortController();

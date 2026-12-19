@@ -380,7 +380,9 @@ export class LibheifDecoder implements IHeicDecoder {
   ): Promise<DecodedImage[]> {
     // Cancellation first: a guaranteed-aborted call must not pay for the
     // WASM module load — every other entry point lets `aborted` win over
-    // init-stage errors.
+    // init-stage errors. The post-load check below is NOT a duplicate: it
+    // covers the abort that lands DURING the load (the slow window — glue
+    // fetch + instantiate — where users actually cancel).
     if (signal?.aborted) {
       throw new HeicConverterError('aborted', Messages.Aborted);
     }
@@ -391,6 +393,9 @@ export class LibheifDecoder implements IHeicDecoder {
     if (!module) {
       // A concurrent `free()` (or a raced initialization) dropped the module.
       throw new HeicConverterError('decode_failed', Messages.DecoderFreedDuringDecode);
+    }
+    if (signal?.aborted) {
+      throw new HeicConverterError('aborted', Messages.Aborted);
     }
 
     let inputPtr = 0;
