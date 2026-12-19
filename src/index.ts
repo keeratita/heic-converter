@@ -1,5 +1,6 @@
 import { LibheifDecoder } from './wasm';
-import { isDecoderPoisoned } from './wasm/fault';
+import { DecoderPool } from './wasm/pool';
+import { nativeDecodeEligible, pickDecodeStrategy } from './strategy';
 import {
   renderAndEncode,
   assertEncodeEnvironment,
@@ -216,36 +217,6 @@ async function shapeOutput<S extends OutputShape>(blob: Blob, output: S): Promis
 }
 
 /**
- * The `nativeDecode` selection policy — the single source consulted by both
- * `convertHeic`'s strategy pick and `convertMany`'s pool gate, so they cannot
- * drift. The native path yields no Exif item and cannot report stored
- * geometry, so those options pin the libheif path.
- */
-function nativeDecodeEligible(
-  options: Pick<ConvertOptions, 'nativeDecode' | 'preserveExif' | 'applyOrientation'> | undefined
-): boolean {
-  return (
-    options?.nativeDecode === true &&
-    options?.preserveExif !== true &&
-    options?.applyOrientation !== false
-  );
-}
-
-let nativeChunkWarned = false;
-
-/**
- * A failed fetch of the native chunk is a deployment problem, not a platform
- * verdict: warn once and keep using libheif without caching a refusal.
- */
-function warnNativeChunkLoad(reason: string): void {
-  if (nativeChunkWarned) {
-    return;
-  }
-  nativeChunkWarned = true;
-  console.warn(Messages.NativeChunkLoadWarning(reason));
-}
-
-/**
  * Converts HEIC image data to a standard web format (JPEG, PNG, WebP, AVIF,
  * or SVG).
  *
@@ -290,35 +261,14 @@ export async function convertHeic<S extends OutputShape = 'blob'>(
   const buffer = await resolveInputBytes(input);
   throwIfAborted(signal);
 
-  // 3. Select the decode strategy: an injected instance (incl. the pooled
-  // lease) wins; else nativeDecode when the policy below allows. Owned
-  // instances stay exclusive here.
-  let decoder: IHeicDecoder;
-  let ownsDecoder: boolean;
-  let usingNative = false;
-  let nativeModule: typeof import('./wasm/native') | undefined;
-  if (options?.decoder) {
-    decoder = options.decoder;
-    ownsDecoder = false;
-  } else if (nativeDecodeEligible(options)) {
-    // Capability lives in the lazy chunk; importing it is the opt-in cost.
-    try {
-      nativeModule = await import('./wasm/native');
-    } catch (cause) {
-      /* v8 ignore next 1 -- hosts reject with Errors; the String(cause) arm is unreproducible */
-      warnNativeChunkLoad(cause instanceof Error ? cause.message : String(cause));
-    }
-    if (nativeModule !== undefined && !nativeModule.isNativeHeicRefused()) {
-      decoder = new nativeModule.NativeHeicDecoder();
-      usingNative = true;
-    } else {
-      decoder = new LibheifDecoder(); // a previous attempt refused, or the chunk is unavailable
-    }
-    ownsDecoder = true;
-  } else {
-    decoder = new LibheifDecoder();
-    ownsDecoder = true;
-  }
+  // 3. Select the decode strategy (policy lives in src/strategy.ts): an
+  // injected instance (incl. the pooled lease) wins; else nativeDecode when
+  // the policy allows. Owned instances stay exclusive here.
+  const strategy = await pickDecodeStrategy(options);
+  let decoder: IHeicDecoder = strategy.decoder;
+  const ownsDecoder = strategy.ownsDecoder;
+  let usingNative = strategy.usingNative;
+  const nativeModule = strategy.nativeModule;
 
   // Release the owned decoder right after decode() (before the memory-hungry
   // render/encode stage) and again in finally; never free a user-injected one.
@@ -422,53 +372,6 @@ export async function convertHeic<S extends OutputShape = 'blob'>(
     return shapeOutput(blob, (options?.output ?? 'blob') as S);
   } finally {
     freeDecoder();
-  }
-}
-
-/**
- * Pool of library-owned decoder instances shared across the runners of one
- * `convertMany` batch (`reuseDecoders: true`). An in-use instance belongs to
- * exactly one item at a time — the per-conversion path's exclusive-use
- * invariant, with only the WASM init/free cost amortized. No capacity
- * accounting: the pool exists per batch and every runner holds at most one
- * lease, so `acquire()` cannot starve; an over-subscribed runner count (a
- * broken invariant elsewhere) creates an extra instance instead of
- * deadlocking. `dispose()` is safe mid-batch: leased instances are freed when
- * they come back.
- */
-class DecoderPool {
-  private readonly idle: LibheifDecoder[] = [];
-  private disposed = false;
-
-  acquire(): LibheifDecoder {
-    return this.idle.pop() ?? new LibheifDecoder();
-  }
-
-  release(decoder: LibheifDecoder): void {
-    // A faulted instance's heap is unusable: free it instead of parking, so
-    // the next item gets a fresh module rather than corrupted memory.
-    if (this.disposed || isDecoderPoisoned(decoder)) {
-      try {
-        decoder.free();
-      } catch {
-        // Best-effort cleanup.
-      }
-      return;
-    }
-    this.idle.push(decoder);
-  }
-
-  dispose(): void {
-    this.disposed = true;
-    for (const decoder of this.idle) {
-      try {
-        decoder.free();
-      } catch {
-        // Best-effort cleanup.
-      }
-    }
-    this.idle.length = 0;
-    // Handed-out instances are freed by release() on the disposed branch.
   }
 }
 
