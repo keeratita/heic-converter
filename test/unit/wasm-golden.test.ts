@@ -338,29 +338,57 @@ describe.skipIf(!hasArtifacts && !isCI)('WASM output goldens', { timeout: 30_000
   it('reports malformed input as a typed error on the multi-image surface too', async () => {
     // The single-image sweep above pins `decode()`; this pins the NEW C-ABI
     // surface (`heic_image_count` / `heic_decode_at`) against the same
-    // hostile corpus — a miscompile there would otherwise pass every test,
-    // because the mutation corpus never exercised `decodeAll`. Fresh
-    // decoder per input (a trap retypes AND poisons the instance by design);
-    // the final healthy decode on a fresh instance proves the rebuilt binary
-    // is not wedged.
+    // hostile corpus. Fresh decoder per input (a trap retypes AND poisons
+    // the instance by design).
+    //
+    // The no-untyped-error assertion alone can pass VACUOUSLY: every broken
+    // variant of the surface re-types its failures (missing exports →
+    // decoder_init_failed; an enumeration stuck at 0 or always -1; a trap on
+    // every input → DecodeFaulted, whose message matches neither regex arm).
+    // So the sweep also counts outcomes — both must be exercised and at
+    // least one success must produce real images — and the not-wedged proof
+    // runs through the surface under test (decodeAll, not decode()).
     const aborts: string[] = [];
+    let successes = 0;
+    let successesWithImages = 0;
+    let typedErrors = 0;
     for (const [label, bytes] of buildMutations()) {
       const decoder = new LibheifDecoder({ wasmBinary: fs.readFileSync(WASM_PATH) });
       try {
-        await decoder.decodeAll(bytes);
+        const images = await decoder.decodeAll(bytes);
+        successes += 1;
+        if (images.length > 0) successesWithImages += 1;
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         if (!(error instanceof HeicConverterError) || /Aborted|RuntimeError/.test(message)) {
           aborts.push(`${label}: ${error instanceof Error ? `${error.constructor.name}: ${message}` : message}`);
+        } else {
+          typedErrors += 1;
         }
       } finally {
         decoder.free();
       }
     }
     expect(aborts).toEqual([]);
+    // The corpus contains rows that decode and rows that are refused; a
+    // surface that "succeeds" on all of them — or produces no images at all —
+    // proves nothing (the dense sweep's both-outcomes standard).
+    expect(successes).toBeGreaterThan(0);
+    expect(successesWithImages).toBeGreaterThan(0);
+    expect(typedErrors).toBeGreaterThan(0);
 
-    const healthy = await decodeFresh(fs.readFileSync(path.join(FIXTURE_DIR, 'example.heic')));
-    expect(healthy.width).toBe(1280);
+    // Not-wedged proof on the surface under test: a fresh decoder decodes
+    // the healthy two-image fixture through decodeAll itself.
+    const healthyDecoder = new LibheifDecoder({ wasmBinary: fs.readFileSync(WASM_PATH) });
+    try {
+      const images = await healthyDecoder.decodeAll(
+        fs.readFileSync(path.join(FIXTURE_DIR, 'example.heic'))
+      );
+      expect(images).toHaveLength(2);
+      expect(images[0].width).toBe(1280);
+    } finally {
+      healthyDecoder.free();
+    }
   });
 
   it('survives a dense truncation sweep without aborting or wedging the module', async () => {

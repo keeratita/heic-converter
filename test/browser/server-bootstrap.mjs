@@ -42,6 +42,15 @@ export async function startServerIfAbsent() {
   }
   console.log('Starting CSP sandbox server...');
   const child = spawn(process.execPath, [SERVER_PATH], { stdio: 'inherit' });
-  await waitForServer();
+  try {
+    await waitForServer();
+  } catch (error) {
+    // Never leak a spawned-but-unhealthy child: it would hold port 3000 and
+    // a later run in the same job would "reuse" the half-started server
+    // instead of failing fast. Kill and rethrow (the caller's finally only
+    // sees a returned child, so the helper owns this cleanup).
+    child.kill();
+    throw error;
+  }
   return child;
 }

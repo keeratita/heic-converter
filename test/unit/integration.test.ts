@@ -479,7 +479,10 @@ describe.skipIf((!hasWasm || !hasFixture) && !isCI)('Integration Tests - Real WA
     // The two classifiers diverge on exotic containers by design (the docs
     // say so); this pins the parity on the fixture most likely to move on a
     // libheif bump: the real iPhone 17 Pro Max UDR capture (grid + gain map +
-    // aux items → 1 top-level image on both sides).
+    // aux items → 1 top-level image on both sides). The heaviest decode in
+    // this suite (24.5 MP grid, ~624 ms locally) — explicit headroom so CI
+    // contention cannot flake it into being ignored (the golden suite raises
+    // its real-decode timeouts for the same reason).
     const udr = new Uint8Array(
       fs.readFileSync(path.resolve(__dirname, '../fixtures/iphone17-pro-max-udr.heic'))
     );
@@ -494,7 +497,7 @@ describe.skipIf((!hasWasm || !hasFixture) && !isCI)('Integration Tests - Real WA
     } finally {
       decoder.free();
     }
-  });
+  }, 20_000);
 
   it('should reject convertHeic in Node.js environments (no canvas) with a clear error', async () => {
     // Documented behavior: Node decodes raw RGBA and encodes externally, so
