@@ -239,7 +239,16 @@ em++ ${WRAPPER_SRC} \\
 # Do NOT add --minify-imports* (the glue references the current import names),
 # -Oz, or --strip-target-features: the last two increase gz/brotli despite
 # shrinking raw.
-/emsdk/upstream/bin/wasm-opt /src/build-wasm/wrapper/heic-decoder.wasm -o /src/build-wasm/wrapper/heic-decoder.wasm.opt -O3 --zero-filled-memory --enable-bulk-memory-opt --enable-nontrapping-float-to-int
+# --flatten --rereloop (experiment 2026-12-19, official binaryen 134 on the
+# committed module): flatten then rereloop rewrites the control-flow graph,
+# and the cookbook's -O3-twice recipe re-optimizes the flattened form.
+# Measured locally: raw -2,984 B, gz -541 B, br -230 B vs the plain pipeline;
+# all 66 mutation rows + every fixture byte-identical; 884/884 tests green.
+# Adopted on the Docker verdict (emsdk 7.0.5's bundled binaryen reproduces
+# the win): raw -3,076 / gz -500 / br -383 vs the previous pipeline measured
+# on the same node, goldens byte-identical, 884/884 tests, and decode timing
+# unchanged (24.5 MP fixture median 601 ms, within the ±3 ms noise band).
+/emsdk/upstream/bin/wasm-opt /src/build-wasm/wrapper/heic-decoder.wasm -o /src/build-wasm/wrapper/heic-decoder.wasm.opt -O3 --flatten --rereloop -O3 --zero-filled-memory --enable-bulk-memory-opt --enable-nontrapping-float-to-int
 mv /src/build-wasm/wrapper/heic-decoder.wasm.opt /src/build-wasm/wrapper/heic-decoder.wasm
 
 # Guard: the diagnostics shim must bite — a stream member in the link map means

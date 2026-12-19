@@ -5,6 +5,14 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **Post-link `--flatten --rereloop` adopted** — the first post-link win since the embind removal, and the one candidate outside the recorded 2026 sweep that survived measurement. Flatten + rereloop rewrite the control-flow graph, and the Binaryen cookbook's `-O3`-twice recipe re-optimizes the flattened form. The Docker build (emsdk 7.0.5's bundled binaryen 134) reproduces the local official-binaryen-134 measurement: **the packaged binary shrinks 3,076 B raw / 500 B gz / 383 B br** (625,963 → 622,887 raw; 231,730 → 231,230 gz; 188,419 → 188,036 br — the gz/br deltas measured on the same node), the first-decode payload lands at 243,409 B gz / 198,950 B br, and every one of the 66 mutation rows plus all fixture RGBA is byte-identical (`npm run wasm:goldens`), 884/884 unit tests pass with coverage 100% on all four axes, the CSP E2E passes, and decode timing on the 24.5 MP real-device fixture is unchanged (601 ms median, ±3 ms noise band). Candidates measured locally and refused: `--gufa` (+113 B gz), `--monomorphize` (+98 B gz), `--type-refining-gufa` (no-op), `--coalesce-globals` (not a binaryen-134 flag).
+- **Sidecar drift discovered and documented**: gzip sidecar bytes depend on the node/zlib version — the same 625,963 B raw binary gzips to 233,864 B on the node 26.8.1 that stamped the 0.7.0 figures and 231,730 B on node 26.12.1 (brotli is stable across both). The pinned identity is the raw SHA-256 (`wasm-artifacts.json`); sidecars are not hash-pinned and `verify:wasm` is unaffected.
+- **Structural reduction avenue closed by a link-map audit**: the `unci` uncompressed codec links **0 bytes** (absent from this configuration — no off-switch needed), libsharpyuv links **48 bytes** (`rgb2yuv_sharp.cc.o` — the "inert" characterization confirmed by measurement), and the color-conversion mass (`colorconversion` 41 KB, `rgb2yuv` 13.5 KB, `yuv2rgb` 10 KB) is the standard machinery correct pixels require. `jpeg2000_boxes.cc.o` (12.6 KB) is live box parsing, not dead diagnostics — stubbing it risks container-handling behavior, refused on the `Box::write` principle.
+
 ## [0.7.0] - 2026-12-16
 
 ### Added

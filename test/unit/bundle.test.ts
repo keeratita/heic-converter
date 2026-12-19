@@ -52,7 +52,13 @@ const DEFERRED_MODULES: Array<{ prefix: string; min: number }> = [
 // 2026-12-16 (`emsdk` 7.0.5, archives at `-Oz -DNDEBUG`): glue
 // 7,720 raw / 3,205 gz; wasm 233,864 gz; first-decode 246,011 gz (eager grew
 // with the inspect verdict and the maxBytes validation surface; glue/wasm
-// unchanged). Dropping
+// unchanged). Re-measured 2026-12-19 (node 26.12.1, post-link `--flatten
+// --rereloop` adopted): glue 7,720 raw / 3,202 gz; wasm 622,887 raw /
+// 231,230 gz / 188,036 br; first-decode 243,409 gz / 198,950 br; eager
+// 8,977 gz. The gz sidecar bytes are node/zlib-version-dependent — the same
+// 625,963 B raw gzipped to 233,864 on node 26.8.1 and 231,730 on 26.12.1;
+// the raw hash (`wasm-artifacts.json`) is the pinned identity, sidecars are
+// not. Dropping
 // `-DNDEBUG` costs 5,877 B gz — below these ceilings' resolution, so that flag
 // is pinned by build-wasm-script.test.ts instead. Ceilings sit well under the
 // embind shapes (glue 28,657 raw / 10,215 gz; first-decode 265,693), so a
