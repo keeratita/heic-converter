@@ -299,6 +299,29 @@ async function runApiTests(page) {
   );
 }
 
+// IIFE/CDN artifact: classic-script load under the sandbox CSP, zero-config
+// wasm resolution (sibling of the script URL), and the decoder-injection
+// override. The page's driver writes `zero-config ok …` / `injection ok …`
+// lines into #out (see test/browser/iife-e2e.js).
+async function runIife(page) {
+  console.log('\n--- IIFE/CDN build: classic-script conversions ---');
+  await page.goto(`${BASE_URL}/iife.html`);
+  await page.waitForFunction(
+    () => {
+      const out = document.getElementById('out');
+      return out && (out.dataset.done === 'true' || out.dataset.error);
+    },
+    { timeout: 90000 }
+  );
+  const error = await page.evaluate(() => document.getElementById('out').dataset.error || null);
+  if (error) fail(`iife page reported an error: ${error}`);
+  const text = (await page.locator('#out').textContent())?.trim() ?? '';
+  console.log(text);
+  if (!text.includes('zero-config ok')) fail('iife: zero-config conversion did not report ok');
+  if (!text.includes('injection ok')) fail('iife: decoder-injection conversion did not report ok');
+  console.log('✅ IIFE checks OK: zero-config sibling wasm resolution + injection override');
+}
+
 async function runTest() {
   let serverProcess = null;
   let browser = null;
@@ -332,6 +355,7 @@ async function runTest() {
     await runSandboxConversions(page);
     await runDemoConversions(page);
     await runApiTests(page);
+    await runIife(page);
 
     const screenshotPath = path.join(__dirname, 'e2e-success.png');
     await page.screenshot({ path: screenshotPath });

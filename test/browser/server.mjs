@@ -42,6 +42,9 @@ const EXACT_ROUTES = new Map([
   // N7 measurement-gate harness (one-shot; `node test/browser/measure-n7.mjs`).
   ['/measure-n7.html', path.join(__dirname, 'measure-n7.html')],
   ['/measure-n7.js', path.join(__dirname, 'measure-n7.js')],
+  // IIFE/CDN E2E (classic-script load of dist/index.iife.js under the sandbox CSP).
+  ['/iife.html', path.join(__dirname, 'iife.html')],
+  ['/iife-e2e.js', path.join(__dirname, 'iife-e2e.js')],
   // The `docs/worker.js` copy doubles as the E2E worker — one file, one
   // protocol (a second copy drifted once). Its relative `./dist/index.mjs`
   // import resolves against `/worker.js` to the `/dist/` prefix below.

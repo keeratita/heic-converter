@@ -638,6 +638,34 @@ Extraction is hostile-input hardened: deflate entries stream through `Decompress
 
 `contentIdentifier` is read only from the MOV's QuickTime metadata key `com.apple.quicktime.content.identifier` (the `meta`/`keys`/`ilst` layout) — the still-image MakerNote identifier is deliberately not read, vendor MakerNotes being out of scope. It is absent when the MOV lacks the key, its metadata is malformed, or no MOV was extracted; malformed MOV metadata never fails the extraction.
 
+### 17. CDN / IIFE Build (`<script>` tag)
+
+For pages without a bundler, the package ships a single-file IIFE artifact — `dist/index.iife.js` — exposing the main-thread API under the `HeicConverter` global. Every lazy module (Emscripten glue, EXIF injectors/editors, native strategy, container inspector, Live Photo walker, budget search) is inlined into it; only the WASM binary stays external (~70 KB raw / ~24 KB gz for the JS):
+
+```html
+<script src="https://cdn.jsdelivr.net/npm/@keeratita/heic-converter/dist/index.iife.js"></script>
+<script>
+  // Zero configuration: the artifact resolves `heic-decoder.wasm` as its
+  // sibling — esbuild's IIFE shim captures the script URL at load time.
+  fetch('/photo.heic')
+    .then((r) => r.arrayBuffer())
+    .then((bytes) => HeicConverter.convertHeic(new Uint8Array(bytes), { to: 'jpeg' }))
+    .then((blob) => console.log(blob.type, blob.size));
+</script>
+```
+
+The sibling-file layout (`index.iife.js` + `heic-decoder.wasm` in the same directory — the jsDelivr/unpkg shape) just works. **Custom hosting** (the WASM lives elsewhere): inject a decoder with an explicit locator — the documented override, no new option:
+
+```js
+const decoder = new HeicConverter.LibheifDecoder({
+  locateFile: () => 'https://my.cdn.example/decoder/heic-decoder.wasm',
+});
+HeicConverter.convertHeic(bytes, { to: 'jpeg', decoder }).then(console.log);
+// Or skip fetching entirely: new HeicConverter.LibheifDecoder({ wasmBinary })
+```
+
+**Scope caveat**: the global covers the MAIN-THREAD API. The worker entry points (`convertHeicInWorker` / `convertManyInWorker`) still require a module worker script — a worker cannot import the package's ESM worker script from a single classic-script file. **CSP**: the same policy as the ESM build applies (`script-src` for your origin + `wasm-unsafe-eval`); the artifact contains no `eval()`/`new Function()` — the WASM build's `-s DYNAMIC_EXECUTION=0` guarantee, scanned by `test/unit/bundle.test.ts`.
+
 ---
 
 ## Content Security Policy (CSP)
@@ -658,6 +686,7 @@ Two additions to that header are easy to miss:
   Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' https://cdn.example.com; img-src 'self' blob: data:;
   ```
 - **The worker helpers** are real `Worker` scripts, so they follow `worker-src` (falling back to `script-src`). With `workerUrl` on your own origin, `worker-src 'self'` is enough; if your bundler inlines the worker as a blob URL, use `worker-src 'self' blob:`. A CSP-blocked worker surfaces as the generic `worker_failed`.
+- **The IIFE/CDN artifact** (`dist/index.iife.js`, [Usage section 17](#17-cdn--iife-build-script-tag)) needs no policy of its own — it is a classic script under `script-src` and compiles WASM under the same `wasm-unsafe-eval`; serving its sibling `heic-decoder.wasm` from another origin follows the `connect-src` rule above.
 
 ---
 
@@ -847,7 +876,7 @@ Never hand-edit either generated file. See [WASM_DEPENDENCIES.md](WASM_DEPENDENC
 
 ### Build JS & TS Typings
 
-To compile the TypeScript library code to ESM/CJS bundles under the `dist/` directory:
+To compile the TypeScript library code to ESM/CJS bundles under the `dist/` directory (the primary pass also cleans `dist/` and copies the WASM binary), then the single-file IIFE/CDN artifact `dist/index.iife.js` (every lazy module inlined; `splitting: false` because esbuild only code-splits ESM), then gzip/brotli the WASM sidecars:
 
 ```bash
 npm run build

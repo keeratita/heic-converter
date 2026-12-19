@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>IIFE/CDN build E2E</title>
+  </head>
+  <body>
+    <h1>IIFE/CDN build E2E</h1>
+    <p>
+      Classic-script load of <code>/dist/index.iife.js</code> under the same CSP as the sandbox
+      (<code>script-src 'self' 'wasm-unsafe-eval'</code>). The zero-config conversion proves the
+      artifact resolves <code>heic-decoder.wasm</code> as its sibling via the load-time script-URL
+      capture; the second conversion pins the decoder-injection override for custom hosting.
+    </p>
+    <pre id="out">pending</pre>
+    <script src="/dist/index.iife.js"></script>
+    <script src="/iife-e2e.js"></script>
+  </body>
+</html>

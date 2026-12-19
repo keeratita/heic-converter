@@ -128,6 +128,13 @@ const GLUE_MAX_BYTES = 14_000;
 const GLUE_MAX_GZ = 6_000;
 const WASM_MAX_GZ = 300_000;
 const FIRST_DECODE_MAX_GZ = 300_000;
+// IIFE/CDN artifact ceilings. Measured 2026-12-19: 69,657 raw / 23,551 gz —
+// every lazy module INLINED (esbuild IIFE cannot emit chunk files). The
+// headroom (~7.7% raw / ~10% gz) catches a module addition or a lost
+// minification; the artifact is a single-file CDN drop, so its ceilings are
+// deliberately looser than the per-chunk ones.
+const IIFE_MAX_BYTES = 75_000;
+const IIFE_MAX_GZ = 26_000;
 
 function chunkFile(prefix: string, ext = '.mjs'): string {
   const file = readdirSync(DIST).find((name) => name.startsWith(`${prefix}-`) && name.endsWith(ext));
@@ -304,6 +311,35 @@ describe.skipIf(!isBuilt && !isCI)('bundle boundaries (requires npm run build)',
       }
     }
     expect(missing, 'dangling chunk references').toEqual([]);
+  });
+
+  it('publishes the IIFE/CDN artifact under the pinned guards', () => {
+    const file = 'index.iife.js';
+    expect(existsSync(`${DIST}/${file}`), `missing ${DIST}/${file} — was the IIFE pass run?`).toBe(true);
+    const source = readFileSync(`${DIST}/${file}`, 'utf8');
+    // The global name classic <script> consumers bind to.
+    expect(source, 'IIFE global missing').toContain('var HeicConverter=');
+    // esbuild's IIFE shims `import.meta.url` with a load-time
+    // `document.currentScript` capture — no unresolved `import.meta` may
+    // survive, or the glue's sibling wasm resolution breaks.
+    expect(source.match(/import\.meta/g)).toEqual(null);
+    // The CSP story holds for the inlined artifact too: the WASM build's
+    // DYNAMIC_EXECUTION=0 guarantee means no eval/new Function anywhere.
+    expect(source.match(/[^.\w]eval\s*\(/g)).toEqual(null);
+    expect(source.match(/new Function\s*\(/g)).toEqual(null);
+    // IIFE cannot split: every lazy module must be INLINED (a `./chunk-*`
+    // reference would dangle — no chunk files exist next to the artifact).
+    expect(source.match(/["']\.\/chunk-/g)).toEqual(null);
+    // Size stamps with headroom (see the constants' comment).
+    expect(bytesOf(file), 'IIFE raw').toBeLessThan(IIFE_MAX_BYTES);
+    expect(gzOf(file), 'IIFE gz').toBeLessThan(IIFE_MAX_GZ);
+    // The package exports stay the module entries — CDN consumers load the
+    // raw file, which `files: ["dist"]` ships; the exports map never names it.
+    const pkg = JSON.parse(
+      readFileSync(fileURLToPath(new URL('../../package.json', import.meta.url)), 'utf8')
+    );
+    expect(JSON.stringify(pkg.exports['.'])).not.toContain('iife');
+    expect(pkg.files).toContain('dist');
   });
 
   it('ships the WASM that src/wasm/public currently holds', () => {
