@@ -344,12 +344,16 @@ export interface ConvertOptions extends ResizeOptions {
    * output is upright and progress fires only at completion (tile progress
    * is a libheif feature).
    *
-   * `'auto'` is the probe-first posture: functionally identical to `true`
-   * today — try the platform decoder, fall back to libheif on any failure —
-   * and it exists so a future native-first default can adopt it without a
-   * breaking change. Any value outside `true`/`false`/`'auto'` rejects with
-   * `invalid_input`.
-   * @default false
+   * Native-first is the DEFAULT posture: an absent value behaves as
+   * `'auto'` — try the platform decoder, fall back to libheif on any
+   * failure. On Safari/iOS (the HEIC-originating segment) that skips the
+   * entire WASM payload and decodes ~4× faster; on engines without a native
+   * HEIC decoder every conversion pays one failed `createImageBitmap`
+   * attempt before the libheif fallback — a decode-class refusal never marks
+   * the realm, so one bad upload cannot cost the page native speed. An
+   * explicit `false` pins libheif (no native attempt at all). Any value
+   * outside `true`/`false`/`'auto'` rejects with `invalid_input`.
+   * @default 'auto' (absent behaves as `'auto'`)
    */
   nativeDecode?: boolean | 'auto';
 }
@@ -390,6 +394,14 @@ export interface ConvertManyOptions extends Omit<ConvertOptions, 'onProgress'> {
    * item — amortizes the module load in large batches while preserving the
    * exclusive-use invariant (an instance is only ever held by one runner,
    * never decodes concurrently). Ignored when `decoder` is injected.
+   *
+   * Precedence with `nativeDecode` (single source: `batchPoolEligible`):
+   * the batch pools whenever the native strategy is NOT explicitly selected
+   * and eligible — default options (absent `nativeDecode`) plus
+   * `reuseDecoders: true` use the pooled libheif path (no failed native
+   * attempt per item); an explicit `nativeDecode: true | 'auto'` on an
+   * eligible policy goes native and skips the pool; pinning options
+   * (truthy `preserveExif`, `applyOrientation: false`) pool regardless.
    * @default false
    */
   reuseDecoders?: boolean;
@@ -399,7 +411,8 @@ export interface ConvertManyOptions extends Omit<ConvertOptions, 'onProgress'> {
  * Options for `decodeHeic` — the raw-decode entry point. Deliberately
  * minimal: it produces pixels, not encoded images, so there is no
  * format/quality/resize surface. libheif-only in v1 — the platform-native
- * strategy stays an explicit opt-in on `convertHeic`.
+ * strategy is a `convertHeic` concern (native-first by default there) and
+ * does not apply to raw decode.
  */
 export interface DecodeOptions {
   /**

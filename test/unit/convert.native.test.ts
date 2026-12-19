@@ -215,12 +215,21 @@ describe('convertHeic - native decode strategy', () => {
     expect(injected.free).not.toHaveBeenCalled(); // never free an injected decoder
   });
 
-  it('never touches the native chunk when the flag is off', async () => {
-    await convertHeic(INPUT);
+  it('never touches the native chunk when the flag is explicitly off', async () => {
+    // After the native-first default flip an ABSENT flag is the native
+    // posture — only an explicit `false` pins libheif without a native
+    // attempt.
+    await convertHeic(INPUT, { nativeDecode: false });
     await convertHeic(INPUT, { nativeDecode: false });
     expect(nativeMockState.isRefused).not.toHaveBeenCalled();
     expect(nativeMockState.instances).toHaveLength(0);
     expect(mockState.decoderInstances).toHaveLength(2);
+  });
+
+  it('defaults to the native-first posture when the flag is absent', async () => {
+    await expect(convertHeic(INPUT)).resolves.toBeInstanceOf(Blob);
+    expect(nativeMockState.instances).toHaveLength(1);
+    expect(mockState.decoderInstances).toHaveLength(0); // native won; libheif never paid
   });
 
   it.each([
@@ -294,6 +303,64 @@ describe('convertHeic - native decode strategy', () => {
     ).resolves.toHaveLength(2);
     expect(nativeMockState.instances).toHaveLength(0);
     expect(mockState.decoderInstances).toHaveLength(1); // one leased instance, reused
+  });
+
+  it('pools libheif for reuseDecoders batches with DEFAULT options (native not explicitly selected)', async () => {
+    // The flip makes absent `nativeDecode` native-eligible for single
+    // conversions, but a reuseDecoders batch must NOT pay a failed native
+    // attempt per item: the pool decision consults `batchPoolEligible`,
+    // which pools unless native is EXPLICITLY selected and eligible.
+    await expect(
+      convertMany([new Uint8Array([1]), new Uint8Array([2])], {
+        reuseDecoders: true,
+        concurrency: 1,
+      })
+    ).resolves.toHaveLength(2);
+    expect(nativeMockState.instances).toHaveLength(0);
+    expect(mockState.decoderInstances).toHaveLength(1); // one leased instance, reused
+  });
+
+  it('pools libheif for reuseDecoders batches with an explicit false flag', async () => {
+    await expect(
+      convertMany([new Uint8Array([1]), new Uint8Array([2])], {
+        reuseDecoders: true,
+        nativeDecode: false,
+        concurrency: 1,
+      })
+    ).resolves.toHaveLength(2);
+    expect(nativeMockState.instances).toHaveLength(0);
+    expect(mockState.decoderInstances).toHaveLength(1);
+  });
+
+  it('pools libheif for reuseDecoders batches pinned by applyOrientation: false even with explicit native', async () => {
+    await expect(
+      convertMany([new Uint8Array([1]), new Uint8Array([2])], {
+        reuseDecoders: true,
+        nativeDecode: 'auto',
+        applyOrientation: false,
+        concurrency: 1,
+      })
+    ).resolves.toHaveLength(2);
+    expect(nativeMockState.instances).toHaveLength(0);
+    expect(mockState.decoderInstances).toHaveLength(1);
+  });
+
+  it('never pools when an injected decoder is present', async () => {
+    const injected = {
+      initialize: vi.fn(async () => undefined),
+      decode: vi.fn(async () => ({ width: 1, height: 1, data: new Uint8ClampedArray([0, 0, 0, 255]) })),
+      free: vi.fn(),
+    };
+    await expect(
+      convertMany([new Uint8Array([1]), new Uint8Array([2])], {
+        reuseDecoders: true,
+        decoder: injected,
+        concurrency: 1,
+      })
+    ).resolves.toHaveLength(2);
+    expect(nativeMockState.instances).toHaveLength(0);
+    expect(mockState.decoderInstances).toHaveLength(0); // the caller owns it
+    expect(injected.free).not.toHaveBeenCalled();
   });
 
   it('frees the native decoder after decode and again on failure paths', async () => {

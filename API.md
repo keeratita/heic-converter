@@ -379,7 +379,7 @@ function decodeHeic(input: HeicInput, options?: DecodeOptions): Promise<DecodedI
 Semantics worth knowing before calling:
 
 - **Stored pixels; orientation reported, not applied.** `irot`/`imir` container transforms are applied by the decoder (dimensions come back swapped for those files, and no orientation is pending); an EXIF-only pending rotation is reported via `DecodedImage.orientation` and left for you to apply — `convertHeic` is where the library applies it.
-- **libheif only.** The platform-native strategy stays an explicit opt-in on `convertHeic`; this entry point runs the bundled WASM decoder (or your injected `decoder`), so results are deterministic across realms.
+- **libheif only.** The platform-native strategy is a `convertHeic` concern (native-first by default there); this entry point runs the bundled WASM decoder (or your injected `decoder`), so results are deterministic across realms.
 - **EXIF is carried, not injected.** `DecodedImage.exif` holds the raw block (normalized JPEG APP1 payload form) whenever the file carries one; attaching it to your own encoder output is on you — there is no canvas stage to inject into.
 - **Decoder lifecycle matches `convertHeic`:** an owned decoder is initialized, decoded, and freed before the promise settles (`free()` is idempotent); an injected decoder is never freed — the caller owns it.
 - **Progress and abort match `convertHeic`:** percentages clamped to 0–100 with the final 100% withheld until success, a throwing callback surfaces as `progress_callback_failed`, and `signal` is honored at stage boundaries (the synchronous WASM decode cannot be preempted mid-call).
@@ -437,7 +437,7 @@ These fields are shared by [`convertHeic`](#convertheicinput-options) and [`conv
 | `crop` | [`CropOptions`](#cropoptions) | — | Rectangle cut from the image **before** resize | `invalid_crop` |
 | `preserveExif` | `boolean \| 'safe'` | `false` | Re-inject the source EXIF block into JPEG (APP1) / PNG (`eXIf`) output; `'safe'` strips GPS + standard owner/serial/unique-id identifiers first | `invalid_input` |
 | `exif` | [`ExifEditOptions`](#exifeditoptions) | — | Rewrite tags / strip GPS or standard serial identifiers in the preserved EXIF block before injection. Requires a truthy `preserveExif` (`true` or `'safe'`; `invalid_input`) and a JPEG/PNG target (`invalid_format`) | `invalid_input`, `invalid_format` |
-| `nativeDecode` | `boolean \| 'auto'` | `false` | Decode with the platform's native HEIC support (`createImageBitmap`) instead of the bundled libheif WASM; falls back to libheif transparently. `'auto'` is the probe-first spelling — functionally identical to `true` today, reserved for a future native-first default. Ignored when `decoder` is injected, any truthy `preserveExif` (incl. `'safe'`), or `applyOrientation: false` | `invalid_input` |
+| `nativeDecode` | `boolean \| 'auto'` | `'auto'` | Decode with the platform's native HEIC support (`createImageBitmap`) instead of the bundled libheif WASM; falls back to libheif transparently. Native-first is the default posture — an absent value behaves as `'auto'`; an explicit `false` pins libheif. Ignored when `decoder` is injected, any truthy `preserveExif` (incl. `'safe'`), or `applyOrientation: false` | `invalid_input` |
 | `colorSpace` | `'srgb' \| 'display-p3'` | `'srgb'` | Canvas color space for the render stage — `'display-p3'` requests a P3-tagged 2D context via the context-creation settings. Every canvas of one conversion is created with the same requested space. See [Render options](#render-options-colorspace--background) | `invalid_input` |
 | `background` | `string` | — | CSS color the raster is composited over before encode. Parsed on a throwaway canvas BEFORE any decode work — an unparsable value rejects up front. See [Render options](#render-options-colorspace--background) | `invalid_input` |
 | `output` | [`OutputShape`](#outputshape) | `'blob'` | Representation of the result; also selects the return type | `invalid_input` |
@@ -451,7 +451,7 @@ These fields are shared by [`convertHeic`](#convertheicinput-options) and [`conv
 | --- | --- | --- | --- | --- |
 | `concurrency` | `number` | `4` | Maximum concurrent conversions; integer 1–64 (each runner boots a full WASM decoder, so values above 64 are rejected, not clamped) | `invalid_concurrency` |
 | `continueOnError` | `boolean` | `false` | Resolve with per-item results instead of rejecting on the first failure | `invalid_input` |
-| `reuseDecoders` | `boolean` | `false` | Hand each batch runner one pooled library-owned `LibheifDecoder`, reused across items — amortizes the WASM module load for batches much larger than the concurrency. Ignored when `decoder` is injected or when `nativeDecode` actually selects the native path (the pool leases libheif instances) | `invalid_input` |
+| `reuseDecoders` | `boolean` | `false` | Hand each batch runner one pooled library-owned `LibheifDecoder`, reused across items — amortizes the WASM module load for batches much larger than the concurrency. Ignored when `decoder` is injected. Precedence: the batch pools unless `nativeDecode` is EXPLICITLY selected (`true` / `'auto'`) and policy-eligible — default options pool (no failed native attempt per item); pinning options (`preserveExif`, `applyOrientation: false`) pool regardless | `invalid_input` |
 
 ### Resize, crop, and orientation compose in one pass
 
@@ -532,16 +532,22 @@ The search itself ships as a lazy chunk (`dist/encode-budget-*.mjs`) — consume
 
 ### Decode strategy (`nativeDecode`)
 
-HEIC is a system format on Apple platforms and Windows; `nativeDecode: true` lets those hosts decode with the platform's own stack via `createImageBitmap` + `OffscreenCanvas` — hardware decode, and the ~231 KB gzipped libheif payload (plus its glue chunk) is never fetched. It is **opt-in** (default `false`): the libheif path stays the byte-for-byte reference everywhere. The `'auto'` value is the probe-first spelling of the same posture — functionally identical to `true` today (try the platform decoder, fall back to libheif on any failure), reserved so a future native-first default can adopt it without a breaking change.
+HEIC is a system format on Apple platforms and Windows; the native strategy decodes with the platform's own stack via `createImageBitmap` + `OffscreenCanvas` — hardware decode, and the ~231 KB gzipped libheif payload (plus its glue chunk) is never fetched. **Native-first is the default posture**: an absent `nativeDecode` behaves as `'auto'` (try the platform decoder, fall back to libheif on any failure). The flip shipped behind an objective measurement gate (Chromium 160, headless; harness `test/browser/measure-n7.mjs`): added median latency vs the explicit-`false` baseline — single small conversion 0.10 ms, single 24.5 MP conversion 3.10 ms (of ~673 ms, invisible), `reuseDecoders` batch 0.30 ms, default batch 0.13 ms/item; all inside the ≤ 2 ms (single/batch) and ≤ 5 ms (large) limits. On HEIC-capable hosts the default is also ~4× faster decode with zero WASM payload. The costs and the escape hatches:
 
-There is no HEIC-support API, so support is discovered by trying: the first opted-in conversion doubles as the probe. If the platform lacks the APIs (`createImageBitmap` / `OffscreenCanvas`), the library marks the realm native-ineligible, skips the attempt for later calls, and logs a one-time `console.warn` breadcrumb. A refusal of an individual file — corrupt data, a declared size beyond the decode caps (16384 px per side and 64 MP total, the same budgets the WASM path enforces), a transient 2D-context failure — is treated as a property of the input, not the realm: that conversion retries with libheif and later files still try natively. Cancellation via `signal` is never a verdict. The caller sees the same successful result either way; native errors never surface.
+- **Engines without a native HEIC decoder** pay one failed `createImageBitmap` attempt per conversion before the libheif fallback — measured sub-2 ms. A decode-class refusal (corrupt data, size caps, the platform simply not reading HEIC) never marks the realm: one bad upload cannot cost the page native speed.
+- **`nativeDecode: false`** pins libheif explicitly — no native attempt at all (the byte-for-byte reference path).
+- **Pinning options** — any truthy `preserveExif` (incl. `'safe'`; the native path yields no Exif item) or `applyOrientation: false` (cannot report stored geometry) — pin libheif regardless of the flag.
+- **`reuseDecoders: true`** pools the bundled libheif decoder unless native is EXPLICITLY selected and eligible: default options plus `reuseDecoders` never pay a failed native attempt per item (single source: `batchPoolEligible` in `src/strategy.ts`).
+- **Node**: `convertHeic` rejects at the environment gate (no canvas) before the native chunk is imported; the sticky-refusal path (`initialize()` throws `decoder_init_failed` → realm marked → later conversions skip native) applies to realms that have canvas but no `createImageBitmap`, and the one-time native-chunk import measured 0.27 ms (cached re-import 0.02 ms).
+
+There is no HEIC-support API, so support is discovered by trying: with native-first, every conversion IS the probe. If the platform lacks the APIs (`createImageBitmap` / `OffscreenCanvas`), the library marks the realm native-ineligible, skips the attempt for later calls, and logs a one-time `console.warn` breadcrumb. A refusal of an individual file — corrupt data, a declared size beyond the decode caps (16384 px per side and 64 MP total, the same budgets the WASM path enforces), a transient 2D-context failure — is treated as a property of the input, not the realm: that conversion retries with libheif and later files still try natively. Cancellation via `signal` is never a verdict. The caller sees the same successful result either way; native errors never surface.
 
 Constraints by design:
 
 - **Fallback rules** — libheif is always used when a `decoder` is injected, any truthy `preserveExif` incl. `'safe'` (the native path yields no Exif item), or `applyOrientation: false` (it cannot report stored geometry).
 - **Orientation** — the platform applies the display transform (EXIF and `irot`/`imir`); results are upright with no pending orientation.
 - **Progress** — fires at completion only; tile-level progress is a libheif feature.
-- Node.js has no `createImageBitmap`, so the flag is a no-op there (libheif raw decode as usual).
+- Node.js has no `createImageBitmap`: `convertHeic` there rejects at the environment gate (no canvas) before the native chunk is imported, and the raw-decode entry points are libheif-only anyway.
 
 ---
 
@@ -715,7 +721,7 @@ Same as `ConvertOptions` with `onProgress` replaced by the batch signature, plus
 
 ### `DecodeOptions`
 
-The option bag accepted by [`decodeHeic`](#decodeheicinput-options): `decoder` (an injected [`IHeicDecoder`](#iheicdecoder) — never freed by the library, caller-owned exactly as in `ConvertOptions`), `onProgress` (the same progress contract as `convertHeic`: clamped 0–100, 100% withheld until success, a throwing callback surfaces as `progress_callback_failed`), and `signal` (cooperative cancellation at stage boundaries; the synchronous WASM decode cannot be preempted mid-call). Deliberately minimal — `decodeHeic` produces pixels, not encoded images, so there is no format/quality/resize surface, and it is libheif-only in v1: the platform-native strategy stays an explicit opt-in on `convertHeic`.
+The option bag accepted by [`decodeHeic`](#decodeheicinput-options): `decoder` (an injected [`IHeicDecoder`](#iheicdecoder) — never freed by the library, caller-owned exactly as in `ConvertOptions`), `onProgress` (the same progress contract as `convertHeic`: clamped 0–100, 100% withheld until success, a throwing callback surfaces as `progress_callback_failed`), and `signal` (cooperative cancellation at stage boundaries; the synchronous WASM decode cannot be preempted mid-call). Deliberately minimal — `decodeHeic` produces pixels, not encoded images, so there is no format/quality/resize surface, and it is libheif-only in v1: the platform-native strategy is a `convertHeic` concern (native-first by default there) and does not apply to raw decode.
 
 ### `DecodeAllOptions`
 

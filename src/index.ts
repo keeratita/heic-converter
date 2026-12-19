@@ -1,6 +1,6 @@
 import { LibheifDecoder } from './wasm';
 import { DecoderPool } from './wasm/pool';
-import { nativeDecodeEligible, pickDecodeStrategy } from './strategy';
+import { batchPoolEligible, pickDecodeStrategy } from './strategy';
 import { initializeDecoder } from './decode';
 import {
   renderAndEncode,
@@ -474,9 +474,11 @@ export async function convertMany<S extends OutputShape = 'blob'>(
   const hostProgress = progressCallbackFor(onProgress);
 
   // The pool leases LibheifDecoder instances — leasing one into a batch that
-  // takes the native path would silently defeat nativeDecode. Batches
-  // policy-pinned to libheif still pool (see nativeDecodeEligible).
-  const usePool = reuseDecoders === true && options?.decoder === undefined && !nativeDecodeEligible(options);
+  // takes the native path would silently defeat nativeDecode. The decision is
+  // `batchPoolEligible`'s single source: default options pool (the native
+  // strategy is not explicitly selected), explicit native on an eligible
+  // policy goes native, pinning options pool regardless.
+  const usePool = batchPoolEligible(options, reuseDecoders);
   const pool = usePool ? new DecoderPool() : null;
 
   try {

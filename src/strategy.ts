@@ -21,13 +21,44 @@ export function nativeDecodeEligible(
   options: Pick<ConvertOptions, 'nativeDecode' | 'preserveExif' | 'applyOrientation'> | undefined
 ): boolean {
   return (
-    (options?.nativeDecode === true || options?.nativeDecode === 'auto') &&
+    // Default-flip (N7): `undefined` behaves as `'auto'` — only an explicit
+    // `false` pins libheif.
+    options?.nativeDecode !== false &&
     // Truthiness, not `!== false`: `'safe'` must pin libheif like `true`
     // (the native path yields no Exif item to strip), while an absent or
     // `false` value stays eligible — `!== false` would pin every default
     // conversion and defeat the native-first default.
     !options?.preserveExif &&
     options?.applyOrientation !== false
+  );
+}
+
+/** True when the caller explicitly asked for the native strategy. */
+function nativeDecodeExplicitlySelected(
+  options: Pick<ConvertOptions, 'nativeDecode'> | undefined
+): boolean {
+  return options?.nativeDecode === true || options?.nativeDecode === 'auto';
+}
+
+/**
+ * The single source for `convertMany`'s pool decision: `reuseDecoders: true`
+ * pools the bundled libheif decoder whenever the native strategy is NOT
+ * explicitly selected-and-eligible — default options pool (no failed native
+ * attempt per item, one pooled WASM init), an explicit `nativeDecode: true |
+ * 'auto'` on an eligible policy goes native and skips the pool, and pinning
+ * options (`preserveExif` truthy / `applyOrientation: false`) pool regardless
+ * of the flag. An injected `decoder` never pools (the caller owns it).
+ */
+export function batchPoolEligible(
+  options:
+    | Pick<ConvertOptions, 'decoder' | 'nativeDecode' | 'preserveExif' | 'applyOrientation'>
+    | undefined,
+  reuseDecoders: boolean | undefined
+): boolean {
+  return (
+    reuseDecoders === true &&
+    options?.decoder === undefined &&
+    !(nativeDecodeExplicitlySelected(options) && nativeDecodeEligible(options))
   );
 }
 
