@@ -297,3 +297,33 @@ export interface ConvertManyOptions extends Omit<ConvertOptions, 'onProgress'> {
    */
   reuseDecoders?: boolean;
 }
+
+/**
+ * Options for `decodeHeic` — the raw-decode entry point. Deliberately
+ * minimal: it produces pixels, not encoded images, so there is no
+ * format/quality/resize surface. libheif-only in v1 — the platform-native
+ * strategy stays an explicit opt-in on `convertHeic`.
+ */
+export interface DecodeOptions {
+  /**
+   * Custom decoder to use instead of a fresh `LibheifDecoder`. The library
+   * never calls `free()` on an injected decoder — same lifecycle contract as
+   * `ConvertOptions.decoder`.
+   */
+  decoder?: IHeicDecoder;
+
+  /**
+   * Progress callback; same contract as `ConvertOptions.onProgress`:
+   * percentages clamped to 0–100, the final 100% emitted only when the
+   * decode succeeds, a throwing callback surfaced as
+   * `progress_callback_failed`.
+   */
+  onProgress?: (percent: number) => void;
+
+  /**
+   * Cooperative cancellation at stage boundaries (input read, decoder init,
+   * before/after decode); the synchronous WASM decode itself cannot be
+   * preempted mid-call. An aborted signal rejects with code `aborted`.
+   */
+  signal?: AbortSignal;
+}

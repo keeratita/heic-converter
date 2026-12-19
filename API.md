@@ -13,6 +13,7 @@ For installation, bundler/CDN setup, CSP headers, and task-oriented walkthroughs
   - [`freeSharedDecoder`](#freeshareddecoder)
   - [`isHeic`](#isheicinput)
   - [`getHeicInfo`](#getheicinfoinput)
+  - [`decodeHeic`](#decodeheicinput-options)
 - [Shared options](#shared-options)
 - [Types](#types)
 - [Decoders](#decoders)
@@ -35,6 +36,7 @@ import {
   freeSharedDecoder,
   isHeic,
   getHeicInfo,
+  decodeHeic,
   LibheifDecoder,
   HeicConverterError,
   SUPPORTED_FORMATS,
@@ -45,6 +47,7 @@ import {
   type ConvertResult,
   type CropOptions,
   type DecodedImage,
+  type DecodeOptions,
   type HeicConverterErrorCode,
   type HeicInfo,
   type HeicInput,
@@ -69,6 +72,7 @@ import {
 | Function | [`freeSharedDecoder`](#freeshareddecoder) | API-compatibility no-op |
 | Function | [`isHeic`](#isheicinput) | Magic-byte HEIC detection via the `ftyp` brand scan |
 | Function | [`getHeicInfo`](#getheicinfoinput) | Header-only peek: dimensions, orientation, brand — no WASM decoder |
+| Function | [`decodeHeic`](#decodeheicinput-options) | Decode to raw RGBA pixels — no encode stage |
 | Class | [`LibheifDecoder`](#libheifdecoder) | Default WASM decoder (`libheif` + `libde265`) |
 | Class | [`HeicConverterError`](#heicconvertererror) | The error type every failure is reported as |
 | Constant | [`SUPPORTED_FORMATS`](#supported_formats) | `readonly ImageFormat[]` accepted by `to` |
@@ -82,6 +86,7 @@ import {
 | Type | [`ResizeOptions`](#resizeoptions) / [`CropOptions`](#cropoptions) | Geometry options |
 | Type | [`ConvertItemResult`](#convertitemresult) | Per-item outcome of a `continueOnError` batch |
 | Type | [`DecodedImage`](#decodedimage) / [`IHeicDecoder`](#iheicdecoder) | Raw decode result and the decoder contract |
+| Type | [`DecodeOptions`](#decodeoptions) | Option bag for [`decodeHeic`](#decodeheicinput-options) |
 | Type | [`LibheifDecoderOptions`](#libheifdecoderoptions) | `LibheifDecoder` constructor options |
 | Type | [`WorkerProgressMessage`](#workerprogressmessage) / [`WorkerResultMessage`](#workerresultmessage) | Worker script message protocol |
 | Type | [`HeicConverterErrorCode`](#heicconvertererrorcode) | Machine-readable error discriminator union |
@@ -291,6 +296,37 @@ if (info === null) {
 }
 ```
 
+### `decodeHeic(input, options?)`
+
+Decodes HEIC image data to raw RGBA pixels — the [`DecodedImage`](#decodedimage) contract of [`IHeicDecoder`](#iheicdecoder)`decode()` — as a one-shot entry point, with no render or encode stage. Use it when you want the pixels themselves: a WebGL/compute pipeline, a custom encoder, or Node-side encoding with an injected toolchain.
+
+```ts
+function decodeHeic(input: HeicInput, options?: DecodeOptions): Promise<DecodedImage>;
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `input` | [`HeicInput`](#heicinput) | The image to decode — the same accepted forms as `convertHeic` |
+| `options` | [`DecodeOptions`](#decodeoptions) | `decoder`, `onProgress`, `signal` — all optional |
+
+Semantics worth knowing before calling:
+
+- **Stored pixels; orientation reported, not applied.** `irot`/`imir` container transforms are applied by the decoder (dimensions come back swapped for those files, and no orientation is pending); an EXIF-only pending rotation is reported via `DecodedImage.orientation` and left for you to apply — `convertHeic` is where the library applies it.
+- **libheif only.** The platform-native strategy stays an explicit opt-in on `convertHeic`; this entry point runs the bundled WASM decoder (or your injected `decoder`), so results are deterministic across realms.
+- **EXIF is carried, not injected.** `DecodedImage.exif` holds the raw block (normalized JPEG APP1 payload form) whenever the file carries one; attaching it to your own encoder output is on you — there is no canvas stage to inject into.
+- **Decoder lifecycle matches `convertHeic`:** an owned decoder is initialized, decoded, and freed before the promise settles (`free()` is idempotent); an injected decoder is never freed — the caller owns it.
+- **Progress and abort match `convertHeic`:** percentages clamped to 0–100 with the final 100% withheld until success, a throwing callback surfaces as `progress_callback_failed`, and `signal` is honored at stage boundaries (the synchronous WASM decode cannot be preempted mid-call).
+
+Rejections carry the same [`HeicConverterError`](#heicconvertererror) codes as every entry point: `invalid_input` (unsupported input type or a structurally invalid `signal`), `decoder_init_failed` (the WASM module could not load), `decode_failed` (invalid/corrupt HEIC), `aborted`, and `progress_callback_failed`.
+
+```ts
+import { decodeHeic } from '@keeratita/heic-converter';
+
+const decoded = await decodeHeic(file);
+// Stored pixels + reported orientation: apply an EXIF orientation > 1 yourself.
+const imageData = new ImageData(decoded.data, decoded.width, decoded.height);
+```
+
 ---
 
 ## Shared options
@@ -451,6 +487,10 @@ The option bag accepted by [`convertHeic`](#convertheicinput-options); see [Shar
 ### `ConvertManyOptions`
 
 Same as `ConvertOptions` with `onProgress` replaced by the batch signature, plus `concurrency`, `continueOnError`, and `reuseDecoders` — see [`convertMany`](#convertmanyinputs-options).
+
+### `DecodeOptions`
+
+The option bag accepted by [`decodeHeic`](#decodeheicinput-options): `decoder` (an injected [`IHeicDecoder`](#iheicdecoder) — never freed by the library, caller-owned exactly as in `ConvertOptions`), `onProgress` (the same progress contract as `convertHeic`: clamped 0–100, 100% withheld until success, a throwing callback surfaces as `progress_callback_failed`), and `signal` (cooperative cancellation at stage boundaries; the synchronous WASM decode cannot be preempted mid-call). Deliberately minimal — `decodeHeic` produces pixels, not encoded images, so there is no format/quality/resize surface, and it is libheif-only in v1: the platform-native strategy stays an explicit opt-in on `convertHeic`.
 
 ### `WorkerConvertOptions`
 

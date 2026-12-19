@@ -2,7 +2,7 @@ import { describe, it, expect, beforeAll, vi } from 'vitest';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { convertHeic, LibheifDecoder } from '../../src/index';
+import { convertHeic, LibheifDecoder, decodeHeic } from '../../src/index';
 import { normalizeOrientationTag } from '../../src/render/exif';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -316,6 +316,41 @@ describe.skipIf((!hasWasm || !hasFixture) && !isCI)('Integration Tests - Real WA
       expect(readOrientation(block)).toBe(6); // source block never mutated
       decoder.free();
     });
+  });
+
+  it('should decode a fixture through decodeHeic and leave the injected decoder alive', async () => {
+    // The entry point's caller owns an injected decoder: decodeHeic must
+    // decode, return owned pixels, and never free it.
+    const decoder = new LibheifDecoder({ wasmBinary });
+    const freeSpy = vi.spyOn(decoder, 'free');
+
+    const decoded = await decodeHeic(heicBytes, { decoder });
+
+    expect(decoded.width).toBeGreaterThan(0);
+    expect(decoded.height).toBeGreaterThan(0);
+    expect(decoded.data).toBeInstanceOf(Uint8ClampedArray);
+    expect(decoded.data.length).toBe(decoded.width * decoded.height * 4);
+    expect(freeSpy).not.toHaveBeenCalled();
+
+    // Pixels are owned copies: they outlive the decoder the caller frees now.
+    decoder.free();
+    expect(decoded.data.length).toBe(decoded.width * decoded.height * 4);
+    freeSpy.mockRestore();
+  });
+
+  it('should report the pending orientation and raw EXIF block through decodeHeic', async () => {
+    const decoder = new LibheifDecoder({ wasmBinary });
+    try {
+      const orientedBytes = new Uint8Array(fs.readFileSync(ORIENTED_FIXTURE_PATH));
+      const decoded = await decodeHeic(orientedBytes, { decoder });
+      // Stored pixels + reported orientation (the caller applies it), and the
+      // raw EXIF block rides along for the caller's own encoder.
+      expect(decoded.orientation).toBe(6);
+      expect(decoded.exif).toBeInstanceOf(Uint8Array);
+      expect(decoded.exif!.length).toBeGreaterThan(6);
+    } finally {
+      decoder.free();
+    }
   });
 
   it('should reject convertHeic in Node.js environments (no canvas) with a clear error', async () => {

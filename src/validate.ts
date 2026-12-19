@@ -74,6 +74,18 @@ export function validateBatchOptions(options?: {
   validateBooleanFlag('reuseDecoders', options?.reuseDecoders);
 }
 
+/**
+ * Raw-decode entry point (`decodeHeic`) option validation. Only `signal`
+ * needs checking — `onProgress` follows the "non-function counts as absent"
+ * policy (`progressCallbackFor`), and an injected `decoder` is structurally
+ * trusted exactly as in `validateConvertOptions`. A named seam so the
+ * up-front-validation rule ("every entry point validates on the main thread")
+ * stays visible and future fields have a home.
+ */
+export function validateDecodeOptions(options?: { signal?: AbortSignal }): void {
+  validateSignal(options?.signal);
+}
+
 /** @throws `invalid_concurrency` for a `concurrency` outside 1..MAX_BATCH_CONCURRENCY. */
 export function validateConcurrency(concurrency: number): void {
   if (

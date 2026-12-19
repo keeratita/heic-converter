@@ -18,6 +18,7 @@ Designed specifically for environments with strict **Content Security Policy (CS
 - **EXIF-Orientation Aware**: Images stored rotated with an EXIF orientation flag come out upright, matching what viewers display. Opt out with `applyOrientation: false`.
 - **Metadata Preservation**: `preserveExif: true` keeps the source EXIF block in JPEG (APP1) and PNG (`eXIf`) output; raw-decode consumers get the block via `DecodedImage.exif`.
 - **Batch Conversion**: Convert many images at once with bounded concurrency via `convertMany` — with per-item results (`continueOnError`) and pooled decoders (`reuseDecoders`) for large batches.
+- **Raw Pixel Decoding**: `decodeHeic()` returns the `DecodedImage` (RGBA pixels, raw EXIF block, pending orientation) with no encode stage — one-shot lifecycle management for pipelines that want pixels rather than files (WebGL, custom encoders, Node-side toolchains).
 - **Web Worker Helpers**: Offload single conversions (`convertHeicInWorker`) or whole batches (`convertManyInWorker`) to Web Workers to keep the UI thread responsive — live workers are reused across batch items, not booted per file.
 - **Native Decode Opt-in**: `nativeDecode: true` decodes with the platform's HEIC stack (`createImageBitmap` on Safari/iOS, Edge, Windows) instead of the bundled WASM decoder, skipping its ~300 KB payload; hosts without native HEIC support fall back to libheif automatically.
 - **Output Shapes & Cancellation**: Return Blobs, base64 data URLs, or ArrayBuffers (`output`), and cancel in-flight work with an `AbortSignal` (`signal`) — worker conversions terminate immediately.
@@ -273,6 +274,8 @@ async function convertNode() {
   decoder.free();
 }
 ```
+
+One-shot alternative: `decodeHeic()` runs the same lifecycle for you (an owned decoder is initialized, decoded, and freed before the promise settles; an injected one is never freed). In Node, inject the `LibheifDecoder` configured with `wasmBinary` as above — `await decodeHeic(heicData, { decoder })` — and encode the returned `DecodedImage` with the same `sharp` pipeline.
 
 ### 6. Progress Tracking (e.g. for Large Images)
 
@@ -608,6 +611,17 @@ Converts multiple HEIC images with bounded concurrency. Results are returned in 
   - `continueOnError`: `boolean` (Return per-item `{ index, ok, result | error }` entries instead of failing on the first failure. Default: `false`)
   - `reuseDecoders`: `boolean` (Hand each batch runner one pooled `LibheifDecoder` reused across items — amortizes WASM init for large batches while keeping exclusive use. Ignored when `decoder` is set or `nativeDecode: true`. Default: `false`)
 - **Returns**: `Promise<Blob[]>` — or `Promise<string[]>` / `Promise<ArrayBuffer[]>` with the typed `output` overloads; `Promise<ConvertItemResult[]>` with `continueOnError` (also typed by `output`)
+
+### `decodeHeic(input, options?)`
+
+Decodes to raw RGBA pixels with no encode stage — the `DecodedImage` contract (`{ width, height, data, orientation?, exif? }`) as a one-shot entry point. Stored pixels: `irot`/`imir` are applied by the decoder; an EXIF-only pending rotation is reported via `orientation` and left for you to apply. libheif only — the native strategy stays an opt-in on `convertHeic`. An owned decoder is initialized, decoded, and freed before the promise settles; an injected one is never freed.
+
+- **`input`**: `Blob` (including `File`), `ArrayBuffer`, or any `ArrayBufferView`
+- **`options`**: (optional) `DecodeOptions`
+  - `decoder`: `IHeicDecoder` (Optional. Use instead of a fresh `LibheifDecoder` — e.g. one configured with `wasmBinary` in Node; never freed by the library)
+  - `onProgress`: `(percent: number) => void` (Same contract as `convertHeic`: clamped 0–100, `100` only on success)
+  - `signal`: `AbortSignal` (Cancel at stage boundaries; fails with `aborted`. Default: none)
+- **Returns**: `Promise<DecodedImage>` — fails with `invalid_input`, `decoder_init_failed`, `decode_failed`, `aborted`, or `progress_callback_failed`
 
 ### `convertHeicInWorker(input, options)`
 

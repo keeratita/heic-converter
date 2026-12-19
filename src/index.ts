@@ -193,6 +193,7 @@ export { HeicConverterError } from './errors';
 export type { HeicConverterErrorCode } from './errors';
 export { isHeic, getHeicInfo } from './inspect';
 export type { HeicInfo } from './inspect';
+export { decodeHeic } from './decode';
 
 /**
  * Releases any cached decoder resources.
