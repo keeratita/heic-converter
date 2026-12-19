@@ -130,8 +130,10 @@ export async function decodeHeic(
  *
  * Scheduling: between images the loop yields a macrotask so progress events
  * can paint and input can drain; each image's WASM decode itself stays
- * synchronous. For a fully responsive UI on large collections, call this
- * entry point inside a Web Worker.
+ * synchronous. Cancellation is honored at those image boundaries — an
+ * aborted call stops launching further images instead of burning the whole
+ * container and discarding it. For a fully responsive UI on large
+ * collections, call this entry point inside a Web Worker.
  *
  * libheif-only, like {@link decodeHeic} — no decoder injection: the public
  * `IHeicDecoder` contract is single-image, so the multi-image surface lives
@@ -169,8 +171,14 @@ export async function decodeHeicAll(
     await initializeDecoder(decoder);
     throwIfAborted(signal);
     // decodeAll maps each image's 0-100 events into one global percentage;
-    // the gate withholds the final 100 until the whole loop succeeds.
-    const images = await decoder.decodeAll(buffer, progress ? progress.report : undefined);
+    // the gate withholds the final 100 until the whole loop succeeds. The
+    // signal rides along so the loop can honor cancellation at image
+    // boundaries instead of burning the whole container.
+    const images = await decoder.decodeAll(
+      buffer,
+      progress ? progress.report : undefined,
+      signal
+    );
     throwIfAborted(signal);
     progress?.complete();
     return images;

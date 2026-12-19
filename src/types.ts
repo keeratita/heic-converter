@@ -353,9 +353,11 @@ export interface DecodeAllOptions {
   onProgress?: (percent: number) => void;
 
   /**
-   * Cooperative cancellation: checked before the decode loop and after it
-   * completes (v1 does not preempt between images — each image's WASM
-   * decode is synchronous). An aborted signal rejects with code `aborted`.
+   * Cooperative cancellation, honored at IMAGE BOUNDARIES: checked before
+   * the first image and after each inter-image yield, so an aborted call
+   * stops launching further images instead of burning the whole container.
+   * A single image's WASM decode still cannot be preempted mid-call. An
+   * aborted signal rejects with code `aborted`.
    */
   signal?: AbortSignal;
 }

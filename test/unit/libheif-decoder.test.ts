@@ -744,6 +744,26 @@ describe('LibheifDecoder (mocked glue)', () => {
       expect(error.message).toContain('boom-string');
       expect(error.cause).toBe('boom-string');
     });
+
+    it('reports a `throw undefined` host callback too', async () => {
+      // The boolean sentinel holds for `decode()` as well: a valueless throw
+      // is still a throw — recorded, reported, and the slot stays nulled.
+      mockState.state.decode.mockImplementation(
+        (_data: Uint8Array, fire: (percent: number) => void) => {
+          fire(50);
+          return { width: 1, height: 1, data: new Uint8Array([0, 0, 0, 255]) };
+        }
+      );
+      const decoder = new LibheifDecoder();
+      await decoder.initialize();
+      const error = await decoder
+        .decode(new Uint8Array([1]), () => {
+          throw undefined;
+        })
+        .catch((e) => e);
+      expect(error.code).toBe('progress_callback_failed');
+      expect(error.cause).toBeUndefined();
+    });
   });
 
   describe('decodeAll (multi-image surface)', () => {
@@ -900,6 +920,49 @@ describe('LibheifDecoder (mocked glue)', () => {
       // so "the remaining events stop" holds container-wide (one call —
       // image 0's first event; its 50/100 and image 1's events never fire).
       expect(seen).toHaveLength(1);
+    });
+
+    it('reports a `throw undefined` host callback as progress_callback_failed', async () => {
+      // A boolean sentinel, not a value test: throwing `undefined` is still
+      // a throw — recorded once, reported after the loop, never re-armed.
+      twoImages();
+      mockState.state.atProgress = [[0]];
+      const error = await new LibheifDecoder()
+        .decodeAll(new Uint8Array([1]), () => {
+          throw undefined;
+        })
+        .catch((e) => e);
+      expect(error.code).toBe('progress_callback_failed');
+    });
+
+    it('rejects an already-aborted signal before touching the heap', async () => {
+      twoImages();
+      const controller = new AbortController();
+      controller.abort();
+      const error = await new LibheifDecoder()
+        .decodeAll(new Uint8Array([1]), undefined, controller.signal)
+        .catch((e) => e);
+      expect(error.code).toBe('aborted');
+      expect(mockState.state.malloc).not.toHaveBeenCalled();
+      expect(mockState.state.heicDecodeAt).not.toHaveBeenCalled();
+    });
+
+    it('stops launching images when the signal aborts at an image boundary', async () => {
+      twoImages();
+      const controller = new AbortController();
+      // Abort during image 0's decode: the boundary check after the yield
+      // must stop before image 1 launches.
+      mockState.state.heicDecodeAt.mockImplementationOnce(
+        (ptr: number, len: number, index: number) => {
+          controller.abort();
+          return mockState.state.defaultHeicDecodeAt(ptr, len, index);
+        }
+      );
+      const error = await new LibheifDecoder()
+        .decodeAll(new Uint8Array([1]), undefined, controller.signal)
+        .catch((e) => e);
+      expect(error.code).toBe('aborted');
+      expect(mockState.state.heicDecodeAt).toHaveBeenCalledTimes(1);
     });
 
     it('faults the instance when a per-image decode traps', async () => {

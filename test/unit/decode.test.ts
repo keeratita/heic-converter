@@ -352,4 +352,10 @@ describe('decodeHeicAll', () => {
     });
     expect(images).toHaveLength(2);
   });
+
+  it('threads the signal into decodeAll for image-boundary cancellation', async () => {
+    const controller = new AbortController();
+    await decodeHeicAll(new Uint8Array([1]), { signal: controller.signal });
+    expect(mockState.decoderInstances[0].decodeAll.mock.calls[0][2]).toBe(controller.signal);
+  });
 });

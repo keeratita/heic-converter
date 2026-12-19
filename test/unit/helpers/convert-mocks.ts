@@ -25,7 +25,8 @@ export type DecodeImpl = (
 /** The multi-image sibling: `LibheifDecoder.decodeAll`'s shape, typed so a mock that drifts from it fails here. */
 export type DecodeAllImpl = (
   data: Uint8Array,
-  onProgress?: (percent: number) => void
+  onProgress?: (percent: number) => void,
+  signal?: AbortSignal
 ) => Promise<DecodedImage[]>;
 
 export interface MockDecoderInstance {
@@ -92,22 +93,28 @@ export class MockLibheifDecoder {
   // The multi-image surface: default resolves two copies of the default
   // image; suites override via `mockState.decodeAllImpl` (abort/failure/
   // progress scenarios).
-  decodeAll = vi.fn(async (data: Uint8Array, onProgress?: (percent: number) => void) => {
-    if (mockState.decodeAllImpl) {
-      return mockState.decodeAllImpl(data, onProgress);
+  decodeAll = vi.fn(
+    async (
+      data: Uint8Array,
+      onProgress?: (percent: number) => void,
+      signal?: AbortSignal
+    ) => {
+      if (mockState.decodeAllImpl) {
+        return mockState.decodeAllImpl(data, onProgress, signal);
+      }
+      onProgress?.(100);
+      return [
+        {
+          ...mockState.defaultDecodedImage,
+          data: new Uint8ClampedArray(mockState.defaultDecodedImage.data),
+        },
+        {
+          ...mockState.defaultDecodedImage,
+          data: new Uint8ClampedArray(mockState.defaultDecodedImage.data),
+        },
+      ] satisfies DecodedImage[];
     }
-    onProgress?.(100);
-    return [
-      {
-        ...mockState.defaultDecodedImage,
-        data: new Uint8ClampedArray(mockState.defaultDecodedImage.data),
-      },
-      {
-        ...mockState.defaultDecodedImage,
-        data: new Uint8ClampedArray(mockState.defaultDecodedImage.data),
-      },
-    ] satisfies DecodedImage[];
-  });
+  );
   free = vi.fn(() => undefined);
 
   constructor() {

@@ -82,6 +82,17 @@ jobs:
     - name: Run Unit Tests (coverage thresholds enforced)
       run: npm run test:coverage
 
+    # The Chromium build (~150-170 MB) is byte-identical per lockfile; the
+    # key namespace is OS-scoped (`runner.os`), so this cannot collide with
+    # the WebKit job's macOS cache entry.
+    - name: Cache Playwright browsers
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/ms-playwright
+        key: ${{ runner.os }}-playwright-${{ hashFiles('package-lock.json') }}
+        restore-keys: |
+          ${{ runner.os }}-playwright-
+
     - name: Install Playwright Chromium
       run: npx playwright install chromium
 

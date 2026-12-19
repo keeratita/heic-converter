@@ -632,7 +632,7 @@ Decodes every top-level image of a HEIC container to raw RGBA pixels — the mul
 - **`input`**: `Blob` (including `File`), `ArrayBuffer`, or any `ArrayBufferView`
 - **`options`**: (optional) `DecodeAllOptions`
   - `onProgress`: `(percent: number) => void` (one monotonic 0–100 across the whole container — each image's events are mapped into its `[i, i+1)/count` band. Same contract as `convertHeic`: clamped, `100` only on success)
-  - `signal`: `AbortSignal` (checked before the decode loop and after it completes; the per-image yields keep the UI breathing but cancellation still lands at those boundaries. Fails with `aborted`. Default: none)
+  - `signal`: `AbortSignal` (checked before the decode loop and after it completes; cancellation is honored at image boundaries — the loop checks the signal after each inter-image yield, so an aborted call stops launching further images instead of burning the whole container. Fails with `aborted`. Default: none)
 - **Returns**: `Promise<DecodedImage[]>` — fails with `invalid_input`, `decoder_init_failed`, `decode_failed` (including per-image failures, which name the position: "image *i* of *N*"), `aborted`, or `progress_callback_failed`
 
 ### `convertHeicInWorker(input, options)`

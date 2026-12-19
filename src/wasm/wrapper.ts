@@ -201,14 +201,19 @@ export class LibheifDecoder implements IHeicDecoder {
     // Contain host progress throws (they must never reach the C++ boundary)
     // and normalize to the documented [0, 100] range. A throw disables this
     // decode's remaining events — the containment the embind path gave with
-    // its per-call callback.
+    // its per-call callback — so exactly one error is ever recorded (the
+    // slot dies on the first throw; a re-entrant decode() wires its own
+    // callback via save/restore). `throw undefined` is still a throw: the
+    // sentinel is a boolean, not a value test.
+    let progressErrorSeen = false;
     let progressError: unknown;
     const wrappedProgress = onProgress
       ? (percent: number): void => {
           try {
             onProgress(clampPercent(percent));
           } catch (error) {
-            progressError = progressError ?? error;
+            progressErrorSeen = true;
+            progressError = error;
             module.__progressCb = null;
           }
         }
@@ -259,7 +264,7 @@ export class LibheifDecoder implements IHeicDecoder {
       }
     }
 
-    if (progressError !== undefined) {
+    if (progressErrorSeen) {
       // Decode succeeded but the host callback threw — report it with cause.
       throw progressCallbackError(progressError);
     }
@@ -349,7 +354,14 @@ export class LibheifDecoder implements IHeicDecoder {
    * monotonic percentage across the container. A host throw is contained
    * exactly as in `decode()` (recorded, never rethrown into the C++
    * boundary) — and once thrown, the remaining images install no callback at
-   * all, so "the remaining events stop" holds container-wide.
+   * all, so "the remaining events stop" holds container-wide (a boolean
+   * sentinel, not a value test: `throw undefined` is still a throw).
+   *
+   * Cancellation: `signal` is honored at IMAGE BOUNDARIES — checked before
+   * the first image and after each inter-image yield — so an aborted call
+   * stops launching further images instead of burning the whole container
+   * and discarding it. A single image's WASM decode still cannot be
+   * preempted mid-call.
    *
    * Memory: each image's WASM-side result is released before the next decode
    * begins, but the returned array retains every image's pixels. The
@@ -357,15 +369,14 @@ export class LibheifDecoder implements IHeicDecoder {
    * {@link MAX_DECODE_ALL_PAYLOAD_BYTES}; exceeding it rejects the whole call
    * with `decode_failed` before the next copy is paid for.
    *
-   * Scheduling: each image's WASM decode is synchronous and cannot be
-   * preempted, but between images the loop yields a macrotask
-   * (`yieldToEventLoop`) so progress events can paint and input can drain.
-   * The yield is not preemption: cancellation semantics are unchanged (the
-   * signal is checked before the loop and after it completes).
+   * Scheduling: each image's WASM decode is synchronous, but between images
+   * the loop yields a macrotask ({@link yieldToEventLoop}) so progress
+   * events can paint and input can drain.
    */
   async decodeAll(
     data: Uint8Array,
-    onProgress?: (percent: number) => void
+    onProgress?: (percent: number) => void,
+    signal?: AbortSignal
   ): Promise<DecodedImage[]> {
     if (!this.module) {
       await this.initialize();
@@ -374,6 +385,9 @@ export class LibheifDecoder implements IHeicDecoder {
     if (!module) {
       // A concurrent `free()` (or a raced initialization) dropped the module.
       throw new HeicConverterError('decode_failed', Messages.DecoderFreedDuringDecode);
+    }
+    if (signal?.aborted) {
+      throw new HeicConverterError('aborted', Messages.Aborted);
     }
 
     let inputPtr = 0;
@@ -410,15 +424,23 @@ export class LibheifDecoder implements IHeicDecoder {
         );
       }
 
+      // A boolean sentinel, not a value test: a host callback that throws
+      // `undefined` must still trip the contract (recorded once, reported
+      // after the loop, and never re-armed).
+      let progressErrorSeen = false;
       let progressError: unknown;
       const results: DecodedImage[] = [];
       let payloadBytes = 0;
       for (let index = 0; index < count; index++) {
         // Breathe between images: a macrotask yield lets progress paint and
-        // input drain without background-tab timer throttling. Not
-        // preemption — cancellation is checked before the loop and after it.
+        // input drain without background-tab timer throttling. The boundary
+        // is also where cancellation lands — an aborted call stops launching
+        // further images instead of burning the whole container.
         if (index > 0) {
           await yieldToEventLoop();
+          if (signal?.aborted) {
+            throw new HeicConverterError('aborted', Messages.Aborted);
+          }
         }
         // The progress slot is installed and consumed within ONE synchronous
         // task per image (same reasoning as `decode()`): save/restore keeps a
@@ -427,13 +449,17 @@ export class LibheifDecoder implements IHeicDecoder {
         // images, so the callback is never re-armed container-wide.
         const previousProgressCb = module.__progressCb ?? null;
         module.__progressCb =
-          onProgress && progressError === undefined
+          onProgress && !progressErrorSeen
             ? (percent: number): void => {
                 try {
                   // Image i's 0-100 maps into the global [i, i+1)/count band.
                   onProgress((index * 100 + clampPercent(percent)) / count);
                 } catch (error) {
-                  progressError = progressError ?? error;
+                  // The slot dies on the first throw, so exactly one error is
+                  // ever recorded here — and later images install no callback
+                  // at all (the gate above), container-wide.
+                  progressErrorSeen = true;
+                  progressError = error;
                   module.__progressCb = null;
                 }
               }
@@ -503,7 +529,7 @@ export class LibheifDecoder implements IHeicDecoder {
         }
       }
 
-      if (progressError !== undefined) {
+      if (progressErrorSeen) {
         // Every image decoded but the host callback threw — report it with cause.
         throw progressCallbackError(progressError);
       }
