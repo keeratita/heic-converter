@@ -33,6 +33,11 @@ describe('createProgressGate', () => {
     gate.report(40);
     gate.report(60);
 
+    // The premise itself: the gate keeps receiving live events after a
+    // recorded throw (documented contract — "don't keep calling a throwing
+    // callback" would be a silent break), and the FIRST error is the one
+    // recorded.
+    expect(calls).toBe(2);
     const pending = gate.pendingError();
     expect(pending).toBeDefined();
     expect(pending!.cause).toBe('first');
