@@ -54,6 +54,7 @@ import {
   type ExifEditOptions,
   type ExifEdits,
   type HeicConverterErrorCode,
+  type HeicExifSummary,
   type HeicInfo,
   type HeicInput,
   type IHeicDecoder,
@@ -76,7 +77,7 @@ import {
 | Function | [`convertManyInWorker`](#convertmanyinworkerinputs-options) | Convert a batch, one Web Worker per item (browser-only) |
 | Function | [`freeSharedDecoder`](#freeshareddecoder) | API-compatibility no-op |
 | Function | [`isHeic`](#isheicinput) | Magic-byte HEIC detection via the `ftyp` brand scan |
-| Function | [`getHeicInfo`](#getheicinfoinput) | Header-only peek: dimensions, orientation, brand — no WASM decoder |
+| Function | [`getHeicInfo`](#getheicinfoinput) | Container peek: dimensions, orientation, brand, Exif metadata summary — no WASM decoder |
 | Function | [`decodeHeic`](#decodeheicinput-options) | Decode to raw RGBA pixels — no encode stage |
 | Function | [`decodeHeicAll`](#decodeheicallinput-options) | Decode every top-level image of a container — multi-image raw decode |
 | Class | [`LibheifDecoder`](#libheifdecoder) | Default WASM decoder (`libheif` + `libde265`) |
@@ -85,6 +86,7 @@ import {
 | Constant | [`DEFAULT_QUALITY`](#default_quality) | `0.92`, used when `quality` is omitted |
 | Type | [`HeicInput`](#heicinput) | Accepted input forms |
 | Type | [`HeicInfo`](#heicinfo) | Shape [`getHeicInfo`](#getheicinfoinput) resolves to |
+| Type | [`HeicExifSummary`](#heicexifsummary) | Shooting-metadata summary reported by [`HeicInfo.exif`](#heicinfo) |
 | Type | [`ImageFormat`](#imageformat) | Output format union |
 | Type | [`OutputShape`](#outputshape) / [`ConvertResult`](#convertresult) | Result representation and its mapped type |
 | Type | [`ConvertOptions`](#convertoptions) / [`ConvertManyOptions`](#convertmanyoptions) | Option bags for the two in-process APIs |
@@ -295,7 +297,7 @@ function getHeicInfo(input: HeicInput): Promise<HeicInfo | null>;
 | --- | --- | --- |
 | `input` | [`HeicInput`](#heicinput) | The file to inspect — the same accepted forms as `convertHeic` |
 
-Resolves a [`HeicInfo`](#heicinfo): the coded dimensions, the EXIF orientation under the library's policy, transform presence, the image count, gain-map presence, and the `ftyp` brand. Throws `invalid_input` when the input is definitively not HEIC — the same brand verdict as [`isHeic`](#isheicinput) — or for an unsupported input type (shared resolver); returns `null`, never throws, when the container is HEIC-branded but malformed (fail-safe: a broken header is a property of the file, not a caller bug).
+Resolves a [`HeicInfo`](#heicinfo): the coded dimensions, the EXIF orientation under the library's policy, transform presence, the image count, gain-map presence, the Exif metadata summary ([`HeicExifSummary`](#heicexifsummary)), and the `ftyp` brand. The orientation/transform/summary facts come from one whole-buffer signature scan over the container bytes (O(n), like the transform scan — not a header-only parse), still without booting the decoder. Throws `invalid_input` when the input is definitively not HEIC — the same brand verdict as [`isHeic`](#isheicinput) — or for an unsupported input type (shared resolver); returns `null`, never throws, when the container is HEIC-branded but malformed (fail-safe: a broken header is a property of the file, not a caller bug).
 
 ```ts
 const info = await getHeicInfo(file); // null for a malformed header
@@ -483,6 +485,7 @@ interface HeicInfo {
   width: number;
   height: number;
   orientation?: number;
+  exif?: HeicExifSummary;
   hasTransform: boolean;
   imageCount: number;
   hasGainMap: boolean;
@@ -490,18 +493,48 @@ interface HeicInfo {
 }
 ```
 
-The shape [`getHeicInfo`](#getheicinfoinput) resolves to — header-only facts parsed from the container bytes, with no decoder involved.
+The shape [`getHeicInfo`](#getheicinfoinput) resolves to — container facts parsed from the bytes, with no decoder involved.
 
 | Field | Notes |
 | --- | --- |
 | `width`, `height` | Coded extents (`ispe`) of the primary image item. An **upper bound** on the display dimensions `convertHeic` produces, modulo the orientation axis swap for EXIF orientations 5–8: clean-aperture crops and grid composition can only shrink or rearrange them, never grow them |
 | `orientation` | EXIF tag 274 semantics, reported only when in `2`–`8` and no `irot`/`imir` transform appears in the container (`1` and absent both mean upright — the decoder withholds `1` the same way, so the two agree by construction). Worst case is "not rotated", never double-rotated — the same suppression policy as [`DecodedImage.orientation`](#decodedimage) |
+| `exif` | Shooting-metadata summary read from the Exif item during the same whole-buffer signature scan — absent when the container carries no Exif item or the TIFF is unparsable (the peek never throws for content). See [`HeicExifSummary`](#heicexifsummary) |
 | `hasTransform` | `true` when an `irot` or `imir` appears anywhere in the container — presence semantics matching the decoder's own container scan; an identity rotation counts |
 | `imageCount` | Top-level image items: `iinf` entries in an image format (`hvc1`, `avc1`, `av01`, `grid`) minus items referenced as `dimg` tiles by another image item (a `tmap` gain-map item deriving from the photo does not exclude it), minus `auxl` auxiliary sources (gain maps, masks — the referencing side), minus `thmb` thumbnails (the referencing side) |
 | `hasGainMap` | `true` when the container declares an Apple gain-map item (`iinf` type `tmap` — the UDR marker on iPhone 17 Pro Max and later). Informational only: libheif 1.23.7's C API exposes no gain-map surface, so [`convertHeic`](#convertheicinput-options) renders the base layer — a valid SDR image whose HDR highlights are not tone-mapped |
 | `brand` | The `ftyp` major brand, a four-character string (e.g. `"heic"`) |
 
 Peek cost is pure JavaScript over the container bytes — a 3 MB real-world iPhone fixture peeks in milliseconds — which makes it the recommended pre-decode gate for large uploads: check the dimensions before paying decoder-boot cost.
+
+### `HeicExifSummary`
+
+The summary [`HeicInfo.exif`](#heicinfo) reports — shooting parameters and a GPS presence verdict, read from the Exif item without decoding:
+
+```ts
+interface HeicExifSummary {
+  fNumber?: number;
+  iso?: number;
+  focalLength?: number;
+  dateTimeOriginal?: string;
+  lensModel?: string;
+  make?: string;
+  model?: string;
+  hasGps: boolean;
+}
+```
+
+| Field | Notes |
+| --- | --- |
+| `fNumber` | FNumber (33437) as a float, e.g. `2.8`. Apple writes exact integer ratios that are not the decimal shorthand their lens labels advertise (a fixture labelled `f/1.78` reads back `1244236/699009`) |
+| `iso` | ISOSpeedRatings (34855), SHORT or LONG |
+| `focalLength` | FocalLength (37386) in millimetres, as a float |
+| `dateTimeOriginal` | DateTimeOriginal (36867), NUL-trimmed |
+| `lensModel` | LensModel (42036), NUL-trimmed |
+| `make`, `model` | Make (271) / Model (272) from IFD0, NUL-trimmed |
+| `hasGps` | `true` when IFD0 carries a GPSInfo pointer (34853) that is non-zero, ≥ 8, in bounds, and points at a readable IFD table. `false` when the tag is absent **or the pointer was zeroed by a GPS strip** — a `preserveExif: 'safe'` / `strip: ['gps']` conversion output peeks `hasGps: false` |
+
+Every field except `hasGps` is optional: an absent tag, an unreadable value, a wrong TIFF type, or a zero-denominator RATIONAL simply omits it; first matching tag wins among duplicates. The summary is fail-safe — an unparsable TIFF withholds `HeicInfo.exif` entirely rather than throwing.
 
 ### `ImageFormat`
 

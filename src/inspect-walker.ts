@@ -3,8 +3,8 @@
  *
  * The eager `src/inspect.ts` keeps only the magic-byte verdict (`isHeic`) and
  * the throw/peek decision, so the entry chunk stays inside its budget; this
- * module (the ISO-BMFF walk, the EXIF orientation scan, the fourcc transform
- * scan) ships as `dist/inspect-walker-*.mjs` and is fetched on the first peek.
+ * module (the ISO-BMFF walk, the EXIF orientation scan, the metadata-summary
+ * scan, the fourcc transform scan) ships as `dist/inspect-walker-*.mjs` and is fetched on the first peek.
  * It never imports the WASM glue: the whole point of the peek is answering
  * before the decoder boots. Type-only imports are erased, so this chunk has no
  * static runtime edges — it shares no code with the other lazy chunks.
@@ -14,7 +14,7 @@
  * eager wrapper). Boxes are walked iteratively — no recursion, so no
  * depth-bomb surface — and every read is clamped to the buffer.
  */
-import type { HeicInfo } from './inspect';
+import type { HeicExifSummary, HeicInfo } from './inspect';
 
 // `iinf` content formats counted as images for {@link HeicInfo.imageCount}.
 // Metadata items (`Exif`, `mime`, `url`, `tmap`) are not images and never
@@ -94,9 +94,9 @@ function eachBox(
 /**
  * Peeks a HEIC-branded container (the eager wrapper has already established
  * the brand verdict): coded dimensions, orientation policy, transform
- * presence, top-level image count, and gain-map presence. `brand` is the
- * `ftyp` major brand the wrapper parsed; returns `null` for anything
- * structurally unreadable.
+ * presence, top-level image count, gain-map presence, and the Exif metadata
+ * summary. `brand` is the `ftyp` major brand the wrapper parsed; returns
+ * `null` for anything structurally unreadable.
  */
 export function peekContainer(b: Uint8Array, brand: string): HeicInfo | null {
   // Collected through one holder object: the box callbacks are closures, and
@@ -303,9 +303,11 @@ export function peekContainer(b: Uint8Array, brand: string): HeicInfo | null {
 
   // One pass over the container collects the transform verdict (the same
   // whole-file fourcc scan the C++ wrapper runs, so peek and decode agree by
-  // construction) and the EXIF orientation candidate.
+  // construction), the EXIF orientation candidate, and the metadata summary
+  // from the first valid `Exif\0\0` + TIFF signature.
   let hasTransform = false;
   let orientation: number | undefined;
+  let exifSummary: HeicExifSummary | undefined;
   for (let i = 0; i + 4 <= b.length; i++) {
     const c = b[i];
     if (c === 0x69 /* i */) {
@@ -323,7 +325,10 @@ export function peekContainer(b: Uint8Array, brand: string): HeicInfo | null {
     ) {
       const le = b[i + 6] === 0x49 && b[i + 7] === 0x49 && b[i + 8] === 0x2a && b[i + 9] === 0;
       const be = b[i + 6] === 0x4d && b[i + 7] === 0x4d && b[i + 8] === 0 && b[i + 9] === 0x2a;
-      if (le || be) orientation = readOrientation(b, i + 6, le);
+      if (le || be) {
+        orientation = readOrientation(b, i + 6, le);
+        exifSummary = readExifSummary(b, i + 6, le);
+      }
     }
   }
 
@@ -333,6 +338,7 @@ export function peekContainer(b: Uint8Array, brand: string): HeicInfo | null {
     // 1 and out-of-range values are withheld for decoder parity (the wrapper
     // clamps to 1–8 and only exposes >1).
     ...(orientation !== undefined && !hasTransform ? { orientation } : {}),
+    ...(exifSummary !== undefined ? { exif: exifSummary } : {}),
     hasTransform,
     imageCount,
     hasGainMap: state.hasGainMap,
@@ -374,4 +380,126 @@ function readOrientation(b: Uint8Array, tiff: number, le: boolean): number | und
     }
   }
   return undefined;
+}
+
+/**
+ * Reads the {@link HeicExifSummary} shooting-metadata fields from the same
+ * signature's IFD0 + Exif sub-IFD. Self-contained on purpose: a shared
+ * reader with `render/exif.ts` would either be a chunk-to-chunk edge (lazy
+ * chunks share no code) or get pulled into the eager graph (no headroom), so
+ * this mini-reader deliberately duplicates the tag knowledge. Fail-safe:
+ * only an unparsable IFD0 withholds the whole summary; every unreadable
+ * value omits its field.
+ */
+function readExifSummary(
+  b: Uint8Array,
+  tiff: number,
+  le: boolean
+): HeicExifSummary | undefined {
+  const r16 = (o: number): number => (le ? b[o] | (b[o + 1] << 8) : (b[o] << 8) | b[o + 1]);
+  const r32 = (o: number): number =>
+    le ? (b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24)) >>> 0 : u32(b, o);
+  if (tiff + 8 > b.length) return undefined;
+  const ifd0 = tiff + r32(tiff + 4);
+  if (ifd0 + 2 > b.length) return undefined;
+  const count0 = r16(ifd0);
+  // Bounds-driven rather than an arbitrary entry cap (readOrientation's 64 is
+  // a parser shortcut for one tag): a hostile count fails the extent check.
+  if (ifd0 + 2 + count0 * 12 + 4 > b.length) return undefined;
+
+  const readAscii = (base: number): string | undefined => {
+    if (r16(base + 2) !== 2) return undefined;
+    const count = r32(base + 4);
+    // count includes the NUL terminator; values ≤ 4 bytes live inline in the
+    // entry's value field, longer ones at an external offset.
+    const at = count <= 4 ? base + 8 : tiff + r32(base + 8);
+    if (at + count > b.length) return undefined;
+    let end = at + count;
+    while (end > at && b[end - 1] === 0) end--;
+    let text = '';
+    for (let i = at; i < end; i++) text += String.fromCharCode(b[i]);
+    return text;
+  };
+  const readRational = (base: number): number | undefined => {
+    if (r16(base + 2) !== 5 || r32(base + 4) < 1) return undefined;
+    // RATIONAL is 8 bytes per component — never inline, always external.
+    const at = tiff + r32(base + 8);
+    if (at + 8 > b.length) return undefined;
+    const numerator = r32(at);
+    const denominator = r32(at + 4);
+    return denominator === 0 ? undefined : numerator / denominator;
+  };
+  const readIso = (base: number): number | undefined => {
+    if (r32(base + 4) !== 1) return undefined;
+    const type = r16(base + 2);
+    if (type === 3) return r16(base + 8);
+    if (type === 4) return r32(base + 8);
+    return undefined;
+  };
+
+  const summary: HeicExifSummary = { hasGps: false };
+  let make: string | undefined;
+  let model: string | undefined;
+  let exifIfd: number | null = null;
+  let gpsSeen = false;
+  for (let i = 0; i < count0; i++) {
+    const base = ifd0 + 2 + i * 12;
+    const tag = r16(base);
+    // First matching tag wins; later duplicates are ignored.
+    if (tag === 271 && make === undefined) {
+      make = readAscii(base);
+    } else if (tag === 272 && model === undefined) {
+      model = readAscii(base);
+    } else if (tag === 34665 && exifIfd === null) {
+      const type = r16(base + 2);
+      if (type === 4) exifIfd = r32(base + 8);
+      else if (type === 3) exifIfd = r16(base + 8);
+    } else if (tag === 34853 && !gpsSeen) {
+      gpsSeen = true;
+      const type = r16(base + 2);
+      const pointer = type === 4 ? r32(base + 8) : type === 3 ? r16(base + 8) : 0;
+      // A stripped pointer is 0; ≥ 8 skips the TIFF header itself. The
+      // pointed-at table must be in bounds and readable.
+      if (pointer >= 8) {
+        const gpsIfd = tiff + pointer;
+        if (gpsIfd + 2 <= b.length) {
+          const gpsCount = r16(gpsIfd);
+          if (gpsIfd + 2 + gpsCount * 12 + 4 <= b.length) summary.hasGps = true;
+        }
+      }
+    }
+  }
+
+  if (exifIfd !== null) {
+    const sub = tiff + exifIfd;
+    if (sub + 2 <= b.length) {
+      const count = r16(sub);
+      if (sub + 2 + count * 12 + 4 <= b.length) {
+        let fNumber: number | undefined;
+        let iso: number | undefined;
+        let focalLength: number | undefined;
+        let dateTimeOriginal: string | undefined;
+        let lensModel: string | undefined;
+        for (let i = 0; i < count; i++) {
+          const base = sub + 2 + i * 12;
+          const tag = r16(base);
+          if (tag === 33437 && fNumber === undefined) fNumber = readRational(base);
+          else if (tag === 34855 && iso === undefined) iso = readIso(base);
+          else if (tag === 37386 && focalLength === undefined) focalLength = readRational(base);
+          else if (tag === 36867 && dateTimeOriginal === undefined) {
+            dateTimeOriginal = readAscii(base);
+          } else if (tag === 42036 && lensModel === undefined) lensModel = readAscii(base);
+        }
+        if (fNumber !== undefined) summary.fNumber = fNumber;
+        if (iso !== undefined) summary.iso = iso;
+        if (focalLength !== undefined) summary.focalLength = focalLength;
+        if (dateTimeOriginal !== undefined) summary.dateTimeOriginal = dateTimeOriginal;
+        if (lensModel !== undefined) summary.lensModel = lensModel;
+      }
+    }
+  }
+
+  if (make !== undefined) summary.make = make;
+  if (model !== undefined) summary.model = model;
+  return summary;
 }

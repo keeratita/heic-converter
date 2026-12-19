@@ -6,6 +6,17 @@ import { isHeic, getHeicInfo } from '../../src/inspect';
 import type { HeicInfo } from '../../src/inspect';
 import { HeicConverterError } from '../../src/errors';
 import { buildMutations } from '../../build-scripts/wasm-golden-table.mjs';
+import {
+  buildExif,
+  ASCII,
+  RATIONAL,
+  SHORT,
+  LONG,
+  POINTER,
+  putU16,
+  putU32,
+} from './helpers/exif-block';
+import { EXIF_TAGS } from '../../src/render/exif';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FIXTURE_DIR = path.join(__dirname, '../fixtures');
@@ -309,6 +320,9 @@ describe('committed fixtures', () => {
       width: 1600,
       height: 1200,
       orientation: 6,
+      // IFD0 carries only tag 274 — the summary is present but has no
+      // shooting fields and no GPS.
+      exif: { hasGps: false },
       hasTransform: false,
       imageCount: 1,
       hasGainMap: false,
@@ -320,6 +334,7 @@ describe('committed fixtures', () => {
     expect(await getHeicInfo(readFixture('irot-orientation-6.heic'))).toEqual({
       width: 1600,
       height: 1200,
+      exif: { hasGps: false },
       hasTransform: true,
       imageCount: 1,
       hasGainMap: false,
@@ -332,6 +347,19 @@ describe('committed fixtures', () => {
     expect(info).toEqual({
       width: 5712,
       height: 4284,
+      // The metadata summary reads IFD0 (Make/Model, GPSInfo pointer) and the
+      // Exif sub-IFD; Apple writes the rationals as exact integer ratios that
+      // are not the decimal shorthand their lens labels advertise.
+      exif: {
+        make: 'Apple',
+        model: 'iPhone 17 Pro Max',
+        fNumber: 1244236 / 699009,
+        iso: 200,
+        focalLength: 253126 / 37417,
+        dateTimeOriginal: '2026:12:07 12:54:50',
+        lensModel: 'iPhone 17 Pro Max back triple camera 6.765mm f/1.78',
+        hasGps: true,
+      },
       hasTransform: true,
       imageCount: 1,
       // Apple UDR: the container carries a `tmap` gain-map item. Informational
@@ -854,5 +882,249 @@ describe.skipIf(!hasWasm && !isCI)('peek/decode parity against the real WASM', (
     } finally {
       decoder.free();
     }
+  });
+});
+
+describe('exif metadata summary', () => {
+  const withTail = (tail: Uint8Array): Spec => ({ ...HAPPY(), tail });
+
+  // IFD0: [0] make, [1] model, [2] Exif sub-IFD pointer, [3] GPSInfo pointer.
+  const richSpec = () => ({
+    ifd0: {
+      entries: [
+        ASCII(EXIF_TAGS.make, 'Acme', 12),
+        ASCII(EXIF_TAGS.model, 'Acme 9 Pro', 14),
+        POINTER(EXIF_TAGS.exifIfd, 'exif'),
+        POINTER(EXIF_TAGS.gpsIfd, 'gps'),
+      ],
+    },
+    exif: {
+      entries: [
+        RATIONAL(EXIF_TAGS.fNumber, [[28, 10]]),
+        SHORT(EXIF_TAGS.isoSpeedRatings, 100),
+        RATIONAL(EXIF_TAGS.focalLength, [[240, 10]]),
+        ASCII(EXIF_TAGS.dateTimeOriginal, '2020:01:01 00:00:00', 20),
+        ASCII(EXIF_TAGS.lensModel, 'Old lens', 20),
+      ],
+    },
+    gps: { entries: [SHORT(1, 2)] },
+  });
+  const richExif = {
+    make: 'Acme',
+    model: 'Acme 9 Pro',
+    fNumber: 2.8,
+    iso: 100,
+    focalLength: 24,
+    dateTimeOriginal: '2020:01:01 00:00:00',
+    lensModel: 'Old lens',
+    hasGps: true,
+  };
+  const gpsPointerAt = (built: ReturnType<typeof buildExif>): number =>
+    built.offsets.ifd0 + 2 + 3 * 12 + 8;
+  const exifPointerAt = (built: ReturnType<typeof buildExif>): number =>
+    built.offsets.ifd0 + 2 + 2 * 12 + 8;
+
+  it('reads the summary from a little-endian TIFF', async () => {
+    const built = buildExif(richSpec());
+    const info = await getHeicInfo(container(withTail(built.block)));
+    expect(info?.exif).toEqual(richExif);
+  });
+
+  it('reads the same summary from a big-endian TIFF', async () => {
+    const built = buildExif({ ...richSpec(), endian: 'MM' });
+    const info = await getHeicInfo(container(withTail(built.block)));
+    expect(info?.exif).toEqual(richExif);
+  });
+
+  it('omits the summary when the container carries no Exif item', async () => {
+    expect((await getHeicInfo(readFixture('example.heic')))?.exif).toBeUndefined();
+  });
+
+  it('reads inline ASCII (count <= 4) and a LONG ISO', async () => {
+    const built = buildExif({
+      ifd0: {
+        entries: [ASCII(EXIF_TAGS.make, 'Ab', 3), POINTER(EXIF_TAGS.exifIfd, 'exif')],
+      },
+      exif: { entries: [LONG(EXIF_TAGS.isoSpeedRatings, 400)] },
+    });
+    const info = await getHeicInfo(container(withTail(built.block)));
+    expect(info?.exif).toEqual({ make: 'Ab', iso: 400, hasGps: false });
+  });
+
+  it('omits a zero-denominator rational but keeps the rest', async () => {
+    const built = buildExif({
+      ifd0: { entries: [POINTER(EXIF_TAGS.exifIfd, 'exif')] },
+      exif: {
+        entries: [
+          RATIONAL(EXIF_TAGS.fNumber, [[1, 0]]),
+          SHORT(EXIF_TAGS.isoSpeedRatings, 100),
+        ],
+      },
+    });
+    const info = await getHeicInfo(container(withTail(built.block)));
+    expect(info?.exif).toEqual({ iso: 100, hasGps: false });
+  });
+
+  it('omits entries whose TIFF type is not the one the tag needs', async () => {
+    const built = buildExif({
+      ifd0: {
+        entries: [SHORT(EXIF_TAGS.make, 5), POINTER(EXIF_TAGS.exifIfd, 'exif')], // type 3 where ASCII is required
+      },
+      exif: {
+        entries: [
+          SHORT(EXIF_TAGS.fNumber, 28), // type 3 where RATIONAL is required
+          ASCII(EXIF_TAGS.isoSpeedRatings, 'x'), // type 2 where SHORT/LONG is required
+          SHORT(EXIF_TAGS.isoSpeedRatings, 100, 2), // count != 1
+          RATIONAL(EXIF_TAGS.isoSpeedRatings, [[1, 2]]), // type 5, count 1 — still not SHORT/LONG
+        ],
+      },
+    });
+    const info = await getHeicInfo(container(withTail(built.block)));
+    expect(info?.exif).toEqual({ hasGps: false });
+  });
+
+  it('omits ASCII and RATIONAL values whose external offset is out of bounds', async () => {
+    const built = buildExif({
+      ifd0: {
+        entries: [ASCII(EXIF_TAGS.make, 'Acme', 12), POINTER(EXIF_TAGS.exifIfd, 'exif')],
+      },
+      exif: { entries: [RATIONAL(EXIF_TAGS.fNumber, [[28, 10]])] },
+    });
+    // Point both external payloads past the end of the block.
+    putU32(built.tiff, built.offsets.ifd0 + 2 + 8, 0xffff, built.le);
+    putU32(built.tiff, (built.offsets.exif as number) + 2 + 8, 0xffff, built.le);
+    const info = await getHeicInfo(container(withTail(built.block)));
+    expect(info?.exif).toEqual({ hasGps: false });
+  });
+
+  it('keeps IFD0 fields when the Exif sub-IFD pointer is out of bounds', async () => {
+    const built = buildExif(richSpec());
+    putU32(built.tiff, exifPointerAt(built), 0xffff, built.le);
+    const info = await getHeicInfo(container(withTail(built.block)));
+    expect(info?.exif).toEqual({ make: 'Acme', model: 'Acme 9 Pro', hasGps: true });
+  });
+
+  it('treats a truncated Exif sub-IFD table as unreadable', async () => {
+    const built = buildExif(richSpec());
+    putU16(built.tiff, built.offsets.exif as number, 0xffff, built.le);
+    const info = await getHeicInfo(container(withTail(built.block)));
+    expect(info?.exif).toEqual({ make: 'Acme', model: 'Acme 9 Pro', hasGps: true });
+  });
+
+  it('accepts a SHORT-typed Exif sub-IFD pointer', async () => {
+    const built = buildExif({
+      ifd0: {
+        entries: [
+          POINTER(EXIF_TAGS.exifIfd, 'exif', 3),
+          ASCII(EXIF_TAGS.make, 'Acme', 12),
+        ],
+      },
+      exif: { entries: [SHORT(EXIF_TAGS.isoSpeedRatings, 100)] },
+    });
+    const info = await getHeicInfo(container(withTail(built.block)));
+    expect(info?.exif).toEqual({ iso: 100, make: 'Acme', hasGps: false });
+  });
+
+  it('ignores an Exif sub-IFD pointer with a foreign type', async () => {
+    const built = buildExif({
+      ifd0: {
+        entries: [ASCII(EXIF_TAGS.exifIfd, 'xy'), ASCII(EXIF_TAGS.make, 'Acme', 12)],
+      },
+      exif: { entries: [SHORT(EXIF_TAGS.isoSpeedRatings, 100)] },
+    });
+    const info = await getHeicInfo(container(withTail(built.block)));
+    expect(info?.exif).toEqual({ make: 'Acme', hasGps: false });
+  });
+
+  it('reports hasGps false for a zeroed, short, or out-of-bounds pointer', async () => {
+    const zeroed = buildExif(richSpec());
+    putU32(zeroed.tiff, gpsPointerAt(zeroed), 0, zeroed.le);
+    expect((await getHeicInfo(container(withTail(zeroed.block))))?.exif).toEqual({
+      ...richExif,
+      hasGps: false,
+    });
+
+    const shortPointer = buildExif(richSpec());
+    putU32(shortPointer.tiff, gpsPointerAt(shortPointer), 4, shortPointer.le);
+    expect(
+      (await getHeicInfo(container(withTail(shortPointer.block))))?.exif?.hasGps
+    ).toBe(false);
+
+    const outOfBounds = buildExif(richSpec());
+    putU32(outOfBounds.tiff, gpsPointerAt(outOfBounds), 0xffff, outOfBounds.le);
+    expect(
+      (await getHeicInfo(container(withTail(outOfBounds.block))))?.exif?.hasGps
+    ).toBe(false);
+
+    const truncatedTable = buildExif(richSpec());
+    putU16(truncatedTable.tiff, truncatedTable.offsets.gps as number, 0xffff, truncatedTable.le);
+    expect(
+      (await getHeicInfo(container(withTail(truncatedTable.block))))?.exif?.hasGps
+    ).toBe(false);
+  });
+
+  it('reads a SHORT-typed GPSInfo pointer and ignores foreign types', async () => {
+    const shortPointer = buildExif({
+      ifd0: { entries: [POINTER(EXIF_TAGS.gpsIfd, 'gps', 3)] },
+      gps: { entries: [SHORT(1, 2)] },
+    });
+    expect(
+      (await getHeicInfo(container(withTail(shortPointer.block))))?.exif
+    ).toEqual({ hasGps: true });
+
+    const foreignType = buildExif({
+      ifd0: { entries: [ASCII(EXIF_TAGS.gpsIfd, 'xy')] },
+    });
+    expect((await getHeicInfo(container(withTail(foreignType.block))))?.exif).toEqual({
+      hasGps: false,
+    });
+  });
+
+  it('lets the first matching tag win among duplicates', async () => {
+    const built = buildExif({
+      ifd0: {
+        entries: [
+          ASCII(EXIF_TAGS.make, 'First', 8),
+          ASCII(EXIF_TAGS.make, 'Second', 8),
+          POINTER(EXIF_TAGS.exifIfd, 'exif'),
+        ],
+      },
+      exif: {
+        entries: [
+          RATIONAL(EXIF_TAGS.fNumber, [[1, 2]]),
+          RATIONAL(EXIF_TAGS.fNumber, [[3, 4]]),
+        ],
+      },
+    });
+    const info = await getHeicInfo(container(withTail(built.block)));
+    expect(info?.exif).toEqual({ make: 'First', fNumber: 0.5, hasGps: false });
+  });
+
+  it('withholds the summary when the buffer ends at the TIFF magic', async () => {
+    // The signature check passes (i + 10 <= length) but the IFD0 offset field
+    // itself falls outside the buffer.
+    const tail = concat(ascii('Exif'), new Uint8Array([0, 0]), ascii('II'), u16b(42));
+    const info = await getHeicInfo(container(withTail(tail)));
+    expect(info?.exif).toBeUndefined();
+    expect(info?.orientation).toBeUndefined();
+  });
+
+  it('withholds the summary when IFD0 is unparsable', async () => {
+    const built = buildExif(richSpec());
+    putU32(built.tiff, 4, 0xffff, built.le); // IFD0 offset past the block
+    const info = await getHeicInfo(container(withTail(built.block)));
+    expect(info?.exif).toBeUndefined();
+    expect(info?.orientation).toBeUndefined();
+  });
+
+  it('cross-pins the stripped-output contract: a GPS-stripped conversion peeks hasGps false', async () => {
+    // The EXIF strip zeroes the IFD0 GPSInfo pointer value; the peek reads
+    // the same pointer back and must report false (the conversion-side
+    // integration tests pin the bytes, this pins the peek agreement).
+    const built = buildExif(richSpec());
+    // Zero the pointer value field in place, exactly like the strip does.
+    built.tiff.fill(0, gpsPointerAt(built), gpsPointerAt(built) + 4);
+    const info = await getHeicInfo(container(withTail(built.block)));
+    expect(info?.exif?.hasGps).toBe(false);
   });
 });

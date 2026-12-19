@@ -80,8 +80,46 @@ export interface HeicInfo {
    * highlights are not tone-mapped.
    */
   hasGainMap: boolean;
+  /**
+   * Shooting-metadata summary read from the Exif item during the same
+   * whole-buffer signature scan that produces {@link HeicInfo.orientation} —
+   * O(n) over the input like the transform scan, not a header-only parse.
+   * Absent when the container carries no Exif item or the TIFF is unparsable:
+   * the peek never throws for content, it just reports less.
+   */
+  exif?: HeicExifSummary;
   /** The `ftyp` major brand four-character string (e.g. `heic`). */
   brand: string;
+}
+
+/**
+ * The fields {@link HeicInfo.exif} reports, read from IFD0 (Make/Model, the
+ * GPSInfo pointer) and the Exif sub-IFD (shooting parameters). Every field
+ * except {@link HeicExifSummary.hasGps} is optional: an absent tag, an
+ * unreadable value, or a zero-denominator RATIONAL simply omits it.
+ */
+export interface HeicExifSummary {
+  /** FNumber (33437) as a float, e.g. 2.8. */
+  fNumber?: number;
+  /** ISOSpeedRatings (34855), SHORT or LONG. */
+  iso?: number;
+  /** FocalLength (37386) in millimetres, as a float. */
+  focalLength?: number;
+  /** DateTimeOriginal (36867), NUL-trimmed. */
+  dateTimeOriginal?: string;
+  /** LensModel (42036), NUL-trimmed. */
+  lensModel?: string;
+  /** Make (271) from IFD0, NUL-trimmed. */
+  make?: string;
+  /** Model (272) from IFD0, NUL-trimmed. */
+  model?: string;
+  /**
+   * True when IFD0 carries a GPSInfo pointer (tag 34853) that is non-zero,
+   * ≥ 8, in bounds, and points at a readable IFD table. False when the tag
+   * is absent or the pointer was zeroed by a `preserveExif: 'safe'` /
+   * `strip: ['gps']` conversion — a stripped file peeks `hasGps: false`.
+   */
+  hasGps: boolean;
 }
 
 interface Ftyp {

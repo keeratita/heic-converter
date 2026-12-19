@@ -543,15 +543,19 @@ import { isHeic, getHeicInfo, convertHeic } from '@keeratita/heic-converter';
 // Magic-byte check — no decoder boot, works on renamed files.
 if (!(await isHeic(file))) throw new Error('Not a HEIC');
 
-// Header-only peek: coded dims + orientation policy, before paying decode cost.
+// Peek without booting the decoder: coded dims, orientation policy, and the
+// Exif metadata summary (one whole-buffer signature scan over the bytes).
 const info = await getHeicInfo(file);
 console.log(info?.width, info?.height, info?.hasTransform, info?.imageCount);
+console.log(info?.exif?.make, info?.exif?.model, info?.exif?.fNumber, info?.exif?.hasGps);
 
 // Fit an upload cap: searches quality within the budget (lossy formats only).
 const jpeg = await convertHeic(file, { to: 'jpeg', maxBytes: 500_000 });
 ```
 
 `maxBytes` requires a lossy target (`jpeg`, `webp`, or `avif`) and returns the smallest encode it finds when the budget is unreachable.
+
+The peek's `info.exif` summary (`HeicExifSummary` — make, model, f-number, ISO, focal length, timestamp, lens, and a `hasGps` verdict) reads the Exif item without decoding; it is absent for containers without an Exif item. `hasGps` reports `false` for a GPS-stripped file, so a `preserveExif: 'safe'` conversion output (section 15) peeks `hasGps: false` — the strip and the peek agree by construction.
 
 ### 15. Editing EXIF (f-stop, ISO, …)
 

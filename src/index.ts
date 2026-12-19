@@ -194,7 +194,7 @@ export function convertManyInWorker<S extends OutputShape = 'blob'>(
 export { HeicConverterError } from './errors';
 export type { HeicConverterErrorCode } from './errors';
 export { isHeic, getHeicInfo } from './inspect';
-export type { HeicInfo } from './inspect';
+export type { HeicInfo, HeicExifSummary } from './inspect';
 export { decodeHeic, decodeHeicAll } from './decode';
 
 /**
