@@ -42,8 +42,8 @@ the pinned `rgbaSha256` is the durable proof the surgery moved no pixels.
   xc:red` / `xc:rgb(0,255,0)`).
 - **Why it exists:** a two-image HEIC collection — the burst-shaped container
   every single-image fixture lacks. `getHeicInfo` counts 2 top-level images;
-  the decoder returns the **primary** item (id=1, red). The fixture for the
-  multi-image decode work (`decodeHeicAll`, 0.8.0 plan phase D).
+  the decoder returns the **primary** item (id=1, red). The fixture behind
+  `decodeHeicAll()`, the multi-image raw-decode entry point.
 - **sha256 as committed:** `c73a1651bcad2f55d568e57c69b003bfd67bbbd648dea6a6d3cfc650313d9615` (482 bytes).
 - **Decode pin:** 64×64 primary, `orientation: undefined`, no Exif item (see
   `FIXTURE_GOLDENS`). Also listed in `MUTATED_FIXTURES` — its rows extend the
