@@ -19,6 +19,11 @@ export const Messages = {
     `${name} must be a boolean, got: ${value}`,
   NativeDecodeInvalid: (value: unknown): string =>
     `nativeDecode must be true, false, or 'auto', got: ${value}`,
+  ExifInvalid: (detail: string): string => `Invalid exif option: ${detail}`,
+  ExifRequiresPreserveExif:
+    'exif requires preserveExif: true so edited metadata is actually injected',
+  ExifFormatConflict: (format: string): string =>
+    `exif requires an EXIF-carrying target format (jpeg or png), got: ${format}`,
   UnsupportedInputType: (type: string): string =>
     `Unsupported input type. Expected Blob (incl. File), ArrayBuffer, or ArrayBufferView. Got: ${type}`,
   NotHeicInput: (brand: string): string =>

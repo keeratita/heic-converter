@@ -339,6 +339,19 @@ function effectiveOrientation(orientation: number | undefined, apply: boolean): 
 
 let exifChunkWarned = false;
 
+/**
+ * @internal Marks the lazy `exif` chunk as unavailable, warning once per
+ * realm. Shared by `withExif` and `convertHeic`'s pre-render edit pass so a
+ * failed fetch never emits two warnings for the same conversion.
+ */
+export function notifyExifChunkLoadFailure(): void {
+  if (exifChunkWarned) {
+    return;
+  }
+  exifChunkWarned = true;
+  console.warn(Messages.ExifChunkLoadWarning);
+}
+
 // Re-injects the source EXIF block into freshly encoded JPEG/PNG bytes when
 // `preserveExif` is on. Fail-safe: returns the original blob when the flag is
 // off, no block was decoded, or the injector refused to modify unparsable
@@ -360,10 +373,7 @@ async function withExif(
   // no Exif item.
   const exifModule = await import('./exif').catch(() => null);
   if (!exifModule) {
-    if (!exifChunkWarned) {
-      exifChunkWarned = true;
-      console.warn(Messages.ExifChunkLoadWarning);
-    }
+    notifyExifChunkLoadFailure();
     return blob;
   }
   const { injectExifIntoJpeg, injectExifIntoPng, normalizeOrientationTag } = exifModule;

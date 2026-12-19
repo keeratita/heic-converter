@@ -31,6 +31,15 @@ describe('Messages', () => {
       expect(Messages.NativeDecodeInvalid('yes')).toBe(
         "nativeDecode must be true, false, or 'auto', got: yes"
       );
+      expect(Messages.ExifInvalid('exif.set must be an object')).toBe(
+        'Invalid exif option: exif.set must be an object'
+      );
+      expect(Messages.ExifRequiresPreserveExif).toBe(
+        'exif requires preserveExif: true so edited metadata is actually injected'
+      );
+      expect(Messages.ExifFormatConflict('WEBP')).toBe(
+        'exif requires an EXIF-carrying target format (jpeg or png), got: WEBP'
+      );
       expect(Messages.DecodeImageFailed(2, 3, 'boom')).toBe(
         'HEIC decoding failed at image 2 of 3: boom'
       );

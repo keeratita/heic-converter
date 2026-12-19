@@ -6,7 +6,11 @@ vi.mock('../../src/render/exif', () => {
   throw new Error('Failed to fetch dynamically imported module .../dist/exif-XXXX.js');
 });
 
-import { renderAndEncode, __resetExifChunkWarning } from '../../src/render/canvas';
+import {
+  renderAndEncode,
+  __resetExifChunkWarning,
+  notifyExifChunkLoadFailure,
+} from '../../src/render/canvas';
 import { CANVAS_JPEG, decodedImageWithExif } from './helpers/exif-fixtures';
 
 /** A failed lazy `./exif` import degrades to "no metadata", like the other fail-safe paths. */
@@ -66,6 +70,19 @@ describe('renderAndEncode - preserveExif when the EXIF chunk cannot be loaded', 
     __resetExifChunkWarning();
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     await renderAndEncode(decodedImageWithExif(), 'jpeg', 0.9, undefined, false, undefined, true);
+    await renderAndEncode(decodedImageWithExif(), 'jpeg', 0.9, undefined, false, undefined, true);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0][0]).toContain('dist/exif-');
+    warn.mockRestore();
+  });
+
+  it('shares the one-time warning with the pre-render edit pass', async () => {
+    // `convertHeic`'s edit pre-pass and `withExif` both report the same
+    // missing chunk through this gate: whichever fails first, the conversion
+    // must not warn twice for the same unavailable chunk.
+    __resetExifChunkWarning();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    notifyExifChunkLoadFailure();
     await renderAndEncode(decodedImageWithExif(), 'jpeg', 0.9, undefined, false, undefined, true);
     expect(warn).toHaveBeenCalledTimes(1);
     expect(warn.mock.calls[0][0]).toContain('dist/exif-');

@@ -7,10 +7,36 @@
  * losing metadata always beats emitting a corrupt image.
  */
 
+import type { ExifEdits, ExifEditOptions } from '../types';
+
 // The marker preceding the TIFF structure in JPEG APP1: "Exif\0\0".
 const EXIF_MARKER = new Uint8Array([0x45, 0x78, 0x69, 0x66, 0x00, 0x00]);
 
 const PNG_SIGNATURE = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+/**
+ * EXIF/TIFF tag numbers used by the editing machinery (TIFF 6.0 + EXIF 2.3),
+ * kept in one named table so the numbers are verified here rather than
+ * scattered as literals. `test/unit/exif-edit.test.ts` pins the table against
+ * real and synthetic fixture blocks.
+ */
+export const EXIF_TAGS = {
+  make: 0x010f, // 271
+  model: 0x0110, // 272
+  orientation: 0x0112, // 274
+  exifIfd: 0x8769, // 34665
+  gpsIfd: 0x8825, // 34853
+  exposureTime: 0x829a, // 33434
+  fNumber: 0x829d, // 33437
+  isoSpeedRatings: 0x8827, // 34855
+  dateTimeOriginal: 0x9003, // 36867
+  focalLength: 0x920a, // 37386
+  imageUniqueId: 0xa420, // 42016
+  cameraOwnerName: 0xa430, // 42032
+  bodySerialNumber: 0xa431, // 42033
+  lensModel: 0xa434, // 42036
+  lensSerialNumber: 0xa435, // 42037
+} as const;
 
 function hasExifMarker(block: Uint8Array): boolean {
   if (block.length < EXIF_MARKER.length + 8) {
@@ -84,7 +110,7 @@ export function normalizeOrientationTag(block: Uint8Array): Uint8Array {
       if (entry + 12 > block.length) {
         return block; // truncated entry table — do not touch
       }
-      if (u16(entry) !== 0x0112) {
+      if (u16(entry) !== EXIF_TAGS.orientation) {
         continue;
       }
       const type = u16(entry + 2);
@@ -268,5 +294,677 @@ export function injectExifIntoPng(png: Uint8Array, exifBlock: Uint8Array): Uint8
     return out;
   } catch {
     return png;
+  }
+}
+
+// --- EXIF editing/stripping --------------------------------------------------
+// Rewrites happen in place at the TIFF level (fixed-size fields only); tag
+// creation and relayout are out of scope. Every failure path returns or skips
+// without throwing, matching the injectors' metadata-is-best-effort contract.
+
+/** Strip targets recognised by {@link ExifEditSpec.strip}. */
+export type ExifStripTarget = 'gps' | 'serial';
+
+/** Resolved edit request consumed by {@link editExifBlock}. */
+export interface ExifEditSpec {
+  set?: ExifEdits;
+  strip?: ExifStripTarget[];
+}
+
+/**
+ * Merges the user's `exif` option with the `'safe'` preserveExif preset into
+ * one edit spec. The strip list is the union of the preset and explicit
+ * targets; `set` is passed through. Pure: the input options are never mutated.
+ */
+export function resolveExifEdits(options: {
+  exif?: ExifEditOptions;
+  preserveExif?: boolean | 'safe';
+}): ExifEditSpec {
+  const set = options.exif?.set ?? {};
+  const strip = new Set<ExifStripTarget>();
+  if (options.preserveExif === 'safe') {
+    strip.add('gps');
+    strip.add('serial');
+  }
+  for (const target of options.exif?.strip ?? []) {
+    strip.add(target);
+  }
+  return { set, strip: [...strip] };
+}
+
+// Byte width of one TIFF type value; holes/unknown types are undefined.
+const TIFF_TYPE_SIZES = [0, 1, 1, 2, 4, 8, 1, 1, 2, 4, 8, 4, 8];
+
+const SERIAL_TAGS: readonly number[] = [
+  EXIF_TAGS.imageUniqueId,
+  EXIF_TAGS.cameraOwnerName,
+  EXIF_TAGS.bodySerialNumber,
+  EXIF_TAGS.lensSerialNumber,
+];
+
+const MAX_RATIONAL = 0xffffffff;
+
+interface TiffEntry {
+  tag: number;
+  type: number;
+  count: number;
+  /** TIFF-relative offset of the entry's 4-byte value field. */
+  valueAt: number;
+}
+
+interface TiffIfd {
+  /** TIFF-relative offset of the entry count. */
+  offset: number;
+  /** TIFF-relative offset just past the next-IFD pointer. */
+  tableEnd: number;
+  entries: TiffEntry[];
+  next: number;
+}
+
+interface TiffRegion {
+  start: number;
+  end: number;
+}
+
+interface TiffDataRegion extends TiffRegion {
+  entry: TiffEntry;
+}
+
+interface TiffScan {
+  tiffStart: number;
+  tiffLen: number;
+  le: boolean;
+  ifd0: TiffIfd;
+  exifIfd?: TiffIfd;
+  gpsPointer?: TiffEntry;
+  gpsChain: TiffIfd[];
+  nonGpsRegions: TiffDataRegion[];
+  gpsRegions: TiffDataRegion[];
+  /** Every IFD table encountered, including GPS ones. */
+  tables: TiffRegion[];
+  /** IFD tables outside the GPS chain. */
+  nonGpsTables: TiffRegion[];
+  /** False when a chain, pointer or tag type could not be resolved safely. */
+  complete: boolean;
+}
+
+function readU16(bytes: Uint8Array, at: number, le: boolean): number {
+  return le ? bytes[at] | (bytes[at + 1] << 8) : (bytes[at] << 8) | bytes[at + 1];
+}
+
+function readU32(bytes: Uint8Array, at: number, le: boolean): number {
+  return le
+    ? (bytes[at] | (bytes[at + 1] << 8) | (bytes[at + 2] << 16) | (bytes[at + 3] << 24)) >>> 0
+    : ((bytes[at] << 24) | (bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3]) >>> 0;
+}
+
+function writeU16(bytes: Uint8Array, at: number, value: number, le: boolean): void {
+  if (le) {
+    bytes[at] = value & 0xff;
+    bytes[at + 1] = (value >>> 8) & 0xff;
+  } else {
+    bytes[at] = (value >>> 8) & 0xff;
+    bytes[at + 1] = value & 0xff;
+  }
+}
+
+function writeU32(bytes: Uint8Array, at: number, value: number, le: boolean): void {
+  if (le) {
+    bytes[at] = value & 0xff;
+    bytes[at + 1] = (value >>> 8) & 0xff;
+    bytes[at + 2] = (value >>> 16) & 0xff;
+    bytes[at + 3] = (value >>> 24) & 0xff;
+  } else {
+    bytes[at] = (value >>> 24) & 0xff;
+    bytes[at + 1] = (value >>> 16) & 0xff;
+    bytes[at + 2] = (value >>> 8) & 0xff;
+    bytes[at + 3] = value & 0xff;
+  }
+}
+
+function parseIfd(
+  block: Uint8Array,
+  tiffStart: number,
+  tiffLen: number,
+  le: boolean,
+  offset: number
+): TiffIfd | null {
+  if (offset < 8 || offset + 2 > tiffLen) {
+    return null;
+  }
+  const count = readU16(block, tiffStart + offset, le);
+  const tableEnd = offset + 2 + count * 12 + 4;
+  if (tableEnd > tiffLen) {
+    return null;
+  }
+  const entries: TiffEntry[] = [];
+  for (let i = 0; i < count; i++) {
+    const rel = offset + 2 + i * 12;
+    const at = tiffStart + rel;
+    entries.push({
+      tag: readU16(block, at, le),
+      type: readU16(block, at + 2, le),
+      count: readU32(block, at + 4, le),
+      valueAt: rel + 8,
+    });
+  }
+  const next = readU32(block, tiffStart + offset + 2 + count * 12, le);
+  return { offset, tableEnd, entries, next };
+}
+
+function findEntry(ifd: TiffIfd, tag: number): TiffEntry | undefined {
+  for (const entry of ifd.entries) {
+    if (entry.tag === tag) {
+      return entry;
+    }
+  }
+  return undefined;
+}
+
+function walkIfdChain(
+  block: Uint8Array,
+  tiffStart: number,
+  tiffLen: number,
+  le: boolean,
+  first: TiffIfd
+): { ifds: TiffIfd[]; complete: boolean } {
+  const ifds = [first];
+  const seen = new Set<number>([first.offset]);
+  let next = first.next;
+  while (next !== 0) {
+    if (seen.has(next)) {
+      return { ifds, complete: false };
+    }
+    seen.add(next);
+    const ifd = parseIfd(block, tiffStart, tiffLen, le, next);
+    if (!ifd) {
+      return { ifds, complete: false };
+    }
+    ifds.push(ifd);
+    next = ifd.next;
+  }
+  return { ifds, complete: true };
+}
+
+function readPointerOffset(
+  block: Uint8Array,
+  tiffStart: number,
+  le: boolean,
+  entry: TiffEntry
+): number | null {
+  if (entry.count !== 1) {
+    return null;
+  }
+  if (entry.type === 4) {
+    return readU32(block, tiffStart + entry.valueAt, le);
+  }
+  if (entry.type === 3) {
+    return readU16(block, tiffStart + entry.valueAt, le);
+  }
+  return null;
+}
+
+function scanTiff(
+  block: Uint8Array,
+  tiffStart: number,
+  tiffLen: number,
+  le: boolean
+): TiffScan | null {
+  const ifd0 = parseIfd(block, tiffStart, tiffLen, le, readU32(block, tiffStart + 4, le));
+  if (!ifd0) {
+    return null;
+  }
+  let complete = true;
+  const tables: TiffRegion[] = [];
+  const nonGpsTables: TiffRegion[] = [];
+  const nonGpsRegions: TiffDataRegion[] = [];
+  const gpsRegions: TiffDataRegion[] = [];
+  let exifIfd: TiffIfd | undefined;
+  let gpsChain: TiffIfd[] = [];
+
+  const collectData = (ifds: TiffIfd[], target: TiffDataRegion[]): void => {
+    for (const ifd of ifds) {
+      for (const entry of ifd.entries) {
+        const unit: number | undefined = TIFF_TYPE_SIZES[entry.type];
+        if (!unit) {
+          complete = false;
+          continue;
+        }
+        const total = unit * entry.count;
+        if (total > 4) {
+          const start = readU32(block, tiffStart + entry.valueAt, le);
+          target.push({ entry, start, end: start + total });
+        }
+      }
+    }
+  };
+  const addNonGpsChain = (ifds: TiffIfd[]): void => {
+    for (const ifd of ifds) {
+      const table = { start: ifd.offset, end: ifd.tableEnd };
+      tables.push(table);
+      nonGpsTables.push(table);
+    }
+    collectData(ifds, nonGpsRegions);
+  };
+
+  const ifd0Walk = walkIfdChain(block, tiffStart, tiffLen, le, ifd0);
+  if (!ifd0Walk.complete) {
+    complete = false;
+  }
+  addNonGpsChain(ifd0Walk.ifds);
+
+  const exifPointer = findEntry(ifd0, EXIF_TAGS.exifIfd);
+  if (exifPointer) {
+    const offset = readPointerOffset(block, tiffStart, le, exifPointer);
+    if (offset === null) {
+      complete = false;
+    } else if (offset !== 0) {
+      const first = parseIfd(block, tiffStart, tiffLen, le, offset);
+      if (!first) {
+        complete = false;
+      } else {
+        exifIfd = first;
+        const walk = walkIfdChain(block, tiffStart, tiffLen, le, first);
+        if (!walk.complete) {
+          complete = false;
+        }
+        addNonGpsChain(walk.ifds);
+      }
+    }
+  }
+
+  const gpsPointer = findEntry(ifd0, EXIF_TAGS.gpsIfd);
+  if (gpsPointer) {
+    const offset = readPointerOffset(block, tiffStart, le, gpsPointer);
+    if (offset === null) {
+      complete = false;
+    } else if (offset !== 0) {
+      const first = parseIfd(block, tiffStart, tiffLen, le, offset);
+      if (!first) {
+        complete = false;
+      } else {
+        const walk = walkIfdChain(block, tiffStart, tiffLen, le, first);
+        if (!walk.complete) {
+          complete = false;
+        }
+        gpsChain = walk.ifds;
+        for (const ifd of gpsChain) {
+          tables.push({ start: ifd.offset, end: ifd.tableEnd });
+        }
+        collectData(gpsChain, gpsRegions);
+      }
+    }
+  }
+
+  return {
+    tiffStart,
+    tiffLen,
+    le,
+    ifd0,
+    exifIfd,
+    gpsPointer,
+    gpsChain,
+    nonGpsRegions,
+    gpsRegions,
+    tables,
+    nonGpsTables,
+    complete,
+  };
+}
+
+function regionsOverlap(aStart: number, aEnd: number, bStart: number, bEnd: number): boolean {
+  return aStart < bEnd && bStart < aEnd;
+}
+
+// Resolves the external data region for `entry` and refuses anything that
+// leaves the block or overlaps a table or another tag's data — a hostile
+// offset must never let an edit corrupt an unrelated field.
+function safeTargetRegion(
+  block: Uint8Array,
+  scan: TiffScan,
+  entry: TiffEntry,
+  size: number
+): TiffRegion | null {
+  const start = readU32(block, scan.tiffStart + entry.valueAt, scan.le);
+  const end = start + size;
+  if (start < 8 || end > scan.tiffLen) {
+    return null;
+  }
+  for (const table of scan.tables) {
+    if (regionsOverlap(start, end, table.start, table.end)) {
+      return null;
+    }
+  }
+  for (const region of scan.nonGpsRegions) {
+    if (region.entry === entry) {
+      continue;
+    }
+    if (regionsOverlap(start, end, region.start, region.end)) {
+      return null;
+    }
+  }
+  for (const region of scan.gpsRegions) {
+    if (regionsOverlap(start, end, region.start, region.end)) {
+      return null;
+    }
+  }
+  return { start, end };
+}
+
+function toRational(value: unknown): { num: number; den: number } | null {
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value) || value <= 0) {
+      return null;
+    }
+    const num = Math.round(value * 10000);
+    if (num < 1 || num > MAX_RATIONAL) {
+      return null;
+    }
+    return { num, den: 10000 };
+  }
+  if (typeof value === 'string') {
+    const match = /^([1-9]\d*)\/([1-9]\d*)$/.exec(value);
+    if (!match) {
+      return null;
+    }
+    const num = Number(match[1]);
+    const den = Number(match[2]);
+    if (num > MAX_RATIONAL || den > MAX_RATIONAL) {
+      return null;
+    }
+    return { num, den };
+  }
+  return null;
+}
+
+function applyRationalEdit(
+  out: Uint8Array,
+  block: Uint8Array,
+  scan: TiffScan,
+  ifd: TiffIfd | undefined,
+  tag: number,
+  value: unknown
+): boolean {
+  if (!ifd) {
+    return false;
+  }
+  const entry = findEntry(ifd, tag);
+  if (!entry || entry.type !== 5 || entry.count !== 1) {
+    return false;
+  }
+  const rational = toRational(value);
+  if (!rational) {
+    return false;
+  }
+  const region = safeTargetRegion(block, scan, entry, 8);
+  if (!region) {
+    return false;
+  }
+  const at = scan.tiffStart + region.start;
+  writeU32(out, at, rational.num, scan.le);
+  writeU32(out, at + 4, rational.den, scan.le);
+  return true;
+}
+
+function applyAsciiEdit(
+  out: Uint8Array,
+  block: Uint8Array,
+  scan: TiffScan,
+  ifd: TiffIfd | undefined,
+  tag: number,
+  value: unknown
+): boolean {
+  if (!ifd || typeof value !== 'string') {
+    return false;
+  }
+  const entry = findEntry(ifd, tag);
+  if (!entry || entry.type !== 2) {
+    return false;
+  }
+  const length = value.length;
+  if (length > entry.count - 1) {
+    return false;
+  }
+  const bytes = new Uint8Array(length);
+  for (let i = 0; i < length; i++) {
+    const code = value.charCodeAt(i);
+    if (code > 0x7f) {
+      return false;
+    }
+    bytes[i] = code;
+  }
+  let start: number;
+  if (entry.count <= 4) {
+    start = entry.valueAt;
+  } else {
+    const region = safeTargetRegion(block, scan, entry, entry.count);
+    if (!region) {
+      return false;
+    }
+    start = region.start;
+  }
+  const at = scan.tiffStart + start;
+  out.fill(0, at, at + entry.count);
+  out.set(bytes, at);
+  return true;
+}
+
+function applyIsoEdit(
+  out: Uint8Array,
+  scan: TiffScan,
+  ifd: TiffIfd | undefined,
+  value: unknown
+): boolean {
+  if (!ifd) {
+    return false;
+  }
+  const entry = findEntry(ifd, EXIF_TAGS.isoSpeedRatings);
+  if (!entry || (entry.type !== 3 && entry.type !== 4) || entry.count !== 1) {
+    return false;
+  }
+  if (
+    typeof value !== 'number' ||
+    !Number.isInteger(value) ||
+    value <= 0 ||
+    value > MAX_RATIONAL
+  ) {
+    return false;
+  }
+  const at = scan.tiffStart + entry.valueAt;
+  if (entry.type === 3) {
+    if (value > 0xffff) {
+      return false;
+    }
+    writeU16(out, at, value, scan.le);
+    out[at + 2] = 0;
+    out[at + 3] = 0;
+  } else {
+    writeU32(out, at, value, scan.le);
+  }
+  return true;
+}
+
+function isAsciiAt(block: Uint8Array, absoluteAt: number, length: number): boolean {
+  for (let i = 0; i < length; i++) {
+    if (block[absoluteAt + i] > 0x7f) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function applySerialStrip(out: Uint8Array, block: Uint8Array, scan: TiffScan): boolean {
+  if (!scan.complete || !scan.exifIfd) {
+    return false;
+  }
+  let changed = false;
+  for (const entry of scan.exifIfd.entries) {
+    if (!SERIAL_TAGS.includes(entry.tag) || entry.type !== 2) {
+      continue;
+    }
+    if (entry.count <= 4) {
+      const at = scan.tiffStart + entry.valueAt;
+      if (!isAsciiAt(block, at, entry.count)) {
+        continue;
+      }
+      out.fill(0, at, at + 4);
+      changed = true;
+      continue;
+    }
+    const region = safeTargetRegion(block, scan, entry, entry.count);
+    if (!region) {
+      continue;
+    }
+    const at = scan.tiffStart + region.start;
+    if (!isAsciiAt(block, at, entry.count)) {
+      continue;
+    }
+    out.fill(0, at, scan.tiffStart + region.end);
+    changed = true;
+  }
+  return changed;
+}
+
+function applyGpsStrip(out: Uint8Array, block: Uint8Array, scan: TiffScan): boolean {
+  if (!scan.complete || !scan.gpsPointer || scan.gpsChain.length === 0) {
+    return false;
+  }
+  // Zeroing the GPS table chain must not erase non-GPS tables or tag data.
+  for (const ifd of scan.gpsChain) {
+    for (const table of scan.nonGpsTables) {
+      if (regionsOverlap(ifd.offset, ifd.tableEnd, table.start, table.end)) {
+        return false;
+      }
+    }
+    for (const region of scan.nonGpsRegions) {
+      if (regionsOverlap(ifd.offset, ifd.tableEnd, region.start, region.end)) {
+        return false;
+      }
+    }
+  }
+  const dataRegions: TiffRegion[] = [];
+  for (const ifd of scan.gpsChain) {
+    for (const entry of ifd.entries) {
+      const unit = TIFF_TYPE_SIZES[entry.type] as number;
+      const total = unit * entry.count;
+      if (total <= 4) {
+        continue;
+      }
+      const start = readU32(block, scan.tiffStart + entry.valueAt, scan.le);
+      const end = start + total;
+      if (start < 8 || end > scan.tiffLen) {
+        return false;
+      }
+      for (const table of scan.tables) {
+        if (regionsOverlap(start, end, table.start, table.end)) {
+          return false;
+        }
+      }
+      for (const region of scan.nonGpsRegions) {
+        if (regionsOverlap(start, end, region.start, region.end)) {
+          return false;
+        }
+      }
+      dataRegions.push({ start, end });
+    }
+  }
+  for (const ifd of scan.gpsChain) {
+    out.fill(0, scan.tiffStart + ifd.offset, scan.tiffStart + ifd.tableEnd);
+  }
+  out.fill(0, scan.tiffStart + scan.gpsPointer.valueAt, scan.tiffStart + scan.gpsPointer.valueAt + 4);
+  for (const region of dataRegions) {
+    out.fill(0, scan.tiffStart + region.start, scan.tiffStart + region.end);
+  }
+  return true;
+}
+
+/**
+ * Applies resolved EXIF edits/strips to a `"Exif\0\0" + TIFF` block and
+ * returns the modified copy; the input block is never mutated. A no-op spec,
+ * an inapplicable tag, or a malformed/overlapping structure returns the
+ * original reference (fail-safe: losing metadata beats corrupting an image).
+ */
+export function editExifBlock(block: Uint8Array, spec: ExifEditSpec): Uint8Array {
+  try {
+    const set = spec.set ?? {};
+    const strip = spec.strip ?? [];
+    if (Object.keys(set).length === 0 && strip.length === 0) {
+      return block;
+    }
+    if (!hasExifMarker(block)) {
+      return block;
+    }
+    const tiffStart = EXIF_MARKER.length;
+    const tiffLen = block.length - tiffStart;
+    const le = block[tiffStart] === 0x49; // 'II' (`MM` already validated)
+    const scan = scanTiff(block, tiffStart, tiffLen, le);
+    if (!scan) {
+      return block;
+    }
+    const out = block.slice();
+    let changed = false;
+    if (scan.complete) {
+      if (
+        set.make !== undefined &&
+        applyAsciiEdit(out, block, scan, scan.ifd0, EXIF_TAGS.make, set.make)
+      ) {
+        changed = true;
+      }
+      if (
+        set.model !== undefined &&
+        applyAsciiEdit(out, block, scan, scan.ifd0, EXIF_TAGS.model, set.model)
+      ) {
+        changed = true;
+      }
+      if (
+        set.exposureTime !== undefined &&
+        applyRationalEdit(out, block, scan, scan.exifIfd, EXIF_TAGS.exposureTime, set.exposureTime)
+      ) {
+        changed = true;
+      }
+      if (
+        set.fNumber !== undefined &&
+        applyRationalEdit(out, block, scan, scan.exifIfd, EXIF_TAGS.fNumber, set.fNumber)
+      ) {
+        changed = true;
+      }
+      if (
+        set.focalLength !== undefined &&
+        applyRationalEdit(out, block, scan, scan.exifIfd, EXIF_TAGS.focalLength, set.focalLength)
+      ) {
+        changed = true;
+      }
+      if (set.iso !== undefined && applyIsoEdit(out, scan, scan.exifIfd, set.iso)) {
+        changed = true;
+      }
+      if (
+        set.dateTimeOriginal !== undefined &&
+        applyAsciiEdit(
+          out,
+          block,
+          scan,
+          scan.exifIfd,
+          EXIF_TAGS.dateTimeOriginal,
+          set.dateTimeOriginal
+        )
+      ) {
+        changed = true;
+      }
+      if (
+        set.lensModel !== undefined &&
+        applyAsciiEdit(out, block, scan, scan.exifIfd, EXIF_TAGS.lensModel, set.lensModel)
+      ) {
+        changed = true;
+      }
+      if (strip.includes('serial') && applySerialStrip(out, block, scan)) {
+        changed = true;
+      }
+    }
+    if (strip.includes('gps') && applyGpsStrip(out, block, scan)) {
+      changed = true;
+    }
+    return changed ? out : block;
+  } catch {
+    return block;
   }
 }

@@ -1,7 +1,7 @@
 import { Messages } from './messages/core';
 import { HeicConverterError } from './errors';
 import { SUPPORTED_FORMATS } from './types';
-import type { CropOptions, ImageFormat, ResizeOptions } from './types';
+import type { CropOptions, ExifEditOptions, ImageFormat, ResizeOptions } from './types';
 
 /**
  * Option validators shared by `index.ts` (`convertHeic`/`convertMany`) and
@@ -32,6 +32,7 @@ export function validateConvertOptions(options?: {
   preserveExif?: boolean;
   nativeDecode?: boolean | 'auto';
   maxBytes?: number;
+  exif?: ExifEditOptions;
   maxWidth?: number;
   maxHeight?: number;
   scale?: number;
@@ -54,6 +55,7 @@ export function validateConvertOptions(options?: {
   validateSignal(options?.signal);
   validateCrop(options?.crop);
   validateBooleanFlag('preserveExif', options?.preserveExif);
+  validateExifEdits(options);
   validateNativeDecode(options?.nativeDecode);
   // `validateResize` no-ops when no knob is set — a "does any knob exist"
   // pre-check would duplicate that knowledge at every call site.
@@ -163,6 +165,150 @@ function validateSignal(signal: unknown): void {
 export function throwIfAborted(signal?: AbortSignal): void {
   if (signal?.aborted) {
     throw new HeicConverterError('aborted', Messages.Aborted);
+  }
+}
+
+const EXIF_SET_KEYS: readonly string[] = [
+  'fNumber',
+  'exposureTime',
+  'iso',
+  'focalLength',
+  'dateTimeOriginal',
+  'lensModel',
+  'make',
+  'model',
+];
+
+const EXIF_ASCII_KEYS = ['dateTimeOriginal', 'lensModel', 'make', 'model'] as const;
+
+function invalidExif(detail: string): never {
+  throw new HeicConverterError('invalid_input', Messages.ExifInvalid(detail));
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function validateAsciiExifValue(key: string, value: unknown): void {
+  if (typeof value !== 'string') {
+    invalidExif(`${key} must be a string`);
+  }
+  const text = value as string;
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) > 0x7f) {
+      invalidExif(`${key} must contain ASCII characters only`);
+    }
+  }
+}
+
+function validateRationalNumber(key: string, value: unknown): void {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+    invalidExif(`${key} must be a positive finite number`);
+  }
+  const num = Math.round((value as number) * 10000);
+  if (num < 1 || num > 0xffffffff) {
+    invalidExif(`${key} is outside the representable RATIONAL range`);
+  }
+}
+
+function validateExposureTime(value: unknown): void {
+  if (typeof value === 'number') {
+    validateRationalNumber('exposureTime', value);
+    return;
+  }
+  if (typeof value === 'string') {
+    const match = /^([1-9]\d*)\/([1-9]\d*)$/.exec(value);
+    if (!match) {
+      invalidExif('exposureTime string must be a fraction like "1/120"');
+    }
+    const num = Number((match as RegExpExecArray)[1]);
+    const den = Number((match as RegExpExecArray)[2]);
+    if (num > 0xffffffff || den > 0xffffffff) {
+      invalidExif('exposureTime numerator and denominator must fit in 32 bits');
+    }
+    return;
+  }
+  invalidExif('exposureTime must be a positive number or a fraction string');
+}
+
+function validateExifSet(set: unknown): void {
+  if (!isPlainObject(set)) {
+    invalidExif('exif.set must be an object');
+  }
+  const raw = set as Record<string, unknown>;
+  for (const key of Object.keys(raw)) {
+    if (!EXIF_SET_KEYS.includes(key)) {
+      invalidExif(`unknown exif edit "${key}"`);
+    }
+  }
+  if (raw.fNumber !== undefined) {
+    validateRationalNumber('fNumber', raw.fNumber);
+  }
+  if (raw.focalLength !== undefined) {
+    validateRationalNumber('focalLength', raw.focalLength);
+  }
+  if (raw.iso !== undefined) {
+    const iso = raw.iso;
+    if (typeof iso !== 'number' || !Number.isInteger(iso) || iso <= 0 || iso > 0xffffffff) {
+      invalidExif('iso must be a positive integer no larger than 4294967295');
+    }
+  }
+  if (raw.exposureTime !== undefined) {
+    validateExposureTime(raw.exposureTime);
+  }
+  for (const key of EXIF_ASCII_KEYS) {
+    if (raw[key] !== undefined) {
+      validateAsciiExifValue(key, raw[key]);
+    }
+  }
+}
+
+function validateExifStrip(strip: unknown): void {
+  if (!Array.isArray(strip)) {
+    invalidExif("exif.strip must be an array of 'gps' | 'serial'");
+  }
+  for (const item of strip as unknown[]) {
+    if (item !== 'gps' && item !== 'serial') {
+      invalidExif("exif.strip entries must be 'gps' or 'serial'");
+    }
+  }
+}
+
+/**
+ * Validates `ConvertOptions.exif` (shape, editable values, required
+ * `preserveExif: true`, and the JPEG/PNG-only format contract). Runs on the
+ * main thread for all four conversion entry points, before any decode.
+ */
+export function validateExifEdits(options?: {
+  exif?: ExifEditOptions;
+  preserveExif?: boolean;
+  to?: ImageFormat;
+}): void {
+  const exif = options?.exif;
+  if (exif === undefined) {
+    return;
+  }
+  if (options?.preserveExif !== true) {
+    throw new HeicConverterError('invalid_input', Messages.ExifRequiresPreserveExif);
+  }
+  const format = String(options?.to ?? 'jpeg').toLowerCase();
+  if (format !== 'jpeg' && format !== 'jpg' && format !== 'png') {
+    throw new HeicConverterError('invalid_format', Messages.ExifFormatConflict(format));
+  }
+  if (!isPlainObject(exif)) {
+    invalidExif('exif must be an object');
+  }
+  const raw = exif as unknown as Record<string, unknown>;
+  for (const key of Object.keys(raw)) {
+    if (key !== 'set' && key !== 'strip') {
+      invalidExif(`unknown exif option "${key}"`);
+    }
+  }
+  if (raw.set !== undefined) {
+    validateExifSet(raw.set);
+  }
+  if (raw.strip !== undefined) {
+    validateExifStrip(raw.strip);
   }
 }
 

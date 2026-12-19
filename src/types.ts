@@ -154,6 +154,55 @@ export interface ResizeOptions {
   scale?: number;
 }
 
+/**
+ * EXIF tag rewrites for {@link ConvertOptions.exif}. Every field is optional;
+ * an edit applies only when the tag already exists in an editable TIFF type
+ * and the new value fits its fixed-size field — otherwise it is skipped
+ * silently (metadata loss never fails a conversion). Numeric RATIONAL fields
+ * (`fNumber`, `focalLength`, and numeric `exposureTime`) are written with
+ * 1e-4 precision (`num = round(value * 10000)`, `den = 10000`).
+ */
+export interface ExifEdits {
+  /** Aperture f-number (e.g. `2.8`), written to `FNumber` (tag 33437). */
+  fNumber?: number;
+  /**
+   * Shutter time in seconds as a finite positive number (or `'1/120'`-style
+   * fraction string), written to `ExposureTime` (tag 33434).
+   */
+  exposureTime?: number | string;
+  /** ISO speed as a positive integer, written to `ISOSpeedRatings` (tag 34855). */
+  iso?: number;
+  /** Focal length in millimetres, written to `FocalLength` (tag 37386). */
+  focalLength?: number;
+  /** ASCII timestamp written to `DateTimeOriginal` (tag 36867). */
+  dateTimeOriginal?: string;
+  /** ASCII lens description written to `LensModel` (tag 42036). */
+  lensModel?: string;
+  /** ASCII camera make written to `Make` in IFD0 (tag 271). */
+  make?: string;
+  /** ASCII camera model written to `Model` in IFD0 (tag 272). */
+  model?: string;
+}
+
+/** EXIF rewrite/strip request for {@link ConvertOptions.exif}. */
+export interface ExifEditOptions {
+  /**
+   * Rewrite existing tags. Best-effort: an edit applies only when the tag
+   * exists with an editable type and the value fits; otherwise it is skipped
+   * (never an error). ASCII values must fit the tag's declared field size
+   * (`count - 1` bytes, NUL-terminated); tags are never created or resized.
+   */
+  set?: ExifEdits;
+  /**
+   * Privacy strip targets. `'gps'` zeroes the GPS IFD, the external data it
+   * references, and the IFD0 GPSInfo pointer; `'serial'` zeroes the standard
+   * EXIF 2.3 ASCII identifier tags (CameraOwnerName, BodySerialNumber,
+   * LensSerialNumber, ImageUniqueID) while keeping their entries. A
+   * malformed or overlapping structure is skipped, never partially zeroed.
+   */
+  strip?: Array<'gps' | 'serial'>;
+}
+
 export interface ConvertOptions extends ResizeOptions {
   /**
    * Target format; must be one of {@link SUPPORTED_FORMATS}. An unknown
@@ -243,6 +292,16 @@ export interface ConvertOptions extends ResizeOptions {
    * @default false
    */
   preserveExif?: boolean;
+
+  /**
+   * Rewrite or strip EXIF tags in the preserved block before it is injected
+   * into JPEG/PNG output. Requires `preserveExif: true` (otherwise
+   * `invalid_input`) and an EXIF-carrying target format — `jpeg`/`jpg` or
+   * `png` (otherwise `invalid_format`), both checked up front before decode.
+   * Edits are best-effort at runtime: inapplicable tags are skipped silently.
+   * See {@link ExifEditOptions} for the strip contract.
+   */
+  exif?: ExifEditOptions;
 
   /**
    * Decode with the platform's native HEIC stack (`createImageBitmap` on

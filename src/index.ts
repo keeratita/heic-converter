@@ -7,6 +7,7 @@ import {
   assertEncodeEnvironment,
   assertEncodeCapability,
   blobToBase64,
+  notifyExifChunkLoadFailure,
 } from './render/canvas';
 import { Messages } from './messages/core';
 import { progressCallbackFor, progressGateFor } from './progress';
@@ -326,6 +327,23 @@ export async function convertHeic<S extends OutputShape = 'blob'>(
     // Pixel data is heap-independent (see LibheifDecoder), so freeing the
     // decoder here is safe.
     freeDecoder();
+    throwIfAborted(signal);
+
+    // 4b. Apply EXIF rewrites/strips before render+inject. The editing
+    // machinery lives in the lazy `exif` chunk; a failed fetch degrades to the
+    // unedited block with the same one-time warning as injection.
+    if (options?.exif !== undefined && decoded.exif) {
+      const exifModule = await import('./render/exif').catch(() => null);
+      if (!exifModule) {
+        notifyExifChunkLoadFailure();
+      } else {
+        const spec = exifModule.resolveExifEdits(options);
+        const edited = exifModule.editExifBlock(decoded.exif, spec);
+        if (edited !== decoded.exif) {
+          decoded = { ...decoded, exif: edited };
+        }
+      }
+    }
     throwIfAborted(signal);
 
     // 5. Render to canvas and encode to target format.

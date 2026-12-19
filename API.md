@@ -51,6 +51,8 @@ import {
   type DecodedImage,
   type DecodeOptions,
   type DecodeAllOptions,
+  type ExifEditOptions,
+  type ExifEdits,
   type HeicConverterErrorCode,
   type HeicInfo,
   type HeicInput,
@@ -86,6 +88,7 @@ import {
 | Type | [`ImageFormat`](#imageformat) | Output format union |
 | Type | [`OutputShape`](#outputshape) / [`ConvertResult`](#convertresult) | Result representation and its mapped type |
 | Type | [`ConvertOptions`](#convertoptions) / [`ConvertManyOptions`](#convertmanyoptions) | Option bags for the two in-process APIs |
+| Type | [`ExifEditOptions`](#exifeditoptions) / [`ExifEdits`](#exifedits) | EXIF rewrite/strip request and the tag values it accepts |
 | Type | [`WorkerConvertOptions`](#workerconvertoptions) / [`WorkerBatchOptions`](#workerbatchoptions) | Option bags for the two worker APIs |
 | Type | [`ResizeOptions`](#resizeoptions) / [`CropOptions`](#cropoptions) | Geometry options |
 | Type | [`ConvertItemResult`](#convertitemresult) | Per-item outcome of a `continueOnError` batch |
@@ -127,12 +130,12 @@ function convertHeic<S extends OutputShape = 'blob'>(
 
 **Execution order** — what happens, and in what order, matters for error precedence and cost:
 
-1. **Options are validated first**, before any I/O or decoding: `to`, `quality`, `applyOrientation`, `output`, `signal`, `crop`, `preserveExif`, and the resize bounds. A typo never costs a decode and always keeps its own error code.
+1. **Options are validated first**, before any I/O or decoding: `to`, `quality`, `applyOrientation`, `output`, `signal`, `crop`, `preserveExif`, `exif`, and the resize bounds. A typo never costs a decode and always keeps its own error code.
 2. The **environment is probed** (canvas APIs present, and for `avif` whether the canvas can encode it) so `unsupported_environment` / `format_unsupported` surface before the WASM payload is paid for.
 3. Input bytes are resolved to a `Uint8Array`.
 4. A decoder is chosen — your injected `options.decoder`, or a **fresh `LibheifDecoder` per call** so concurrent conversions never share mutable WASM state — then `initialize()` and `decode()`.
 5. A library-owned decoder is freed **immediately after `decode()`** (decoded pixels are a standalone copy, so they survive it) and again in `finally`; an injected decoder is never freed.
-6. Pixels are rendered to canvas, oriented/cropped/resized, encoded, and optionally given back their EXIF block.
+6. Any requested `exif` edits/strip run on the decoded EXIF block (a copy — the source buffer is untouched), then pixels are rendered to canvas, oriented/cropped/resized, encoded, and optionally given back their (edited) EXIF block.
 7. The withheld `100%` progress event is emitted, then the result is shaped per `output`.
 
 **Progress contract.** `onProgress` receives finite numbers clamped to `0`–`100`. `0` is emitted before decoding starts; intermediate values track libheif's tile progress; `100` is **withheld until the whole conversion succeeded** — a conversion that later fails never reports completion. A callback that throws does not corrupt the pipeline: it is recorded and the conversion rejects with `progress_callback_failed` naming your message.
@@ -374,6 +377,7 @@ These fields are shared by [`convertHeic`](#convertheicinput-options) and [`conv
 | `applyOrientation` | `boolean` | `true` | Rotate/flip the output to match the source's EXIF orientation. `false` keeps the exact stored-pixel geometry | `invalid_input` |
 | `crop` | [`CropOptions`](#cropoptions) | — | Rectangle cut from the image **before** resize | `invalid_crop` |
 | `preserveExif` | `boolean` | `false` | Re-inject the source EXIF block into JPEG (APP1) / PNG (`eXIf`) output | `invalid_input` |
+| `exif` | [`ExifEditOptions`](#exifeditoptions) | — | Rewrite tags / strip GPS or standard serial identifiers in the preserved EXIF block before injection. Requires `preserveExif: true` (`invalid_input`) and a JPEG/PNG target (`invalid_format`) | `invalid_input`, `invalid_format` |
 | `nativeDecode` | `boolean \| 'auto'` | `false` | Decode with the platform's native HEIC support (`createImageBitmap`) instead of the bundled libheif WASM; falls back to libheif transparently. `'auto'` is the probe-first spelling — functionally identical to `true` today, reserved for a future native-first default. Ignored when `decoder` is injected, `preserveExif: true`, or `applyOrientation: false` | `invalid_input` |
 | `output` | [`OutputShape`](#outputshape) | `'blob'` | Representation of the result; also selects the return type | `invalid_input` |
 | `signal` | `AbortSignal` | — | Cooperative cancellation; rejects with `aborted` | `invalid_input` |
@@ -401,6 +405,34 @@ Crop coordinates are in **post-orientation display pixels**: the geometry the im
 Off by default because EXIF can carry GPS. When enabled, the source Exif item is copied into JPEG (as an APP1 segment after APP0) and PNG (as an `eXIf` chunk before the first IDAT); WebP and SVG ignore it. Because the rendered raster is already upright, tag 274 is rewritten to `1` first so consumers do not rotate a second time — with `applyOrientation: false` the tag stays verbatim.
 
 Both injectors are **fail-safe**: unparsable encoder output, a malformed block, a payload beyond the 65,533-byte JPEG segment limit, or a missing `dist/exif-*.mjs` chunk all yield the image *without* metadata rather than a failed conversion (the chunk case logs a one-time `console.warn`, since a deployment problem should not look like a file that had no Exif item).
+
+### EXIF editing (`exif`)
+
+`exif` rewrites common camera tags in place and strips GPS or standard identifier fields from the preserved block **before** orientation normalization and injection. It requires `preserveExif: true` (`invalid_input` otherwise) and an EXIF-carrying target — `jpeg`, `jpg`, or `png` (`invalid_format` for `webp`/`avif`/`svg`). Both constraints are checked up front, before any decode.
+
+The split between errors and best-effort is deliberate:
+
+- **Option errors reject up front with `invalid_input`** (`Messages.ExifInvalid`): an unknown top-level key or edit key, wrong value type, non-ASCII string, out-of-range number, malformed `exposureTime` fraction, or a `strip` entry outside `'gps' | 'serial'`. `exif: {}` is a valid no-op.
+- **Inapplicable edits are skipped silently at runtime**: absent tag, wrong TIFF type or count, an ASCII value longer than the tag's declared field (`count - 1` bytes), an out-of-range/overlapping external offset, or a malformed block all leave that edit undone while the conversion succeeds. Tags are never created, relocated, or resized (except that GPS strip zeroes the GPS IFD), and the source `DecodedImage.exif` buffer is never mutated — a changed block is a copy.
+
+| Edit | Tag | Editable encoding | Write rule |
+| --- | --- | --- | --- |
+| `make`, `model` | `Make` (271), `Model` (272) in IFD0 | ASCII | New string byte length ≤ `count - 1`; NUL-padded to `count` |
+| `exposureTime` | `ExposureTime` (33434) in Exif IFD | RATIONAL, count 1 | Positive seconds (`round(v * 10000) / 10000`, numerator must fit 32 bits) or `'num/den'` (both positive integers ≤ `0xFFFFFFFF`, no reduction) |
+| `fNumber` | `FNumber` (33437) in Exif IFD | RATIONAL, count 1 | `round(v * 10000) / 10000`; numerator must fit 32 bits and be ≥ 1 |
+| `iso` | `ISOSpeedRatings` (34855) in Exif IFD | SHORT or LONG, count 1 | Positive integer ≤ `0xFFFFFFFF`; a SHORT does not accept values above `65535` (edit skipped) |
+| `focalLength` | `FocalLength` (37386) in Exif IFD | RATIONAL, count 1 | `round(v * 10000) / 10000`; numerator must fit 32 bits and be ≥ 1 |
+| `dateTimeOriginal` | `DateTimeOriginal` (36867) in Exif IFD | ASCII | Same field-size rule as `make`/`model` |
+| `lensModel` | `LensModel` (42036) in Exif IFD | ASCII | Same field-size rule as `make`/`model` |
+
+RATIONAL values are always offset-only (8 bytes per component per TIFF 6.0) — the target offset is validated against the block and the overlap guard before writing; an inline-looking RATIONAL entry is skipped.
+
+**Strip targets** compose with `set`:
+
+- **`'gps'`** follows IFD0 tag 34853 (`GPSInfo`) and zeroes (a) the 4-byte value field of that pointer entry, (b) every GPS IFD table in its chain (entry count, entries, next-IFD pointer), and (c) every external data region the GPS entries reference. Before zeroing anything it verifies the GPS chain does not overlap another IFD table or non-GPS tag data and every external region is in bounds and overlaps neither any IFD table nor any other tag's data; on any violation — or a malformed GPS pointer/IFD — the **whole** GPS strip is skipped (no partial erasure). Absent or zero pointer is a no-op.
+- **`'serial'`** zeroes the payload of the standard EXIF 2.3 ASCII identifier tags in the Exif sub-IFD: `ImageUniqueID` (42016), `CameraOwnerName` (42032), `BodySerialNumber` (42033), `LensSerialNumber` (42037). Inline values (count ≤ 4) have their 4-byte value field zeroed; external values have `count` bytes zeroed at the tag's offset. The entry and its `count` remain, so readers see an empty string. Absent tags are a no-op; wrong TIFF types, non-ASCII payloads, or a failing bounds/overlap check skip that tag only.
+
+Orientation (274) and vendor MakerNote fields are intentionally excluded — the pipeline normalizes orientation to upright output, and MakerNote serials/AF data are proprietary. If the lazy `exif` chunk cannot be fetched, the pre-pass degrades to the unedited block and shares the injector's one-time warning.
 
 ### Output size budget (`maxBytes`)
 
@@ -513,6 +545,39 @@ The mapping is driven by the generic `output` option, so `await convertHeic(f, {
 ### `ConvertOptions`
 
 The option bag accepted by [`convertHeic`](#convertheicinput-options); see [Shared options](#shared-options) for the field-by-field table. Structurally it extends [`ResizeOptions`](#resizeoptions).
+
+### `ExifEditOptions`
+
+The option bag accepted by [`ConvertOptions.exif`](#exif-editing-exif); requires `preserveExif: true` and a JPEG/PNG target.
+
+```ts
+interface ExifEditOptions {
+  set?: ExifEdits;
+  strip?: Array<'gps' | 'serial'>;
+}
+```
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `set` | [`ExifEdits`](#exifedits) | Tag values to rewrite in place. Best-effort at runtime — inapplicable tags are skipped |
+| `strip` | `Array<'gps' \| 'serial'>` | Privacy strip targets. `'gps'` zeroes the GPS IFD, its external data, and the IFD0 pointer; `'serial'` zeroes the standard EXIF 2.3 ASCII identifier payloads while keeping their entries |
+
+### `ExifEdits`
+
+```ts
+interface ExifEdits {
+  fNumber?: number;
+  exposureTime?: number | string;
+  iso?: number;
+  focalLength?: number;
+  dateTimeOriginal?: string;
+  lensModel?: string;
+  make?: string;
+  model?: string;
+}
+```
+
+All fields are optional and ASCII strings must contain only code points ≤ `0x7F`. Numeric `fNumber`/`focalLength`/`exposureTime` values must be finite and positive with `round(value * 10000)` in `1..0xFFFFFFFF`; a string `exposureTime` must match `^[1-9]\d*/[1-9]\d*$` with both parts ≤ `0xFFFFFFFF`; `iso` must be a positive integer ≤ `0xFFFFFFFF`. See [EXIF editing](#exif-editing-exif) for the per-tag applicability and field-size rules.
 
 ### `ConvertManyOptions`
 
@@ -784,10 +849,10 @@ type HeicConverterErrorCode =
 
 | `code` | Thrown by | Meaning |
 | --- | --- | --- |
-| `invalid_input` | all APIs (conversion + raw decode) | Unsupported input type; non-boolean `applyOrientation`/`continueOnError`/`reuseDecoders`/`preserveExif`, `nativeDecode` outside `true`/`false`/`'auto'`, unknown `output`, malformed `signal`; or a worker helper called with a `decoder` |
+| `invalid_input` | all APIs (conversion + raw decode) | Unsupported input type; non-boolean `applyOrientation`/`continueOnError`/`reuseDecoders`/`preserveExif`, `nativeDecode` outside `true`/`false`/`'auto'`, unknown `output`, malformed `signal`; malformed `exif` option (unknown keys, bad types/ranges, non-ASCII strings, bad `strip` members, or `exif` without `preserveExif: true`); or a worker helper called with a `decoder` |
 | `invalid_quality` | all conversion APIs | `quality` outside `0.0`–`1.0` or not a finite number |
 | `invalid_resize` | all conversion APIs | `scale`/`maxWidth`/`maxHeight` not positive finite numbers, or target size exceeds 16384 px |
-| `invalid_format` | all conversion APIs | Unknown `to` value, or `maxBytes` combined with `to: 'png'`/`'svg'` |
+| `invalid_format` | all conversion APIs | Unknown `to` value, `maxBytes` combined with `to: 'png'`/`'svg'`, or `exif` with a non-EXIF target (`webp`/`avif`/`svg`) |
 | `invalid_crop` | all conversion APIs | `crop` with non-integer/non-positive dimensions, negative offsets, or a rectangle beyond the image's display size |
 | `invalid_concurrency` | all conversion APIs | `concurrency` (batch) or `maxConcurrentWorkers` (worker APIs) is not an integer between 1 and 64 |
 | `invalid_max_bytes` | all conversion APIs | `maxBytes` is not a positive safe integer |
