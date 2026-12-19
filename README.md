@@ -769,6 +769,15 @@ npx playwright install chromium   # one-time
 npm run test:e2e
 ```
 
+A second suite drives the `nativeDecode: 'auto'` success path in WebKit — the engine whose system decoder can actually read HEIC (the headless Chrome suite cannot reach it). On a native-capable realm it asserts the conversion completes with **zero** decoder payload fetched; on any other realm it asserts the libheif fallback instead:
+
+```bash
+npx playwright install webkit     # one-time
+npm run test:e2e:webkit          # add -- --require-native to fail when the native path is not exercised
+```
+
+CI runs the WebKit suite on a macOS runner with `--require-native`, so the native path is executed on every push to `main`, not just code-reviewed.
+
 ### Run Interactive CSP Sandbox
 
 To test the converter in a local browser running under a strict Content Security Policy, start the sandbox server:

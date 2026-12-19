@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>WebKit native-decode E2E</title>
+    <!-- CSP comes from the sandbox server's header (script-src 'self'
+         'wasm-unsafe-eval') — the module script below is a same-origin file,
+         never inline, exactly like the sandbox and demo pages. -->
+    <script type="module" src="/webkit-native.js"></script>
+  </head>
+  <body>
+    <h1>WebKit native-decode E2E</h1>
+    <p id="status">running</p>
+  </body>
+</html>

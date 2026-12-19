@@ -88,6 +88,43 @@ jobs:
     - name: Run Browser E2E Tests (CSP Sandbox + GitHub Pages Demo)
       run: node test/browser/test-playwright.mjs
 
+  # The native-decode success path needs a realm that can actually decode HEIC
+  # natively — that is WebKit on macOS (system decoder). Linux WebKit fails the
+  # probe and would exercise only the fallback, so this job runs on macOS and
+  # passes --require-native: the run FAILS if the native path is not executed,
+  # making the native success path verified in CI rather than code-reviewed.
+  # The suite is engine-agnostic (it asserts the libheif fallback when the
+  # probe fails), so `npm run test:e2e:webkit` also works on any local platform.
+  e2e-webkit-native:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+
+    steps:
+    - name: Checkout Repository
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false # no job here pushes; don't leave a git credential behind
+
+    - name: Setup Node.js
+      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      with:
+        node-version-file: '.nvmrc' # single source of truth for the dev/CI runtime
+        cache: 'npm'
+
+    - name: Install Dependencies
+      run: npm ci
+
+    - name: Build Library
+      run: npm run build
+
+    - name: Install Playwright WebKit
+      run: npx playwright install webkit
+
+    - name: Run WebKit native-decode E2E (requires the native path)
+      run: node test/browser/test-playwright-webkit.mjs --require-native
+
   # The committed WASM+glue pair is only as trustworthy as the sources that
   # produced it. `verify:wasm` above compares artifacts against
   # wasm-artifacts.json — but that manifest lives in the same PR, so swapping

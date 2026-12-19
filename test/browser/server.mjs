@@ -37,6 +37,8 @@ const EXACT_ROUTES = new Map([
   ['/sandbox.js', path.join(__dirname, 'sandbox.js')],
   ['/api-test.html', path.join(__dirname, 'api-test.html')],
   ['/api-test.js', path.join(__dirname, 'api-test.js')],
+  ['/webkit-native.html', path.join(__dirname, 'webkit-native.html')],
+  ['/webkit-native.js', path.join(__dirname, 'webkit-native.js')],
   // The `docs/worker.js` copy doubles as the E2E worker — one file, one
   // protocol (a second copy drifted once). Its relative `./dist/index.mjs`
   // import resolves against `/worker.js` to the `/dist/` prefix below.

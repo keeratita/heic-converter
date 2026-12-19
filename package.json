@@ -36,6 +36,7 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "test:e2e": "node test/browser/test-playwright.mjs",
+    "test:e2e:webkit": "node test/browser/test-playwright-webkit.mjs",
     "test:coverage": "vitest run --coverage",
     "sandbox": "node test/browser/server.mjs",
     "lint": "eslint .",
