@@ -19,7 +19,15 @@ const isBuilt = existsSync(`${DIST}/index.mjs`);
 // publicDir would silently delete every guard in this file.
 const isCI = !!process.env.CI;
 
-// 31_500 (from 28_500): EXIF editing's eager surface — `validateExifEdits` and
+// 32_000 (from 31_500): the Live Photo wrappers (`src/livp.ts`) — the thin
+// eager side of `isLivp`/`heicFromLivp` (input-type resolution, the lazy
+// `livp-walker` fetch, and the `LivpLoadFailed` builder). Measured 2026-12-19:
+// CJS 31,415 B, ESM 29,356 B raw / 10,887 gz. Audited: the ZIP/EOCD/CD parser,
+// extraction, and MOV metadata reader all stayed in the lazy `livp-walker-*.mjs`
+// chunk (5,183 B raw / 2,254 gz) — the eager growth is the irreducible
+// chunk-fetch mapping both wrappers share. ~585 B of headroom keeps the
+// tripwire sensitive.
+// Earlier: 31_500 (from 28_500): EXIF editing's eager surface — `validateExifEdits` and
 // its helpers (rational/exposure/ASCII/strip checks) plus three message
 // builders in the shared validation/messages chunk, and the ~190 B pre-render
 // edit pre-pass in `src/index.ts`. Measured 2026-12-19: CJS 30,749 B, ESM
@@ -56,7 +64,7 @@ const isCI = !!process.env.CI;
 // Earlier history: 23_500 (from 23_000)
 // covered the native-chunk breadcrumb and fallback error-class
 // discrimination, which are entry-thread logic for the same reason.
-const EAGER_BUDGET_BYTES = 31_500;
+const EAGER_BUDGET_BYTES = 32_000;
 // A hoisted implementation leaves a re-export stub on the dynamic edge, so the
 // `import()` check alone passes.
 const DEFERRED_CHUNK_MIN_BYTES = 1_000;
@@ -68,6 +76,9 @@ const DEFERRED_MODULES: Array<{ prefix: string; min: number }> = [
   { prefix: 'native', min: 600 },
   // The container walker is ~3.9 KB raw; the floor still catches a hoist stub.
   { prefix: 'inspect-walker', min: DEFERRED_CHUNK_MIN_BYTES },
+  // The Live Photo walker is a ZIP+MOV parser (~4 KB raw); the floor catches
+  // a hoist stub.
+  { prefix: 'livp-walker', min: DEFERRED_CHUNK_MIN_BYTES },
   // The budget search is tiny (~270 B raw) — a floor above the sub-200 B
   // hoist-stub size, below the real chunk, with room for the ±30 B build jitter.
   { prefix: 'encode-budget', min: 220 },
@@ -91,7 +102,11 @@ const DEFERRED_MODULES: Array<{ prefix: string; min: number }> = [
 // 'safe'` then added ~200 B CJS (dedicated union validator + message builder +
 // eligibility arm): eager 28,930 B raw / 10,778 gz ESM (CJS 30,964),
 // first-decode 246,230 gz / 201,380 br — still inside the 31,500 ceiling with
-// ~536 B CJS headroom, so no second raise was needed.
+// ~536 B CJS headroom, so no second raise was needed. The Live Photo wrappers
+// (`isLivp`/`heicFromLivp` + `LivpLoadFailed`) then grew the eager graph to
+// 29,356 B raw / 10,887 gz ESM (CJS 31,415 — budget raised to 32,000; the ZIP
+// parser stayed in the lazy `livp-walker-*.mjs`, 5,183 raw / 2,254 gz) and
+// first-decode to 246,339 gz (glue/wasm unchanged).
 // Dropping
 // `-DNDEBUG` costs 5,877 B gz — below these ceilings' resolution, so that flag
 // is pinned by build-wasm-script.test.ts instead. Ceilings sit well under the

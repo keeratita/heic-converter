@@ -195,6 +195,7 @@ export { HeicConverterError } from './errors';
 export type { HeicConverterErrorCode } from './errors';
 export { isHeic, getHeicInfo } from './inspect';
 export type { HeicInfo, HeicExifSummary } from './inspect';
+export { isLivp, heicFromLivp } from './livp';
 export { decodeHeic, decodeHeicAll } from './decode';
 
 /**

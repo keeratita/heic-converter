@@ -425,3 +425,31 @@ export interface DecodeAllOptions {
    */
   signal?: AbortSignal;
 }
+
+/**
+ * The unpacked contents of a `.livp` Live Photo archive, returned by
+ * `heicFromLivp`. In-memory only — no filesystem, no zip-slip surface.
+ */
+export interface LivePhotoParts {
+  /**
+   * The still image: the first `.heic`/`.heif` entry in central-directory
+   * order. Required — an archive without one rejects with `invalid_livp`.
+   * Validate the bytes with `isHeic` (or decode them); entry names alone are
+   * not a content guarantee.
+   */
+  heic: Uint8Array;
+  /**
+   * The video: the first `.mov`/`.mp4` entry in central-directory order, or
+   * `null` when the archive carries none.
+   */
+  mov: Uint8Array | null;
+  /**
+   * Apple ContentIdentifier, read ONLY from the extracted `.mov`'s
+   * QuickTime metadata key `com.apple.quicktime.content.identifier` (the
+   * still-image MakerNote ContentIdentifier is deliberately not read —
+   * maker-note parsing is out of scope). Absent when the MOV lacks the key,
+   * its metadata is malformed, or no MOV was extracted. Pairs a still with
+   * its video across AirDrop/email re-exports that rename the files.
+   */
+  contentIdentifier?: string;
+}

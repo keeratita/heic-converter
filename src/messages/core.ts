@@ -32,6 +32,8 @@ export const Messages = {
     `getHeicInfo requires a HEIC/HEIF container; detected ftyp major brand: ${brand}`,
   InspectLoadFailed: (message: string): string =>
     `Failed to load the container-inspection chunk (dist/inspect-walker-*.mjs): ${message}`,
+  LivpLoadFailed: (message: string): string =>
+    `Failed to load the Live Photo walker chunk (dist/livp-walker-*.mjs): ${message}`,
   MaxBytesInvalid: (value: unknown): string =>
     `maxBytes must be a positive integer, got: ${value}`,
   MaxBytesFormatConflict: (format: string): string =>

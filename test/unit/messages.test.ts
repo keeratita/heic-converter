@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { Messages } from '../../src/messages/core';
 import { WorkerMessages } from '../../src/messages/worker';
+import { LivpMessages } from '../../src/messages/livp';
 
 /**
  * Message builders are the single source of user-facing error text. These
@@ -19,6 +20,26 @@ describe('Messages', () => {
       for (const key of workerKeys) {
         expect(Messages).not.toHaveProperty(key);
       }
+    });
+
+    it('keeps lazy livp-only builders out of the main-thread message object', () => {
+      const livpKeys = Object.keys(LivpMessages);
+      expect(livpKeys.length).toBeGreaterThan(0);
+      for (const key of livpKeys) {
+        expect(Messages).not.toHaveProperty(key);
+      }
+    });
+  });
+
+  describe('livp builders', () => {
+    it('formats the Live Photo message contracts', () => {
+      expect(Messages.LivpLoadFailed('fetch failed')).toBe(
+        'Failed to load the Live Photo walker chunk (dist/livp-walker-*.mjs): fetch failed'
+      );
+      expect(LivpMessages.InvalidLivp('bad central-directory signature')).toBe(
+        'Invalid .livp archive: bad central-directory signature'
+      );
+      expect(LivpMessages.DecompressionUnsupported).toContain('deflate-raw');
     });
   });
 

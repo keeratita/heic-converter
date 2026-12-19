@@ -24,6 +24,7 @@ Designed specifically for environments with strict **Content Security Policy (CS
 - **Native Decode Opt-in**: `nativeDecode: true` (or the probe-first `nativeDecode: 'auto'` — functionally identical today) decodes with the platform's HEIC stack (`createImageBitmap` on Safari/iOS, Edge, Windows) instead of the bundled WASM decoder, skipping the ~231 KB gzipped WASM payload and its glue chunk; hosts without native HEIC support fall back to libheif automatically.
 - **Output Shapes & Cancellation**: Return Blobs, base64 data URLs, or ArrayBuffers (`output`), and cancel in-flight work with an `AbortSignal` (`signal`) — worker conversions terminate immediately.
 - **Container Inspection**: `isHeic()` answers whether input bytes are a HEIC/HEIF container from the magic-byte `ftyp` scan, and `getHeicInfo()` reads coded dimensions, orientation policy, transform presence, image count, and gain-map presence (the Apple UDR marker on new iPhones) from the container header — both without booting the WebAssembly decoder.
+- **Live Photos**: `isLivp()` / `heicFromLivp()` unpack `.livp` archives (the ZIP Apple uses for a Live Photo's still + video) in memory — structural verdict, streaming extraction caps, and the MOV's `contentIdentifier` for pairing files that AirDrop/email re-exported under new names.
 - **Target-Size Encoding**: `maxBytes` searches encoder quality within a bounded budget so output fits an upload cap; lossy formats only, best-effort when the budget is unreachable.
 
 ---
@@ -46,7 +47,7 @@ The HEIC-on-the-web space was paved by the libraries below. This table exists to
 
 | Library | Bundled libheif (last npm release) | First-decode payload | CSP-safe without `unsafe-eval` | Web Worker helpers | Node.js | TypeScript types | Runtime dependencies |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `@keeratita/heic-converter` | 1.23.7 (+ libde265 1.1.3), own pinned build — current as of 2026-12 | ≈ 246 KB gz (8.9 KB eager JS + 3.2 KB glue chunk + 233.9 KB wasm) | Yes — no `eval()`/`new Function()` generated | Yes — `convertHeicInWorker`, `convertManyInWorker` | Yes — raw RGBA decode via `LibheifDecoder` | Yes — ships `.d.ts` typings | Zero |
+| `@keeratita/heic-converter` | 1.23.7 (+ libde265 1.1.3), own pinned build — current as of 2026-12 | ≈ 246 KB gz (10.9 KB eager JS + 3.2 KB glue chunk + 232.2 KB wasm) | Yes — no `eval()`/`new Function()` generated | Yes — `convertHeicInWorker`, `convertManyInWorker` | Yes — raw RGBA decode via `LibheifDecoder` | Yes — ships `.d.ts` typings | Zero |
 | `heic2any` | ~1.17 (last release: March 2023) | ~600 KB wasm class bundle (order of magnitude) | CSP issues reported | None built in | — | — | — |
 | `heic-to` | 1.22.2 (last release: October 2026) | ~647 KB brotli (gzip not measured) | CSP issues reported | None built in | — | — | — |
 | `heic-convert` | libheif-js-based (last release: November 2023) | Not measured — rides on libheif-js | Not evaluated | — | Yes — Node-focused | Requested (#13) | — |
@@ -190,6 +191,9 @@ const jpegBlob = await convertHeic(heicBlob, {
 | `worker-*.mjs` / `worker-*.js` | `convertHeicInWorker` / `convertManyInWorker` |
 | `exif-*.mjs` / `exif-*.js` | `preserveExif: true` / `'safe'` or `exif` |
 | `native-*.mjs` / `native-*.js` | `nativeDecode: true` / `'auto'` |
+| `inspect-walker-*.mjs` / `inspect-walker-*.js` | `getHeicInfo` |
+| `livp-walker-*.mjs` / `livp-walker-*.js` | `isLivp` / `heicFromLivp` |
+| `encode-budget-*.mjs` / `encode-budget-*.js` | `maxBytes` |
 
 - Chunk names are **content-hashed and hard-referenced by the entry**, so a partial upload — or a `dist/` mixed across releases — 404s instead of degrading quietly. Deploy the whole directory per release.
 - Serve chunks as `text/javascript`. A wrong MIME type surfaces as `worker_load_failed` from the worker APIs, and as `preserveExif` silently dropping metadata (it warns once).
@@ -216,7 +220,7 @@ Fetching a `.gz`/`.br` variant URL directly will not work — see the compressio
 
 #### Reducing the download size
 
-The WASM binary (~623 KB, ~231 KB gzipped) dominates the payload; everything else is small and lazy. The Emscripten glue is a separate chunk fetched only on the first decode, and the Web Worker implementation, the EXIF injectors/editors, the opt-in native-decode strategy, the container inspector (`getHeicInfo`), and the `maxBytes` budget search are separate chunks fetched only when you first call `convertHeicInWorker`/`convertManyInWorker`, pass `preserveExif: true` / `'safe'` / `exif` / `nativeDecode: true` or `'auto'` / `maxBytes`, or call `getHeicInfo`. `isHeic()` needs no chunk at all. What every consumer pays for up front is a few kilobytes of gzipped JavaScript — `test/unit/bundle.test.ts` fails the build if one of those boundaries moves or the eager budget grows, so the numbers live in the tests rather than here.
+The WASM binary (~623 KB, ~231 KB gzipped) dominates the payload; everything else is small and lazy. The Emscripten glue is a separate chunk fetched only on the first decode, and the Web Worker implementation, the EXIF injectors/editors, the opt-in native-decode strategy, the container inspector (`getHeicInfo`), the Live Photo walker (`isLivp`/`heicFromLivp`), and the `maxBytes` budget search are separate chunks fetched only when you first call `convertHeicInWorker`/`convertManyInWorker`, pass `preserveExif: true` / `'safe'` / `exif` / `nativeDecode: true` or `'auto'` / `maxBytes`, call `getHeicInfo`, or call `isLivp`/`heicFromLivp`. `isHeic()` needs no chunk at all. What every consumer pays for up front is a few kilobytes of gzipped JavaScript — `test/unit/bundle.test.ts` fails the build if one of those boundaries moves or the eager budget grows, so the numbers live in the tests rather than here.
 
 On HEIC-capable hosts (Safari/iOS, Edge, Windows) `nativeDecode: true` skips the WASM binary entirely — the platform decodes. Pages that instantiate decoders repeatedly (or re-instantiate after `free()`) can instead compile the WASM once and share it via `moduleOverrides.instantiateWasm` — see the recipe in [API.md](API.md#libheifdecoderoptions).
 
@@ -607,6 +611,33 @@ const edited = await convertHeic(heicFile, {
 > [!NOTE]
 > Deliberate limits: the orientation tag (274) is excluded because the pipeline normalizes it to `1` for upright output; vendor **MakerNote** fields (vendor serial numbers, AF data) are proprietary and out of scope; `strip` covers the standard EXIF GPS block and identifier tags only — not XMP/IPTC or other metadata containers. Metadata edits ride the existing lazy `exif-*.mjs` chunk; if that chunk cannot be loaded, the conversion proceeds with the unedited block and logs one warning. Every option applies identically in `convertMany` and the worker APIs.
 
+### 16. Live Photos (`.livp`)
+
+A `.livp` is the ZIP archive Apple uses for a Live Photo — the still image plus the short video. Two helpers unpack it, in memory only (no filesystem, no zip-slip surface):
+
+```typescript
+import { isLivp, heicFromLivp, isHeic, convertHeic } from '@keeratita/heic-converter';
+
+// Structural verdict: does the input parse as a ZIP listing a .heic/.heif
+// entry? Never throws for content — a malformed archive is simply false.
+if (await isLivp(file)) {
+  const { heic, mov, contentIdentifier } = await heicFromLivp(file);
+  // Entry names are not a content guarantee — validate the still:
+  if (await isHeic(heic)) {
+    const jpeg = await convertHeic(heic, { to: 'jpeg', preserveExif: 'safe' });
+  }
+  // `mov` is the video (null when the archive carries none); `contentIdentifier`
+  // pairs a still with its video across AirDrop/email re-exports that rename
+  // the files.
+}
+```
+
+`isLivp` is name-based over a **validated** central directory — it does not decode entry content, so a ZIP with a `.heic` entry name returns `true` even if those bytes are not HEIC; validate with `isHeic` on the extracted still. `heicFromLivp` rejects with `invalid_livp` for malformed/unreadable/oversized archives (ZIP64, encrypted, and multi-disk archives are out of scope), for an archive without a still, and for unsupported compression methods; the first `.heic`/`.heif` entry in central-directory order wins, and the first `.mov`/`.mp4` for `mov`.
+
+Extraction is hostile-input hardened: deflate entries stream through `DecompressionStream('deflate-raw')` under a counting reader that cancels at the per-entry cap (256 MiB; declared sizes are capped up front too, so a lying size cannot blow memory), with a 512 MiB total-payload ceiling and a 64-entry cap. Stored entries are sliced directly. When `DecompressionStream('deflate-raw')` is unavailable in the realm, unpacking a deflate entry rejects with `unsupported_environment` — stored-only archives still work there. A failed fetch of the lazy `livp-walker-*.mjs` chunk rejects both helpers with `livp_load_failed`.
+
+`contentIdentifier` is read only from the MOV's QuickTime metadata key `com.apple.quicktime.content.identifier` (the `meta`/`keys`/`ilst` layout) — the still-image MakerNote identifier is deliberately not read, vendor MakerNotes being out of scope. It is absent when the MOV lacks the key, its metadata is malformed, or no MOV was extracted; malformed MOV metadata never fails the extraction.
+
 ---
 
 ## Content Security Policy (CSP)
@@ -741,11 +772,13 @@ All errors thrown by this library are `HeicConverterError` instances (`extends E
 | `invalid_crop` | all conversion APIs | `crop` with non-integer/non-positive dimensions, negative offsets, or a rectangle beyond the image's display size |
 | `invalid_concurrency` | all conversion APIs | `concurrency` (batch) or `maxConcurrentWorkers` (worker APIs) is not an integer between 1 and 64 |
 | `invalid_max_bytes` | all conversion APIs | `maxBytes` is not a positive safe integer |
+| `invalid_livp` | `heicFromLivp` | The `.livp` is malformed/unreadable/oversized: no end-of-central-directory record, ZIP64/encrypted/multi-disk archive, entry-count or payload caps breached, bad local header, encrypted entry, unsupported compression method, or no `.heic`/`.heif` entry |
 | `max_bytes_load_failed` | all conversion APIs with `maxBytes` | The lazily imported encode-budget chunk (`dist/encode-budget-*.mjs`) could not be fetched — deploy every file in `dist/` together, or omit `maxBytes`; inspect `error.cause` |
 | `decoder_init_failed` | all APIs (conversion + raw decode) | WASM module could not be loaded (missing asset, CSP block) |
 | `decode_failed` | all APIs (conversion + raw decode) | Invalid/corrupt HEIC bytes; on `decodeHeicAll`, also an unparseable container, a per-image failure (the message names the position), or an over-budget collection |
 | `inspect_load_failed` | `getHeicInfo` | The lazily imported container-inspection chunk (`dist/inspect-walker-*.mjs`) could not be fetched — deploy every file in `dist/` together; `isHeic()` needs no chunk |
-| `unsupported_environment` | `convertHeic`, `convertMany` | No canvas APIs (e.g. Node.js); the worker APIs fail with `worker_unsupported` there instead. Decode raw RGBA via `LibheifDecoder` |
+| `livp_load_failed` | `isLivp`, `heicFromLivp` | The lazily imported Live Photo walker chunk (`dist/livp-walker-*.mjs`) could not be fetched — deploy every file in `dist/` together, inspect `error.cause` |
+| `unsupported_environment` | `convertHeic`, `convertMany`, `heicFromLivp` | No canvas APIs (e.g. Node.js); the worker APIs fail with `worker_unsupported` there instead. Decode raw RGBA via `LibheifDecoder`. `heicFromLivp` additionally raises it for a deflate entry when `DecompressionStream('deflate-raw')` is unavailable (stored-only archives still work) |
 | `render_encode_failed` | `convertHeic`, `convertMany` | Canvas render/encode failure (bad dimensions, `toBlob` returned null) |
 | `format_unsupported` | `convertHeic`, `convertMany` | The canvas cannot encode the requested format (e.g. `avif` on Safari) |
 | `aborted` | all APIs (conversion + raw decode) | The `AbortSignal` was aborted before the work completed |

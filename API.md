@@ -13,6 +13,8 @@ For installation, bundler/CDN setup, CSP headers, and task-oriented walkthroughs
   - [`freeSharedDecoder`](#freeshareddecoder)
   - [`isHeic`](#isheicinput)
   - [`getHeicInfo`](#getheicinfoinput)
+  - [`isLivp`](#islivpinput)
+  - [`heicFromLivp`](#heicfromlivpinput)
   - [`decodeHeic`](#decodeheicinput-options)
   - [`decodeHeicAll`](#decodeheicallinput-options)
 - [Shared options](#shared-options)
@@ -37,6 +39,8 @@ import {
   freeSharedDecoder,
   isHeic,
   getHeicInfo,
+  isLivp,
+  heicFromLivp,
   decodeHeic,
   decodeHeicAll,
   LibheifDecoder,
@@ -60,6 +64,7 @@ import {
   type IHeicDecoder,
   type ImageFormat,
   type LibheifDecoderOptions,
+  type LivePhotoParts,
   type OutputShape,
   type ResizeOptions,
   type WorkerBatchOptions,
@@ -78,6 +83,8 @@ import {
 | Function | [`freeSharedDecoder`](#freeshareddecoder) | API-compatibility no-op |
 | Function | [`isHeic`](#isheicinput) | Magic-byte HEIC detection via the `ftyp` brand scan |
 | Function | [`getHeicInfo`](#getheicinfoinput) | Container peek: dimensions, orientation, brand, Exif metadata summary — no WASM decoder |
+| Function | [`isLivp`](#islivpinput) | Structural `.livp` verdict — ZIP central-directory sniff, never throws for content |
+| Function | [`heicFromLivp`](#heicfromlivpinput) | Unpack a `.livp` into still + video + ContentIdentifier, in memory |
 | Function | [`decodeHeic`](#decodeheicinput-options) | Decode to raw RGBA pixels — no encode stage |
 | Function | [`decodeHeicAll`](#decodeheicallinput-options) | Decode every top-level image of a container — multi-image raw decode |
 | Class | [`LibheifDecoder`](#libheifdecoder) | Default WASM decoder (`libheif` + `libde265`) |
@@ -87,6 +94,7 @@ import {
 | Type | [`HeicInput`](#heicinput) | Accepted input forms |
 | Type | [`HeicInfo`](#heicinfo) | Shape [`getHeicInfo`](#getheicinfoinput) resolves to |
 | Type | [`HeicExifSummary`](#heicexifsummary) | Shooting-metadata summary reported by [`HeicInfo.exif`](#heicinfo) |
+| Type | [`LivePhotoParts`](#livephotoparts) | Shape [`heicFromLivp`](#heicfromlivpinput) resolves to |
 | Type | [`ImageFormat`](#imageformat) | Output format union |
 | Type | [`OutputShape`](#outputshape) / [`ConvertResult`](#convertresult) | Result representation and its mapped type |
 | Type | [`ConvertOptions`](#convertoptions) / [`ConvertManyOptions`](#convertmanyoptions) | Option bags for the two in-process APIs |
@@ -303,6 +311,55 @@ Resolves a [`HeicInfo`](#heicinfo): the coded dimensions, the EXIF orientation u
 const info = await getHeicInfo(file); // null for a malformed header
 if (info === null) {
   // HEIC-branded but unreadable — treat as unusable
+}
+```
+
+### `isLivp(input)`
+
+Structural verdict for Apple Live Photo archives:
+
+```ts
+function isLivp(input: HeicInput): Promise<boolean>;
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `input` | [`HeicInput`](#heicinput) | The file to inspect — the same accepted forms as `convertHeic` |
+
+Resolves `true` when `input` parses as a ZIP whose central directory lists at least one `.heic`/`.heif` entry. The check is **name-based over a validated central directory** — it does not decode entry content, so a ZIP with a `.heic` entry name returns `true` even if that entry's bytes are not HEIC; validate content with `isHeic((await heicFromLivp(input)).heic)`.
+
+Never throws for content or malformed archives — those are simply `false` (a truncated file, a garbage buffer, and a ZIP64/encrypted/multi-disk archive that is out of scope all report `false` rather than being misread). Throws `invalid_input` only for an unsupported input TYPE (the [`isHeic`](#isheicinput) pattern), and `livp_load_failed` when the lazy `dist/livp-walker-*.mjs` chunk cannot be fetched.
+
+### `heicFromLivp(input)`
+
+Unpacks a `.livp` into its parts:
+
+```ts
+function heicFromLivp(input: HeicInput): Promise<LivePhotoParts>;
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `input` | [`HeicInput`](#heicinput) | The `.livp` archive — the same accepted forms as `convertHeic` |
+
+Resolves [`LivePhotoParts`](#livephotoparts): the first `.heic`/`.heif` entry in central-directory order is the still (required), the first `.mov`/`.mp4` entry is the video (`null` when absent), and `contentIdentifier` is read from the MOV's QuickTime metadata key `com.apple.quicktime.content.identifier` (absent when the MOV lacks the key, its metadata is malformed, or no MOV was extracted — malformed MOV metadata never fails the extraction). In-memory only — no filesystem, no zip-slip surface.
+
+Rejections:
+
+- `invalid_input` — unsupported input type (shared resolver).
+- `invalid_livp` — malformed/unreadable/oversized archive: no end-of-central-directory record, ZIP64/encrypted/multi-disk (out of scope), entry-count cap (64) breached, per-entry or total payload caps breached (256 MiB / 512 MiB — deflate extraction streams under a counting reader that cancels at the cap, so a lying declared size cannot blow memory), bad local header, encrypted entry, unsupported compression method, or no `.heic`/`.heif` entry.
+- `unsupported_environment` — a deflate entry must be unpacked but `DecompressionStream('deflate-raw')` is absent or refuses the format; stored-only archives work everywhere.
+- `livp_load_failed` — the lazy `dist/livp-walker-*.mjs` chunk could not be fetched.
+
+```ts
+import { isLivp, heicFromLivp, isHeic, convertHeic } from '@keeratita/heic-converter';
+
+if (await isLivp(file)) {
+  const { heic, mov, contentIdentifier } = await heicFromLivp(file);
+  if (await isHeic(heic)) {
+    // Entry names are not a content guarantee — the still validates here.
+    const jpeg = await convertHeic(heic, { to: 'jpeg', preserveExif: 'safe' });
+  }
 }
 ```
 
@@ -535,6 +592,24 @@ interface HeicExifSummary {
 | `hasGps` | `true` when IFD0 carries a GPSInfo pointer (34853) that is non-zero, ≥ 8, in bounds, and points at a readable IFD table. `false` when the tag is absent **or the pointer was zeroed by a GPS strip** — a `preserveExif: 'safe'` / `strip: ['gps']` conversion output peeks `hasGps: false` |
 
 Every field except `hasGps` is optional: an absent tag, an unreadable value, a wrong TIFF type, or a zero-denominator RATIONAL simply omits it; first matching tag wins among duplicates. The summary is fail-safe — an unparsable TIFF withholds `HeicInfo.exif` entirely rather than throwing.
+
+### `LivePhotoParts`
+
+The shape [`heicFromLivp`](#heicfromlivpinput) resolves to — the unpacked contents of a `.livp` archive:
+
+```ts
+interface LivePhotoParts {
+  heic: Uint8Array;
+  mov: Uint8Array | null;
+  contentIdentifier?: string;
+}
+```
+
+| Field | Notes |
+| --- | --- |
+| `heic` | The still image: the first `.heic`/`.heif` entry in central-directory order. Required — an archive without one rejects with `invalid_livp`. Entry names are not a content guarantee: validate with [`isHeic`](#isheicinput) (or decode) before use |
+| `mov` | The video: the first `.mov`/`.mp4` entry in central-directory order, or `null` when the archive carries none |
+| `contentIdentifier` | Apple ContentIdentifier, read ONLY from the `.mov`'s QuickTime metadata key `com.apple.quicktime.content.identifier` — the still-image MakerNote identifier is deliberately not read (vendor MakerNote parsing is out of scope). Absent when the MOV lacks the key, its metadata is malformed, or no MOV was extracted. Pairs a still with its video across AirDrop/email re-exports that rename the files |
 
 ### `ImageFormat`
 
@@ -874,8 +949,9 @@ Every failure the library raises is a `HeicConverterError` (`name` = `'HeicConve
 ```ts
 type HeicConverterErrorCode =
   | 'invalid_input' | 'invalid_quality' | 'invalid_resize' | 'invalid_format'
-  | 'invalid_crop' | 'invalid_concurrency' | 'invalid_max_bytes' | 'max_bytes_load_failed'
-  | 'decoder_init_failed' | 'decode_failed' | 'inspect_load_failed'
+  | 'invalid_crop' | 'invalid_concurrency' | 'invalid_max_bytes' | 'invalid_livp'
+  | 'max_bytes_load_failed'
+  | 'decoder_init_failed' | 'decode_failed' | 'inspect_load_failed' | 'livp_load_failed'
   | 'progress_callback_failed' | 'render_encode_failed' | 'unsupported_environment'
   | 'format_unsupported' | 'aborted' | 'worker_unsupported' | 'worker_load_failed'
   | 'worker_create_failed' | 'worker_post_failed' | 'worker_failed' | 'worker_timeout'
@@ -891,11 +967,13 @@ type HeicConverterErrorCode =
 | `invalid_crop` | all conversion APIs | `crop` with non-integer/non-positive dimensions, negative offsets, or a rectangle beyond the image's display size |
 | `invalid_concurrency` | all conversion APIs | `concurrency` (batch) or `maxConcurrentWorkers` (worker APIs) is not an integer between 1 and 64 |
 | `invalid_max_bytes` | all conversion APIs | `maxBytes` is not a positive safe integer |
+| `invalid_livp` | `heicFromLivp` | The `.livp` is malformed/unreadable/oversized: no end-of-central-directory record, ZIP64/encrypted/multi-disk archive, entry-count or payload caps breached, bad local header, encrypted entry, unsupported compression method, or no `.heic`/`.heif` entry |
 | `max_bytes_load_failed` | all conversion APIs with `maxBytes` | The lazily imported encode-budget chunk (`dist/encode-budget-*.mjs`) could not be fetched — deploy every file in `dist/` together, or omit `maxBytes`; inspect `error.cause` |
 | `decoder_init_failed` | all APIs (conversion + raw decode) | WASM module could not be loaded (missing asset, CSP block) |
 | `decode_failed` | all APIs (conversion + raw decode) | Invalid/corrupt HEIC bytes, or a fault inside the WASM module; on `decodeHeicAll`, also an unparseable container, a per-image failure (the message names the position), or an over-budget collection |
 | `inspect_load_failed` | `getHeicInfo` | The lazily imported container-inspection chunk (`dist/inspect-walker-*.mjs`) could not be fetched — deploy every file in `dist/` together, inspect `error.cause`; `isHeic()` needs no chunk |
-| `unsupported_environment` | `convertHeic`, `convertMany` | No canvas APIs (e.g. Node.js); the worker APIs reject with `worker_unsupported` there instead. Decode raw RGBA via `LibheifDecoder` |
+| `livp_load_failed` | `isLivp`, `heicFromLivp` | The lazily imported Live Photo walker chunk (`dist/livp-walker-*.mjs`) could not be fetched — deploy every file in `dist/` together, inspect `error.cause` |
+| `unsupported_environment` | `convertHeic`, `convertMany`, `heicFromLivp` | No canvas APIs (e.g. Node.js); the worker APIs reject with `worker_unsupported` there instead. Decode raw RGBA via `LibheifDecoder`. `heicFromLivp` additionally raises it for a deflate entry when `DecompressionStream('deflate-raw')` is unavailable (stored-only archives still work) |
 | `render_encode_failed` | `convertHeic`, `convertMany` | Canvas render/encode failure (bad dimensions, `toBlob` returned null) |
 | `format_unsupported` | `convertHeic`, `convertMany` | The canvas cannot encode the requested format (e.g. `avif` on Safari) |
 | `aborted` | all APIs (conversion + raw decode) | The `AbortSignal` was aborted before the work completed |
