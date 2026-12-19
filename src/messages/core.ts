@@ -118,6 +118,8 @@ export const Messages = {
     `HEIC decoding failed (no result returned; input: ${bytes} bytes — is the file truncated or empty?)`,
   DecodeFailedWithDetail: (detail: string, bytes: number): string =>
     `HEIC decoding failed: ${detail} (input: ${bytes} bytes)`,
+  DecodeCountFailed: (bytes: number): string =>
+    `Failed to enumerate the images in the HEIC data (${bytes} bytes — is the container truncated or malformed?)`,
   DecodeFaulted: (bytes: number): string =>
     `Decoder faulted on a ${bytes}-byte image (out of memory, or a corrupted WebAssembly instance); retry — a faulted pooled decoder is discarded, not reused`,
   ProgressCallbackThrew: (message: string): string =>

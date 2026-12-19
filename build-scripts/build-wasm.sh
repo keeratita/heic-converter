@@ -202,7 +202,8 @@ echo 'Compiling WebAssembly wrapper...'
 # are contained by the EM_JS trampoline in main.cpp, never by unwinding through
 # libheif.
 # EXPORTED_FUNCTIONS/EXPORTED_RUNTIME_METHODS: the pointer protocol in
-# src/wasm/wrapper.ts (_malloc upload, _heic_decode, DecodeResult header read,
+# src/wasm/wrapper.ts (_malloc upload, _heic_decode, _heic_image_count +
+# _heic_decode_at for the multi-image surface, DecodeResult header read,
 # _heic_result_free release).
 # em++, not emcc: emscripten >=4 links no C++ runtime under the C driver
 # (undefined operator new/delete, __resumeException).
@@ -219,7 +220,7 @@ em++ ${WRAPPER_SRC} \\
     -s MODULARIZE=1 \\
     -s ENVIRONMENT=\"web,worker,node\" \\
     -s EXPORT_NAME=\"createHeicDecoderModule\" \\
-    -s EXPORTED_FUNCTIONS=_malloc,_free,_heic_decode,_heic_result_free \\
+    -s EXPORTED_FUNCTIONS=_malloc,_free,_heic_decode,_heic_image_count,_heic_decode_at,_heic_result_free \\
     -s EXPORTED_RUNTIME_METHODS=HEAPU8 \\
     -s MALLOC=emmalloc \\
     -s FILESYSTEM=0 \\

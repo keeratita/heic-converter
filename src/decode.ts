@@ -4,7 +4,7 @@ import { HeicConverterError } from './errors';
 import { resolveInputBytes } from './input';
 import { progressGateFor } from './progress';
 import { throwIfAborted, validateDecodeOptions } from './validate';
-import type { DecodeOptions, DecodedImage, HeicInput, IHeicDecoder } from './types';
+import type { DecodeAllOptions, DecodeOptions, DecodedImage, HeicInput, IHeicDecoder } from './types';
 
 /**
  * Decodes HEIC image data to raw RGBA pixels — the {@link IHeicDecoder.decode}
@@ -90,6 +90,76 @@ export async function decodeHeic(
       } catch {
         // Best-effort cleanup; there is nothing actionable if free() fails.
       }
+    }
+  }
+}
+
+/**
+ * Decodes every top-level image of a HEIC container to raw RGBA pixels —
+ * the multi-image counterpart of {@link decodeHeic} for burst-shaped
+ * containers (HEIC collections, image sequences saved as multiple items).
+ * Thumbnails, grid tiles, and aux sources are excluded (libheif's top-level
+ * enumeration — the same semantics `getHeicInfo`'s `imageCount` reports),
+ * and the primary item comes first: `images[0]` is always what
+ * {@link decodeHeic} returns for the same file.
+ *
+ * Per-image semantics are exactly {@link decodeHeic}'s: stored pixels,
+ * orientation reported not applied, the raw EXIF block carried when the
+ * image carries one. Each image is decoded to an owned copy and released
+ * before the next begins, so peak memory is one image's worth.
+ *
+ * libheif-only, like {@link decodeHeic} — no decoder injection: the public
+ * `IHeicDecoder` contract is single-image, so the multi-image surface lives
+ * on the bundled decoder.
+ *
+ * @param input HEIC image as a Blob (incl. File), ArrayBuffer, or ArrayBufferView
+ *   (typed array or DataView).
+ * @param options Multi-image decode options (see {@link DecodeAllOptions}).
+ * @returns One {@link DecodedImage} per top-level image, primary first, in
+ *   container order. A container that parses but holds no top-level images
+ *   resolves to an empty array.
+ * @throws HeicConverterError with a machine-readable `code`:
+ *   `invalid_input` (unsupported input type or option value),
+ *   `decoder_init_failed` (WASM module could not load), `decode_failed`
+ *   (invalid/corrupt HEIC, or a container that cannot be parsed),
+ *   `aborted` (`options.signal` aborted), or `progress_callback_failed`.
+ */
+export async function decodeHeicAll(
+  input: HeicInput,
+  options?: DecodeAllOptions
+): Promise<DecodedImage[]> {
+  validateDecodeOptions(options);
+  const signal = options?.signal;
+  throwIfAborted(signal);
+
+  const buffer = await resolveInputBytes(input);
+  throwIfAborted(signal);
+
+  const decoder = new LibheifDecoder();
+  const progress = progressGateFor(options?.onProgress);
+
+  try {
+    try {
+      await decoder.initialize();
+    } catch (error) {
+      throw new HeicConverterError(
+        'decoder_init_failed',
+        Messages.DecoderInitFailed(error instanceof Error ? error.message : String(error)),
+        { cause: error }
+      );
+    }
+    throwIfAborted(signal);
+    // decodeAll maps each image's 0-100 events into one global percentage;
+    // the gate withholds the final 100 until the whole loop succeeds.
+    const images = await decoder.decodeAll(buffer, progress ? progress.report : undefined);
+    throwIfAborted(signal);
+    progress?.complete();
+    return images;
+  } finally {
+    try {
+      decoder.free();
+    } catch {
+      // Best-effort cleanup; there is nothing actionable if free() fails.
     }
   }
 }

@@ -44,6 +44,17 @@ const mockState = vi.hoisted(() => {
     free: vi.fn(),
     heicDecode: vi.fn(),
     resultFree: vi.fn(),
+    // Multi-image surface: `count` is what `_heic_image_count` reports;
+    // `multi` holds the per-index outcomes `_heic_decode_at` serializes
+    // (null = unconfigured, mirroring the C++ out-of-range error for any
+    // index); `atProgress` fires per-image percentages before each result
+    // so the wrapper's band mapping is observable.
+    count: 1,
+    multi: null as Array<Success | string | null | undefined> | null,
+    atProgress: null as Array<number[]> | null,
+    imageCount: vi.fn(),
+    heicDecodeAt: vi.fn(),
+    defaultHeicDecodeAt: null as unknown as (ptr: number, len: number, index: number) => number, // real mock assigned below
     module: {} as Record<string, unknown>,
     reset: (): void => undefined,
     defaultHeicDecode: null as unknown as (ptr: number, len: number) => number, // real mock assigned below
@@ -95,17 +106,20 @@ const mockState = vi.hoisted(() => {
     return at;
   };
 
-  const defaultHeicDecode = (ptr: number, len: number): number => {
-    const bytes = state.heap.slice(ptr, ptr + len);
-    // Read the slot fresh on every fire: the wrapper nulls it mid-decode to
-    // stop the remaining events after a host throw.
-    const fire = (percent: number): void => {
-      const cb = state.module.__progressCb as ((p: number) => void) | null;
-      cb?.(percent);
-    };
-    const outcome = state.decode(bytes, fire) as Success | string | null | undefined;
+  // Read the slot fresh on every fire: the wrapper nulls it mid-decode to
+  // stop the remaining events after a host throw.
+  const fireProgress = (percent: number): void => {
+    const cb = state.module.__progressCb as ((p: number) => void) | null;
+    cb?.(percent);
+  };
+
+  // Serializes one outcome the way the C++ wrapper does: null => 0 (even the
+  // result alloc failed), string => a width-0 error header with the utf8
+  // detail, object => a success header with the plane/exif payloads in the
+  // fake heap. Shared by the single- and multi-image mocks.
+  const serializeOutcome = (outcome: Success | string | null | undefined): number => {
     if (outcome === null || outcome === undefined) {
-      return 0; // the C++ only returns null when even the result alloc fails
+      return 0;
     }
     if (typeof outcome === 'string') {
       const msg = new TextEncoder().encode(outcome);
@@ -158,12 +172,41 @@ const mockState = vi.hoisted(() => {
     return state.lastResultPtr;
   };
 
+  const defaultHeicDecode = (ptr: number, len: number): number => {
+    const bytes = state.heap.slice(ptr, ptr + len);
+    const outcome = state.decode(bytes, fireProgress) as Success | string | null | undefined;
+    return serializeOutcome(outcome);
+  };
+
+  const defaultImageCount = (): number => state.count;
+
+  const defaultHeicDecodeAt = (ptr: number, len: number, index: number): number => {
+    // The per-image percentages fire before the result, like the C++ hooks.
+    for (const percent of state.atProgress?.[index] ?? []) {
+      fireProgress(percent);
+    }
+    if (state.multi === null) {
+      return serializeOutcome(`Image index ${index} out of range (0 top-level images)`);
+    }
+    if (index < 0 || index >= state.multi.length) {
+      return serializeOutcome(
+        `Image index ${index} out of range (${state.multi.length} top-level images)`
+      );
+    }
+    return serializeOutcome(state.multi[index]);
+  };
+
   state.heicDecode = vi.fn(defaultHeicDecode);
   state.defaultHeicDecode = defaultHeicDecode;
+  state.imageCount = vi.fn(defaultImageCount);
+  state.heicDecodeAt = vi.fn(defaultHeicDecodeAt);
+  state.defaultHeicDecodeAt = defaultHeicDecodeAt;
   state.module = {
     _malloc: state.malloc,
     _free: state.free,
     _heic_decode: state.heicDecode,
+    _heic_image_count: state.imageCount,
+    _heic_decode_at: state.heicDecodeAt,
     _heic_result_free: state.resultFree,
     HEAPU8: state.heap,
     __progressCb: null,
@@ -172,6 +215,9 @@ const mockState = vi.hoisted(() => {
     state.heap = new Uint8Array(INITIAL_HEAP);
     state.cursor = RESERVE;
     state.lastResultPtr = 0;
+    state.count = 1;
+    state.multi = null;
+    state.atProgress = null;
     state.module.HEAPU8 = state.heap;
     state.module.__progressCb = null;
   };
@@ -198,6 +244,10 @@ describe('LibheifDecoder (mocked glue)', () => {
     mockState.state.free.mockReset();
     mockState.state.heicDecode.mockReset();
     mockState.state.heicDecode.mockImplementation(mockState.state.defaultHeicDecode);
+    mockState.state.imageCount.mockReset();
+    mockState.state.imageCount.mockImplementation(() => mockState.state.count);
+    mockState.state.heicDecodeAt.mockReset();
+    mockState.state.heicDecodeAt.mockImplementation(mockState.state.defaultHeicDecodeAt);
     mockState.state.resultFree.mockReset();
   });
 
@@ -696,6 +746,190 @@ describe('LibheifDecoder (mocked glue)', () => {
     });
   });
 
+  describe('decodeAll (multi-image surface)', () => {
+    const twoImages = (): void => {
+      mockState.state.count = 2;
+      mockState.state.multi = [
+        { width: 2, height: 1, data: new Uint8Array([10, 20, 30, 255, 40, 50, 60, 255]) },
+        { width: 1, height: 2, data: new Uint8Array([70, 80, 90, 255, 100, 110, 120, 255]) },
+      ];
+    };
+
+    it('decodes every top-level image in order, releasing each result', async () => {
+      twoImages();
+      const decoder = new LibheifDecoder();
+      const images = await decoder.decodeAll(new Uint8Array([1, 2, 3]));
+
+      expect(images).toHaveLength(2);
+      expect([images[0].width, images[0].height]).toEqual([2, 1]);
+      expect([images[1].width, images[1].height]).toEqual([1, 2]);
+      expect(Array.from(images[0].data).slice(0, 4)).toEqual([10, 20, 30, 255]);
+      expect(Array.from(images[1].data).slice(0, 4)).toEqual([70, 80, 90, 255]);
+      // One enumeration, one indexed decode per image, one result release
+      // per image, one input free at the end.
+      expect(mockState.state.imageCount).toHaveBeenCalledTimes(1);
+      expect(mockState.state.heicDecodeAt.mock.calls.map((call) => call[2])).toEqual([0, 1]);
+      expect(mockState.state.resultFree).toHaveBeenCalledTimes(2);
+      expect(mockState.state.free).toHaveBeenCalledTimes(1);
+    });
+
+    it('maps each image progress into the global [i, i+1)/count band', async () => {
+      twoImages();
+      mockState.state.atProgress = [
+        [0, 50, 100],
+        [0, 100],
+      ];
+      const seen: number[] = [];
+      const decoder = new LibheifDecoder();
+      await decoder.decodeAll(new Uint8Array([1]), (percent) => seen.push(percent));
+
+      // Image 0's 0/50/100 land at 0/25/50; image 1's 0/100 at 50/100.
+      expect(seen).toEqual([0, 25, 50, 50, 100]);
+    });
+
+    it('returns an empty array for a container with no top-level images', async () => {
+      mockState.state.count = 0;
+      const images = await new LibheifDecoder().decodeAll(new Uint8Array([1]));
+      expect(images).toEqual([]);
+      expect(mockState.state.heicDecodeAt).not.toHaveBeenCalled();
+    });
+
+    it('reports the enumeration failure as decode_failed without decoding', async () => {
+      mockState.state.count = -1;
+      const error = await new LibheifDecoder().decodeAll(new Uint8Array([1])).catch((e) => e);
+      expect(error.code).toBe('decode_failed');
+      expect(error.message).toContain('Failed to enumerate the images');
+      expect(mockState.state.heicDecodeAt).not.toHaveBeenCalled();
+    });
+
+    it('surfaces a per-image error result with its detail, releasing every acquired result', async () => {
+      mockState.state.count = 2;
+      mockState.state.multi = [
+        { width: 1, height: 1, data: new Uint8Array(4) },
+        'tile decode failed',
+      ];
+      const error = await new LibheifDecoder().decodeAll(new Uint8Array([1])).catch((e) => e);
+      expect(error.code).toBe('decode_failed');
+      expect(error.message).toContain('tile decode failed');
+      // Both acquired results are released exactly once — the erroring
+      // image's included (the release runs in a finally, per image).
+      expect(mockState.state.resultFree).toHaveBeenCalledTimes(2);
+    });
+
+    it('propagates an out-of-range index as a decode error, not a fault', async () => {
+      // count says 2 but only one result is configured: index 1 hits the
+      // C++ out-of-range error result.
+      mockState.state.count = 2;
+      mockState.state.multi = [{ width: 1, height: 1, data: new Uint8Array(4) }];
+      const decoder = new LibheifDecoder();
+      const error = await decoder.decodeAll(new Uint8Array([1])).catch((e) => e);
+      expect(error.code).toBe('decode_failed');
+      expect(error.message).toContain('out of range');
+      expect(isDecoderPoisoned(decoder)).toBe(false);
+    });
+
+    it('copies heap-backed input out before uploading (same guard as decode())', async () => {
+      twoImages();
+      const heapBacked = new Uint8Array(mockState.state.heap.buffer, 0, 3);
+      heapBacked.set([9, 8, 7]);
+
+      const images = await new LibheifDecoder().decodeAll(heapBacked);
+
+      expect(images).toHaveLength(2);
+      // The uploaded slot holds the copy's bytes (INPUT_SLOT is the malloc
+      // mock's fixed address), not a view aliased onto the live heap.
+      expect(Array.from(mockState.state.heap.slice(INPUT_SLOT, INPUT_SLOT + 3))).toEqual([9, 8, 7]);
+    });
+
+    it('contains a throwing host progress callback and reports it after the loop', async () => {
+      twoImages();
+      mockState.state.atProgress = [
+        [0, 50, 100],
+        [0, 100],
+      ];
+      const decoder = new LibheifDecoder();
+      const error = await decoder
+        .decodeAll(new Uint8Array([1]), () => {
+          throw new Error('host boom');
+        })
+        .catch((e) => e);
+
+      expect(error.code).toBe('progress_callback_failed');
+      expect(error.message).toContain('host boom');
+      // Both images still decoded — the slot was nulled after the first
+      // throw, so the remaining events stopped without escaping.
+      expect(mockState.state.heicDecodeAt).toHaveBeenCalledTimes(2);
+    });
+
+    it('faults the instance when a per-image decode traps', async () => {
+      twoImages();
+      mockState.state.heicDecodeAt.mockImplementation(() => {
+        throw new WebAssembly.RuntimeError('trap');
+      });
+      const decoder = new LibheifDecoder();
+      const error = await decoder.decodeAll(new Uint8Array([1])).catch((e) => e);
+      expect(error.code).toBe('decode_failed');
+      expect(error.message).toContain('faulted');
+      expect(isDecoderPoisoned(decoder)).toBe(true);
+    });
+
+    it('faults when _heic_decode_at returns a null result', async () => {
+      mockState.state.count = 1;
+      mockState.state.multi = [null];
+      const decoder = new LibheifDecoder();
+      const error = await decoder.decodeAll(new Uint8Array([1])).catch((e) => e);
+      expect(error.code).toBe('decode_failed');
+      expect(isDecoderPoisoned(decoder)).toBe(true);
+    });
+
+    it('reuses the loaded module across calls (the second skips initialize)', async () => {
+      twoImages();
+      const decoder = new LibheifDecoder();
+      const first = await decoder.decodeAll(new Uint8Array([1]));
+      const second = await decoder.decodeAll(new Uint8Array([2]));
+
+      expect(first).toHaveLength(2);
+      expect(second).toHaveLength(2);
+      // The glue factory fires once: the second call finds the live module.
+      expect(mockState.factory).toHaveBeenCalledTimes(1);
+    });
+
+    it('reports the allocation failure when _malloc returns 0', async () => {
+      twoImages();
+      mockState.state.malloc.mockReturnValue(0);
+      const error = await new LibheifDecoder().decodeAll(new Uint8Array([1])).catch((e) => e);
+      expect(error.code).toBe('decode_failed');
+      expect(error.message).toContain('Failed to allocate');
+      // The failed allocation never reached a free() call.
+      expect(mockState.state.free).not.toHaveBeenCalled();
+    });
+
+    it('rejects when freed while the module is loading', async () => {
+      // Same race as `decode()`: free() abandons the in-flight load, the
+      // resolution lands on a dropped module, and the call sees null.
+      let resolveFactory: ((module: unknown) => void) | undefined;
+      mockState.factory.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveFactory = resolve;
+          })
+      );
+
+      const decoder = new LibheifDecoder();
+      const decoding = decoder.decodeAll(new Uint8Array([1, 2, 3]));
+      const settled = decoding.catch((e) => e);
+      await new Promise((r) => setTimeout(r, 0)); // let the glue import reach the factory
+
+      decoder.free(); // abandons the in-flight load
+      resolveFactory!(mockState.state.module);
+
+      const error = await settled;
+      expect(error.code).toBe('decode_failed');
+      expect(error.message).toContain('Decoder was freed before decoding completed');
+      expect(mockState.state.heicDecodeAt).not.toHaveBeenCalled();
+    });
+  });
+
   describe('Module options', () => {
     it('should pass locateFile function to module factory', async () => {
       const customLocateFile = vi.fn((path: string) => `custom/${path}`);
@@ -832,7 +1066,8 @@ describe('LibheifDecoder (mocked glue)', () => {
         _malloc: mockState.state.malloc,
         _free: mockState.state.free,
         _heic_decode: mockState.state.heicDecode,
-        // `_heic_result_free` and `HEAPU8` are deliberately missing.
+        // `_heic_image_count`, `_heic_decode_at`, `_heic_result_free`, and
+        // `HEAPU8` are deliberately missing.
       });
 
       const decoder = new LibheifDecoder();
@@ -840,6 +1075,8 @@ describe('LibheifDecoder (mocked glue)', () => {
 
       expect(error).toBeInstanceOf(HeicConverterError);
       expect((error as HeicConverterError).code).toBe('decoder_init_failed');
+      expect((error as HeicConverterError).message).toContain('_heic_image_count');
+      expect((error as HeicConverterError).message).toContain('_heic_decode_at');
       expect((error as HeicConverterError).message).toContain('_heic_result_free');
       expect((error as HeicConverterError).message).toContain('HEAPU8');
     });

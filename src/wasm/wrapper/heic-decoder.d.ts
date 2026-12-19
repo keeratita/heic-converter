@@ -29,6 +29,21 @@ export interface HeicDecoderModule {
    */
   _heic_decode: (heapPtr: number, len: number) => number;
   /**
+   * Number of top-level images in the file at `heapPtr` (thumbnails, grid
+   * tiles, and aux sources excluded — libheif's semantics, the same ones the
+   * JS container walker mirrors). `-1` when the container cannot be parsed.
+   * Same input protocol as `_heic_decode`: the bytes must be on the heap and
+   * stay valid for the duration of this synchronous call.
+   */
+  _heic_image_count: (heapPtr: number, len: number) => number;
+  /**
+   * Decodes the image at `index` of the primary-first top-level order
+   * `_heic_image_count` counts. Same result protocol as `_heic_decode`
+   * (width 0 => error detail, post-call heap re-read); an out-of-range
+   * index is an error result, not a fault.
+   */
+  _heic_decode_at: (heapPtr: number, len: number, index: number) => number;
+  /**
    * Releases a DecodeResult from `_heic_decode` (image, context, exif/error
    * stores). Null-safe; call exactly once per non-zero pointer, after the
    * plane/exif copies are taken.

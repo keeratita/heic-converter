@@ -25,6 +25,7 @@ export type DecodeImpl = (
 export interface MockDecoderInstance {
   initialize: ReturnType<typeof vi.fn>;
   decode: ReturnType<typeof vi.fn>;
+  decodeAll: ReturnType<typeof vi.fn>;
   free: ReturnType<typeof vi.fn>;
 }
 
@@ -35,6 +36,9 @@ interface ConvertMockState {
   defaultDecodedImage: DecodedImage;
   decoderInstances: MockDecoderInstance[];
   decodeImpl: DecodeImpl | null;
+  decodeAllImpl:
+    | ((data: Uint8Array, onProgress?: (percent: number) => void) => Promise<DecodedImage[]>)
+    | null;
   initializeShouldThrow: boolean;
   initializeThrowValue: unknown;
 }
@@ -56,6 +60,7 @@ export const mockState: ConvertMockState = {
   },
   decoderInstances: [],
   decodeImpl: null,
+  decodeAllImpl: null,
   initializeShouldThrow: false,
   initializeThrowValue: null,
 };
@@ -79,6 +84,25 @@ export class MockLibheifDecoder {
       ...mockState.defaultDecodedImage,
       data: new Uint8ClampedArray(mockState.defaultDecodedImage.data),
     } satisfies DecodedImage;
+  });
+  // The multi-image surface: default resolves two copies of the default
+  // image; suites override via `mockState.decodeAllImpl` (abort/failure/
+  // progress scenarios).
+  decodeAll = vi.fn(async (data: Uint8Array, onProgress?: (percent: number) => void) => {
+    if (mockState.decodeAllImpl) {
+      return mockState.decodeAllImpl(data, onProgress);
+    }
+    onProgress?.(100);
+    return [
+      {
+        ...mockState.defaultDecodedImage,
+        data: new Uint8ClampedArray(mockState.defaultDecodedImage.data),
+      },
+      {
+        ...mockState.defaultDecodedImage,
+        data: new Uint8ClampedArray(mockState.defaultDecodedImage.data),
+      },
+    ] satisfies DecodedImage[];
   });
   free = vi.fn(() => undefined);
 
@@ -152,6 +176,10 @@ export function resetConvertMocks(overrides?: {
   // Typed as the real signature so a mock that drifts from it fails here.
   renderAndEncode?: (...args: Parameters<typeof renderAndEncode>) => Promise<Blob>;
   decodeImpl?: DecodeImpl;
+  decodeAllImpl?: (
+    data: Uint8Array,
+    onProgress?: (percent: number) => void
+  ) => Promise<DecodedImage[]>;
   decodedImage?: DecodedImage;
 }): void {
   mockState.renderAndEncodeMock.mockReset();
@@ -160,6 +188,7 @@ export function resetConvertMocks(overrides?: {
   mockState.assertEncodeCapabilityMock.mockReset();
   mockState.decoderInstances.length = 0;
   mockState.decodeImpl = overrides?.decodeImpl ?? null;
+  mockState.decodeAllImpl = overrides?.decodeAllImpl ?? null;
   mockState.initializeShouldThrow = false;
   mockState.initializeThrowValue = null;
   nativeMockState.refused = false;

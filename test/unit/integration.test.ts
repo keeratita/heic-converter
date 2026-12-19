@@ -13,13 +13,15 @@ const FIXTURE_PATH = path.resolve(__dirname, '../fixtures/example.heic');
 const ALPHA_FIXTURE_PATH = path.resolve(__dirname, '../fixtures/colors-with-alpha.heic');
 const ORIENTED_FIXTURE_PATH = path.resolve(__dirname, '../fixtures/exif-orientation-6.heic');
 const IROT_FIXTURE_PATH = path.resolve(__dirname, '../fixtures/irot-orientation-6.heic');
+const MULTI_IMAGE_FIXTURE_PATH = path.resolve(__dirname, '../fixtures/multi-image.heic');
 
 const hasWasm = fs.existsSync(WASM_PATH);
 const hasFixture =
   fs.existsSync(FIXTURE_PATH) &&
   fs.existsSync(ALPHA_FIXTURE_PATH) &&
   fs.existsSync(ORIENTED_FIXTURE_PATH) &&
-  fs.existsSync(IROT_FIXTURE_PATH);
+  fs.existsSync(IROT_FIXTURE_PATH) &&
+  fs.existsSync(MULTI_IMAGE_FIXTURE_PATH);
 const isCI = typeof process !== 'undefined' && !!process.env.CI;
 
 if (!hasWasm || !hasFixture) {
@@ -348,6 +350,54 @@ describe.skipIf((!hasWasm || !hasFixture) && !isCI)('Integration Tests - Real WA
       expect(decoded.orientation).toBe(6);
       expect(decoded.exif).toBeInstanceOf(Uint8Array);
       expect(decoded.exif!.length).toBeGreaterThan(6);
+    } finally {
+      decoder.free();
+    }
+  });
+
+  it('should decode every top-level image of the multi-image fixture via the real C ABI', async () => {
+    // The real container the multi-image exports were built for: two
+    // independent items. The primary comes first (byte-identical to the
+    // single-image decode's golden path) and the second image is genuinely
+    // different pixels — not a duplicate of the primary.
+    const bytes = new Uint8Array(fs.readFileSync(MULTI_IMAGE_FIXTURE_PATH));
+    const decoder = new LibheifDecoder({ wasmBinary });
+    try {
+      const images = await decoder.decodeAll(bytes);
+
+      expect(images).toHaveLength(2);
+      for (const image of images) {
+        expect([image.width, image.height]).toEqual([64, 64]);
+        expect(image.data.length).toBe(64 * 64 * 4);
+      }
+
+      const { createHash } = await import('crypto');
+      const sha = (d: Uint8ClampedArray): string =>
+        createHash('sha256')
+          .update(Buffer.from(d.buffer, d.byteOffset, d.length))
+          .digest('hex');
+
+      // The primary-first order matches the single-image API exactly.
+      const single = await decoder.decode(bytes);
+      expect(sha(images[0].data)).toBe(sha(single.data));
+      expect(sha(images[1].data)).not.toBe(sha(single.data));
+    } finally {
+      decoder.free();
+    }
+  });
+
+  it('should count the example fixture\'s two photos through decodeAll', async () => {
+    // getHeicInfo reports imageCount 2 for this fixture; the C ABI must
+    // agree — the enumeration semantics are libheif's top-level images,
+    // the same ones the JS walker mirrors.
+    const decoder = new LibheifDecoder({ wasmBinary });
+    try {
+      const images = await decoder.decodeAll(heicBytes);
+      expect(images).toHaveLength(2);
+      for (const image of images) {
+        expect(image.width).toBeGreaterThan(0);
+        expect(image.data.length).toBe(image.width * image.height * 4);
+      }
     } finally {
       decoder.free();
     }

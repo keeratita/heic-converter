@@ -14,6 +14,7 @@ For installation, bundler/CDN setup, CSP headers, and task-oriented walkthroughs
   - [`isHeic`](#isheicinput)
   - [`getHeicInfo`](#getheicinfoinput)
   - [`decodeHeic`](#decodeheicinput-options)
+  - [`decodeHeicAll`](#decodeheicallinput-options)
 - [Shared options](#shared-options)
 - [Types](#types)
 - [Decoders](#decoders)
@@ -37,6 +38,7 @@ import {
   isHeic,
   getHeicInfo,
   decodeHeic,
+  decodeHeicAll,
   LibheifDecoder,
   HeicConverterError,
   SUPPORTED_FORMATS,
@@ -48,6 +50,7 @@ import {
   type CropOptions,
   type DecodedImage,
   type DecodeOptions,
+  type DecodeAllOptions,
   type HeicConverterErrorCode,
   type HeicInfo,
   type HeicInput,
@@ -73,6 +76,7 @@ import {
 | Function | [`isHeic`](#isheicinput) | Magic-byte HEIC detection via the `ftyp` brand scan |
 | Function | [`getHeicInfo`](#getheicinfoinput) | Header-only peek: dimensions, orientation, brand — no WASM decoder |
 | Function | [`decodeHeic`](#decodeheicinput-options) | Decode to raw RGBA pixels — no encode stage |
+| Function | [`decodeHeicAll`](#decodeheicallinput-options) | Decode every top-level image of a container — multi-image raw decode |
 | Class | [`LibheifDecoder`](#libheifdecoder) | Default WASM decoder (`libheif` + `libde265`) |
 | Class | [`HeicConverterError`](#heicconvertererror) | The error type every failure is reported as |
 | Constant | [`SUPPORTED_FORMATS`](#supported_formats) | `readonly ImageFormat[]` accepted by `to` |
@@ -87,6 +91,7 @@ import {
 | Type | [`ConvertItemResult`](#convertitemresult) | Per-item outcome of a `continueOnError` batch |
 | Type | [`DecodedImage`](#decodedimage) / [`IHeicDecoder`](#iheicdecoder) | Raw decode result and the decoder contract |
 | Type | [`DecodeOptions`](#decodeoptions) | Option bag for [`decodeHeic`](#decodeheicinput-options) |
+| Type | [`DecodeAllOptions`](#decodealloptions) | Option bag for [`decodeHeicAll`](#decodeheicallinput-options) |
 | Type | [`LibheifDecoderOptions`](#libheifdecoderoptions) | `LibheifDecoder` constructor options |
 | Type | [`WorkerProgressMessage`](#workerprogressmessage) / [`WorkerResultMessage`](#workerresultmessage) | Worker script message protocol |
 | Type | [`HeicConverterErrorCode`](#heicconvertererrorcode) | Machine-readable error discriminator union |
@@ -327,6 +332,31 @@ const decoded = await decodeHeic(file);
 const imageData = new ImageData(decoded.data, decoded.width, decoded.height);
 ```
 
+### `decodeHeicAll(input, options?)`
+
+Decodes every top-level image of a HEIC container to raw RGBA pixels — the multi-image counterpart of [`decodeHeic`](#decodeheicinput-options) for burst-shaped containers (HEIC collections, image sequences saved as multiple items). Thumbnails, grid tiles, and aux sources are excluded (libheif's top-level enumeration — the same semantics [`getHeicInfo`](#getheicinfoinput)'s `imageCount` reports), and the primary item comes first: `images[0]` is always what [`decodeHeic`](#decodeheicinput-options) returns for the same file.
+
+```ts
+function decodeHeicAll(input: HeicInput, options?: DecodeAllOptions): Promise<DecodedImage[]>;
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `input` | [`HeicInput`](#heicinput) | The image to decode — the same accepted forms as `convertHeic` |
+| `options` | [`DecodeAllOptions`](#decodealloptions) | `onProgress`, `signal` — both optional |
+
+Per-image semantics are exactly [`decodeHeic`](#decodeheicinput-options)'s: stored pixels, orientation reported not applied, the raw EXIF block carried when the image carries one. Each image is decoded to an owned copy and released before the next begins, so peak memory is one image's worth. Progress is one monotonic 0–100 percentage across the container — each image's internal events are mapped into its `[i, i+1)/count` band.
+
+The entry point is **libheif-only** — there is no `decoder` injection: the public [`IHeicDecoder`](#iheicdecoder) contract is single-image, so the multi-image surface lives on the bundled decoder. A container that parses but holds no top-level images resolves to an empty array.
+
+Rejections carry the same [`HeicConverterError`](#heicconvertererror) codes as every entry point: `invalid_input`, `decoder_init_failed`, `decode_failed` (invalid/corrupt HEIC, or a container that cannot be parsed), `aborted`, and `progress_callback_failed`.
+
+```ts
+import { decodeHeicAll } from '@keeratita/heic-converter';
+
+const images = await decodeHeicAll(file); // primary first, then container order
+```
+
 ---
 
 ## Shared options
@@ -491,6 +521,10 @@ Same as `ConvertOptions` with `onProgress` replaced by the batch signature, plus
 ### `DecodeOptions`
 
 The option bag accepted by [`decodeHeic`](#decodeheicinput-options): `decoder` (an injected [`IHeicDecoder`](#iheicdecoder) — never freed by the library, caller-owned exactly as in `ConvertOptions`), `onProgress` (the same progress contract as `convertHeic`: clamped 0–100, 100% withheld until success, a throwing callback surfaces as `progress_callback_failed`), and `signal` (cooperative cancellation at stage boundaries; the synchronous WASM decode cannot be preempted mid-call). Deliberately minimal — `decodeHeic` produces pixels, not encoded images, so there is no format/quality/resize surface, and it is libheif-only in v1: the platform-native strategy stays an explicit opt-in on `convertHeic`.
+
+### `DecodeAllOptions`
+
+The option bag accepted by [`decodeHeicAll`](#decodeheicallinput-options): `onProgress` (one monotonic 0–100 percentage across the whole container — each image's internal events are mapped into its `[i, i+1)/count` band; otherwise the same contract as `convertHeic`: clamped, 100% withheld until success, a throwing callback surfaces as `progress_callback_failed`) and `signal` (cooperative cancellation — checked before the decode loop and after it completes; v1 does not preempt between images, each image's WASM decode being synchronous). Deliberately minimal, and with one structural difference from [`DecodeOptions`](#decodeoptions): no `decoder` injection — the multi-image surface belongs to `LibheifDecoder`, and the public [`IHeicDecoder`](#iheicdecoder) contract stays single-image.
 
 ### `WorkerConvertOptions`
 

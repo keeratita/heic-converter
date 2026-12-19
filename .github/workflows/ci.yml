@@ -75,7 +75,7 @@ jobs:
         test -f dist/index.mjs
         test -f dist/index.js
         for f in example.heic colors-no-alpha.heic colors-with-alpha.heic \
-                 exif-orientation-6.heic irot-orientation-6.heic; do
+                 exif-orientation-6.heic irot-orientation-6.heic multi-image.heic; do
           test -f "test/fixtures/$f" || { echo "missing test/fixtures/$f" >&2; exit 1; }
         done
 

@@ -19,14 +19,19 @@ const isBuilt = existsSync(`${DIST}/index.mjs`);
 // publicDir would silently delete every guard in this file.
 const isCI = !!process.env.CI;
 
-// 25_500 (from 24_500): decodeHeic's irreducible eager surface — the entry
-// point validates, resolves, gates progress, and orchestrates decoder
-// lifecycle on the main thread by contract, like every other entry point;
-// CJS lands at 25,017 B (ESM 23,370) with the usual interop amplification.
-// Raised per this test's own instruction for deliberate growth (the budget
-// message: "If the growth is deliberate, raise the budget and say why"),
-// mirroring the 0.7.0 move for maxBytes' surface. ~480 B headroom keeps the
-// tripwire sensitive (±30 B build jitter covered) for the next addition.
+// 27_500 (from 25_500): decodeHeicAll's irreducible eager surface — the
+// multi-image entry point validates, resolves, gates progress, and
+// orchestrates the owned-decoder lifecycle on the main thread by contract,
+// like every other entry point; measured 2026-12-19: CJS 27,204 B, ESM
+// 25,257 B (the CJS pass amplifies the new surface through interop
+// helpers). Raised per this test's own instruction for deliberate growth
+// (the second raise this cycle, after decodeHeic's — both entry points are
+// eager by contract; their optional machinery, not their orchestration, is
+// what gets lazy chunks). ~296 B headroom keeps the tripwire sensitive for
+// the next addition.
+// Earlier: 25_500 (from 24_500): decodeHeic's irreducible eager surface —
+// main-thread validation, input resolution, the shared progress gate, and
+// decoder-lifecycle orchestration; CJS landed at 25,017 B (ESM 23,370).
 // Earlier: 24_500 (from 23_500): maxBytes' eager surface — main-thread option
 // validation (it runs before any worker boot, by contract), its messages,
 // and the render-stage branch that fetches the lazy encode-budget chunk —
@@ -36,7 +41,7 @@ const isCI = !!process.env.CI;
 // Earlier history: 23_500 (from 23_000)
 // covered the native-chunk breadcrumb and fallback error-class
 // discrimination, which are entry-thread logic for the same reason.
-const EAGER_BUDGET_BYTES = 25_500;
+const EAGER_BUDGET_BYTES = 27_500;
 // A hoisted implementation leaves a re-export stub on the dynamic edge, so the
 // `import()` check alone passes.
 const DEFERRED_CHUNK_MIN_BYTES = 1_000;

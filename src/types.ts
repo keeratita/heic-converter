@@ -333,3 +333,29 @@ export interface DecodeOptions {
    */
   signal?: AbortSignal;
 }
+
+/**
+ * Options for `decodeHeicAll` — the multi-image raw-decode entry point.
+ * Deliberately minimal, like {@link DecodeOptions}, and with one structural
+ * difference: no `decoder` injection. The multi-image surface belongs to
+ * `LibheifDecoder` (the public `IHeicDecoder` contract stays single-image),
+ * so this entry point always runs the bundled WASM decoder.
+ */
+export interface DecodeAllOptions {
+  /**
+   * Progress callback; one monotonic 0–100 percentage across the whole
+   * container — each image's internal events (0–100 within image i) are
+   * mapped into its `[i, i+1)/count` band before reaching the callback.
+   * Otherwise the same contract as `ConvertOptions.onProgress`: clamped,
+   * the final 100% withheld until success, a throwing callback surfaced as
+   * `progress_callback_failed`.
+   */
+  onProgress?: (percent: number) => void;
+
+  /**
+   * Cooperative cancellation: checked before the decode loop and after it
+   * completes (v1 does not preempt between images — each image's WASM
+   * decode is synchronous). An aborted signal rejects with code `aborted`.
+   */
+  signal?: AbortSignal;
+}

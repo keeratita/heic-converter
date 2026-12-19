@@ -18,7 +18,7 @@ Designed specifically for environments with strict **Content Security Policy (CS
 - **EXIF-Orientation Aware**: Images stored rotated with an EXIF orientation flag come out upright, matching what viewers display. Opt out with `applyOrientation: false`.
 - **Metadata Preservation**: `preserveExif: true` keeps the source EXIF block in JPEG (APP1) and PNG (`eXIf`) output; raw-decode consumers get the block via `DecodedImage.exif`.
 - **Batch Conversion**: Convert many images at once with bounded concurrency via `convertMany` — with per-item results (`continueOnError`) and pooled decoders (`reuseDecoders`) for large batches.
-- **Raw Pixel Decoding**: `decodeHeic()` returns the `DecodedImage` (RGBA pixels, raw EXIF block, pending orientation) with no encode stage — one-shot lifecycle management for pipelines that want pixels rather than files (WebGL, custom encoders, Node-side toolchains).
+- **Raw Pixel Decoding**: `decodeHeic()` returns the `DecodedImage` (RGBA pixels, raw EXIF block, pending orientation) with no encode stage — one-shot lifecycle management for pipelines that want pixels rather than files (WebGL, custom encoders, Node-side toolchains). `decodeHeicAll()` returns every top-level image of a container (burst-shaped HEIC collections), primary first.
 - **Web Worker Helpers**: Offload single conversions (`convertHeicInWorker`) or whole batches (`convertManyInWorker`) to Web Workers to keep the UI thread responsive — live workers are reused across batch items, not booted per file.
 - **Native Decode Opt-in**: `nativeDecode: true` (or the probe-first `nativeDecode: 'auto'` — functionally identical today) decodes with the platform's HEIC stack (`createImageBitmap` on Safari/iOS, Edge, Windows) instead of the bundled WASM decoder, skipping its ~300 KB payload; hosts without native HEIC support fall back to libheif automatically.
 - **Output Shapes & Cancellation**: Return Blobs, base64 data URLs, or ArrayBuffers (`output`), and cancel in-flight work with an `AbortSignal` (`signal`) — worker conversions terminate immediately.
@@ -622,6 +622,16 @@ Decodes to raw RGBA pixels with no encode stage — the `DecodedImage` contract 
   - `onProgress`: `(percent: number) => void` (Same contract as `convertHeic`: clamped 0–100, `100` only on success)
   - `signal`: `AbortSignal` (Cancel at stage boundaries; fails with `aborted`. Default: none)
 - **Returns**: `Promise<DecodedImage>` — fails with `invalid_input`, `decoder_init_failed`, `decode_failed`, `aborted`, or `progress_callback_failed`
+
+### `decodeHeicAll(input, options?)`
+
+Decodes every top-level image of a HEIC container to raw RGBA pixels — the multi-image counterpart of `decodeHeic` for burst-shaped containers (HEIC collections, image sequences saved as multiple items). Thumbnails, grid tiles, and aux sources are excluded; the primary item comes first (`images[0]` is what `decodeHeic` returns for the same file). Per-image semantics are identical to `decodeHeic`: stored pixels, orientation reported not applied, raw EXIF block carried. Each image is released before the next begins — peak memory is one image's worth. libheif-only (no `decoder` injection: the `IHeicDecoder` contract is single-image). A container with no top-level images resolves to an empty array.
+
+- **`input`**: `Blob` (including `File`), `ArrayBuffer`, or any `ArrayBufferView`
+- **`options`**: (optional) `DecodeAllOptions`
+  - `onProgress`: `(percent: number) => void` (one monotonic 0–100 across the whole container — each image's events are mapped into its `[i, i+1)/count` band. Same contract as `convertHeic`: clamped, `100` only on success)
+  - `signal`: `AbortSignal` (checked before the decode loop and after it completes; v1 does not preempt between images. Fails with `aborted`. Default: none)
+- **Returns**: `Promise<DecodedImage[]>` — fails with `invalid_input`, `decoder_init_failed`, `decode_failed`, `aborted`, or `progress_callback_failed`
 
 ### `convertHeicInWorker(input, options)`
 

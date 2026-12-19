@@ -9,7 +9,7 @@ vi.mock('../../src/wasm', async () => {
   return { LibheifDecoder: MockLibheifDecoder };
 });
 
-import { decodeHeic } from '../../src/decode';
+import { decodeHeic, decodeHeicAll } from '../../src/decode';
 import type { DecodedImage } from '../../src/types';
 
 const makeInjectedDecoder = (
@@ -217,5 +217,139 @@ describe('decodeHeic', () => {
       height: 1,
       data: new Uint8ClampedArray([0, 0, 0, 255]),
     });
+  });
+});
+
+describe('decodeHeicAll', () => {
+  beforeEach(() => {
+    resetConvertMocks();
+  });
+
+  it('decodes every image with a fresh owned decoder and frees it', async () => {
+    const images = await decodeHeicAll(new Uint8Array([1, 2, 3]));
+
+    expect(images).toHaveLength(2); // the mock decoder's default pair
+    expect(mockState.decoderInstances).toHaveLength(1);
+    const [instance] = mockState.decoderInstances;
+    expect(instance.initialize).toHaveBeenCalledTimes(1);
+    expect(instance.decodeAll).toHaveBeenCalledTimes(1);
+    expect(instance.free).toHaveBeenCalledTimes(1);
+  });
+
+  it('passes the input bytes through unchanged', async () => {
+    const bytes = new Uint8Array([9, 8, 7]);
+    await decodeHeicAll(bytes);
+    expect(mockState.decoderInstances[0].decodeAll.mock.calls[0][0]).toBe(bytes);
+  });
+
+  it('wraps an initialize failure as decoder_init_failed and still frees', async () => {
+    mockState.initializeShouldThrow = true;
+
+    await expect(decodeHeicAll(new Uint8Array([1]))).rejects.toMatchObject({
+      code: 'decoder_init_failed',
+    });
+    expect(mockState.decoderInstances[0].free).toHaveBeenCalledTimes(1);
+  });
+
+  it('propagates a decodeAll failure and still frees the decoder', async () => {
+    const boom = new Error('multi boom');
+    resetConvertMocks({
+      decodeAllImpl: async () => {
+        throw boom;
+      },
+    });
+
+    await expect(decodeHeicAll(new Uint8Array([1]))).rejects.toBe(boom);
+    expect(mockState.decoderInstances[0].free).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects an unsupported input type as invalid_input', async () => {
+    await expect(decodeHeicAll(42 as unknown as Blob)).rejects.toMatchObject({
+      code: 'invalid_input',
+    });
+    expect(mockState.decoderInstances).toHaveLength(0);
+  });
+
+  it('rejects a structurally invalid signal as invalid_input', async () => {
+    await expect(
+      decodeHeicAll(new Uint8Array([1]), { signal: {} as AbortSignal })
+    ).rejects.toMatchObject({ code: 'invalid_input' });
+    expect(mockState.decoderInstances).toHaveLength(0);
+  });
+
+  it('rejects an already-aborted signal before reading the input', async () => {
+    const controller = new AbortController();
+    controller.abort();
+
+    await expect(
+      decodeHeicAll(new Uint8Array([1]), { signal: controller.signal })
+    ).rejects.toMatchObject({ code: 'aborted' });
+    expect(mockState.decoderInstances).toHaveLength(0);
+  });
+
+  it('rejects when the signal aborts during the multi-image decode', async () => {
+    const controller = new AbortController();
+    resetConvertMocks({
+      decodeAllImpl: async () => {
+        controller.abort();
+        return [{ width: 1, height: 1, data: new Uint8ClampedArray(4) }];
+      },
+    });
+
+    await expect(
+      decodeHeicAll(new Uint8Array([1]), { signal: controller.signal })
+    ).rejects.toMatchObject({ code: 'aborted' });
+    // Cancellation does not skip the owned-decoder cleanup.
+    expect(mockState.decoderInstances[0].free).toHaveBeenCalledTimes(1);
+  });
+
+  it('withholds 100% until the whole container succeeds', async () => {
+    const seen: number[] = [];
+    resetConvertMocks({
+      decodeAllImpl: async (_data, onProgress) => {
+        onProgress?.(50); // a live mid-container percentage
+        return [{ width: 1, height: 1, data: new Uint8ClampedArray(4) }];
+      },
+    });
+
+    await decodeHeicAll(new Uint8Array([1]), { onProgress: (p) => seen.push(p) });
+
+    expect(seen).toEqual([50, 100]);
+  });
+
+  it('surfaces a throwing progress callback as progress_callback_failed', async () => {
+    resetConvertMocks({
+      decodeAllImpl: async (_data, onProgress) => {
+        onProgress?.(50); // the gate records the host throw; the loop continues
+        return [{ width: 1, height: 1, data: new Uint8ClampedArray(4) }];
+      },
+    });
+
+    const error = await decodeHeicAll(new Uint8Array([1]), {
+      onProgress: () => {
+        throw new Error('host boom');
+      },
+    }).catch((e: unknown) => e);
+
+    expect((error as { code: string }).code).toBe('progress_callback_failed');
+    expect(mockState.decoderInstances[0].free).toHaveBeenCalledTimes(1);
+  });
+
+  it('stringifies a non-Error initialize rejection in the wrapped message', async () => {
+    // The multi-image entry wraps initialize failures the same way; the
+    // `String(error)` arm needs its own coverage here (the single-image
+    // suite pins the same contract for `decodeHeic`).
+    mockState.initializeThrowValue = 'plain string failure';
+
+    const error = await decodeHeicAll(new Uint8Array([1])).catch((e: unknown) => e);
+    expect((error as { code: string }).code).toBe('decoder_init_failed');
+    expect((error as Error).message).toContain('plain string failure');
+  });
+
+  it('treats a non-function onProgress as absent', async () => {
+    const images = await decodeHeicAll(new Uint8Array([1]), {
+      onProgress: 42 as unknown as (percent: number) => void,
+    });
+    expect(images).toHaveLength(2);
   });
 });
