@@ -94,8 +94,9 @@ function eachBox(
 /**
  * Peeks a HEIC-branded container (the eager wrapper has already established
  * the brand verdict): coded dimensions, orientation policy, transform
- * presence, and top-level image count. `brand` is the `ftyp` major brand the
- * wrapper parsed; returns `null` for anything structurally unreadable.
+ * presence, top-level image count, and gain-map presence. `brand` is the
+ * `ftyp` major brand the wrapper parsed; returns `null` for anything
+ * structurally unreadable.
  */
 export function peekContainer(b: Uint8Array, brand: string): HeicInfo | null {
   // Collected through one holder object: the box callbacks are closures, and
@@ -103,6 +104,7 @@ export function peekContainer(b: Uint8Array, brand: string): HeicInfo | null {
   const state = {
     meta: null as BoxRef | null,
     pitmId: null as number | null,
+    hasGainMap: false,
   };
   const items = new Map<number, string>();
   const order: number[] = [];
@@ -163,6 +165,10 @@ export function peekContainer(b: Uint8Array, brand: string): HeicInfo | null {
           items.set(id, format);
           order.push(id);
           formats.push(format);
+          // Apple's UDR gain map is an `iinf` item of type `tmap` (the same
+          // marker the imageCount refinement below excludes); record its
+          // presence before the classification pass runs.
+          if (format === 'tmap') state.hasGainMap = true;
           return true;
         });
       }
@@ -328,6 +334,7 @@ export function peekContainer(b: Uint8Array, brand: string): HeicInfo | null {
     ...(orientation !== undefined && !hasTransform ? { orientation } : {}),
     hasTransform,
     imageCount,
+    hasGainMap: state.hasGainMap,
     brand,
   };
 }

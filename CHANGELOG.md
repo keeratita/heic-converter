@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`HeicInfo.hasGainMap`** — `getHeicInfo()` now reports whether the container declares an Apple gain-map item (`iinf` type `tmap`, the UDR marker on iPhone 17 Pro Max and later). Informational only: libheif 1.23.7's C API exposes no gain-map surface, so `convertHeic` keeps rendering the base layer (valid SDR, HDR highlights not tone-mapped). Zero bundle cost — the walker already parsed the item for the `imageCount` refinement. Pinned: `true` on the committed `iphone17-pro-max-udr.heic` fixture, `false` on the other five, plus a synthetic `tmap` container (gain map present, `imageCount` unchanged). Suite 884 → 885, coverage 100% on all four axes.
+
 ### Changed
 
 - **Post-link `--flatten --rereloop` adopted** — the first post-link win since the embind removal, and the one candidate outside the recorded 2026 sweep that survived measurement. Flatten + rereloop rewrite the control-flow graph, and the Binaryen cookbook's `-O3`-twice recipe re-optimizes the flattened form. The Docker build (emsdk 7.0.5's bundled binaryen 134) reproduces the local official-binaryen-134 measurement: **the packaged binary shrinks 3,076 B raw / 500 B gz / 383 B br** (625,963 → 622,887 raw; 231,730 → 231,230 gz; 188,419 → 188,036 br — the gz/br deltas measured on the same node), the first-decode payload lands at 243,409 B gz / 198,950 B br, and every one of the 66 mutation rows plus all fixture RGBA is byte-identical (`npm run wasm:goldens`), 884/884 unit tests pass with coverage 100% on all four axes, the CSP E2E passes, and decode timing on the 24.5 MP real-device fixture is unchanged (601 ms median, ±3 ms noise band). Candidates measured locally and refused: `--gufa` (+113 B gz), `--monomorphize` (+98 B gz), `--type-refining-gufa` (no-op), `--coalesce-globals` (not a binaryen-134 flag).

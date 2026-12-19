@@ -209,6 +209,7 @@ const isInfoShape = (v: unknown): boolean => {
     typeof i.hasTransform === 'boolean' &&
     typeof i.imageCount === 'number' &&
     i.imageCount >= 0 &&
+    typeof i.hasGainMap === 'boolean' &&
     typeof i.brand === 'string' &&
     (i.orientation === undefined || (i.orientation >= 2 && i.orientation <= 8))
   );
@@ -285,6 +286,7 @@ describe('committed fixtures', () => {
       height: 854,
       hasTransform: false,
       imageCount: 2,
+      hasGainMap: false,
       brand: 'mif1',
     });
   });
@@ -296,6 +298,7 @@ describe('committed fixtures', () => {
         height: 64,
         hasTransform: false,
         imageCount: 1,
+        hasGainMap: false,
         brand: 'heic',
       });
     }
@@ -308,6 +311,7 @@ describe('committed fixtures', () => {
       orientation: 6,
       hasTransform: false,
       imageCount: 1,
+      hasGainMap: false,
       brand: 'heic',
     });
   });
@@ -318,6 +322,7 @@ describe('committed fixtures', () => {
       height: 1200,
       hasTransform: true,
       imageCount: 1,
+      hasGainMap: false,
       brand: 'heic',
     });
   });
@@ -329,6 +334,9 @@ describe('committed fixtures', () => {
       height: 4284,
       hasTransform: true,
       imageCount: 1,
+      // Apple UDR: the container carries a `tmap` gain-map item. Informational
+      // — conversion renders the base layer (no gain-map tone mapping).
+      hasGainMap: true,
       brand: 'heic',
     });
     // The container carries irot at rotation 0 (Apple writes it after
@@ -345,6 +353,29 @@ describe('synthetic container parsing', () => {
       height: 50,
       hasTransform: false,
       imageCount: 1,
+      hasGainMap: false,
+      brand: 'heic',
+    });
+  });
+
+  it('reports hasGainMap for a synthetic tmap item without counting it as an image', async () => {
+    // Apple UDR shape: the photo plus a `tmap` gain-map item. The gain map is
+    // a metadata format — imageCount stays 1, hasGainMap flips true.
+    const spec: Spec = {
+      pitm: 1,
+      items: [
+        { id: 1, format: 'hvc1' },
+        { id: 2, format: 'tmap' },
+      ],
+      props: [ispeBox(100, 50)],
+      assoc: [{ id: 1, props: [1] }],
+    };
+    expect(await getHeicInfo(container(spec))).toEqual({
+      width: 100,
+      height: 50,
+      hasTransform: false,
+      imageCount: 1,
+      hasGainMap: true,
       brand: 'heic',
     });
   });

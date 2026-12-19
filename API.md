@@ -282,7 +282,7 @@ function getHeicInfo(input: HeicInput): Promise<HeicInfo | null>;
 | --- | --- | --- |
 | `input` | [`HeicInput`](#heicinput) | The file to inspect — the same accepted forms as `convertHeic` |
 
-Resolves a [`HeicInfo`](#heicinfo): the coded dimensions, the EXIF orientation under the library's policy, transform presence, the image count, and the `ftyp` brand. Throws `invalid_input` when the input is definitively not HEIC — the same brand verdict as [`isHeic`](#isheicinput) — or for an unsupported input type (shared resolver); returns `null`, never throws, when the container is HEIC-branded but malformed (fail-safe: a broken header is a property of the file, not a caller bug).
+Resolves a [`HeicInfo`](#heicinfo): the coded dimensions, the EXIF orientation under the library's policy, transform presence, the image count, gain-map presence, and the `ftyp` brand. Throws `invalid_input` when the input is definitively not HEIC — the same brand verdict as [`isHeic`](#isheicinput) — or for an unsupported input type (shared resolver); returns `null`, never throws, when the container is HEIC-branded but malformed (fail-safe: a broken header is a property of the file, not a caller bug).
 
 ```ts
 const info = await getHeicInfo(file); // null for a malformed header
@@ -385,6 +385,7 @@ interface HeicInfo {
   orientation?: number;
   hasTransform: boolean;
   imageCount: number;
+  hasGainMap: boolean;
   brand: string;
 }
 ```
@@ -397,6 +398,7 @@ The shape [`getHeicInfo`](#getheicinfoinput) resolves to — header-only facts p
 | `orientation` | EXIF tag 274 semantics, reported only when in `2`–`8` and no `irot`/`imir` transform appears in the container (`1` and absent both mean upright — the decoder withholds `1` the same way, so the two agree by construction). Worst case is "not rotated", never double-rotated — the same suppression policy as [`DecodedImage.orientation`](#decodedimage) |
 | `hasTransform` | `true` when an `irot` or `imir` appears anywhere in the container — presence semantics matching the decoder's own container scan; an identity rotation counts |
 | `imageCount` | Top-level image items: `iinf` entries in an image format (`hvc1`, `avc1`, `av01`, `grid`) minus items referenced as `dimg` tiles by another image item (a `tmap` gain-map item deriving from the photo does not exclude it), minus `auxl` auxiliary sources (gain maps, masks — the referencing side), minus `thmb` thumbnails (the referencing side) |
+| `hasGainMap` | `true` when the container declares an Apple gain-map item (`iinf` type `tmap` — the UDR marker on iPhone 17 Pro Max and later). Informational only: libheif 1.23.7's C API exposes no gain-map surface, so [`convertHeic`](#convertheicinput-options) renders the base layer — a valid SDR image whose HDR highlights are not tone-mapped |
 | `brand` | The `ftyp` major brand, a four-character string (e.g. `"heic"`) |
 
 Peek cost is pure JavaScript over the container bytes — a 3 MB real-world iPhone fixture peeks in milliseconds — which makes it the recommended pre-decode gate for large uploads: check the dimensions before paying decoder-boot cost.

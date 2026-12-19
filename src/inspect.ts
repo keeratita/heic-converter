@@ -72,6 +72,14 @@ export interface HeicInfo {
    * items.
    */
   imageCount: number;
+  /**
+   * True when the container declares an Apple gain-map item (`iinf` type
+   * `tmap` — the UDR marker on iPhone 17 Pro Max and later). Informational
+   * only: libheif 1.23.7's C API exposes no gain-map surface, so
+   * `convertHeic` renders the base layer — a valid SDR image whose HDR
+   * highlights are not tone-mapped.
+   */
+  hasGainMap: boolean;
   /** The `ftyp` major brand four-character string (e.g. `heic`). */
   brand: string;
 }
@@ -128,10 +136,10 @@ export async function isHeic(input: HeicInput): Promise<boolean> {
 
 /**
  * Header-only peek: coded dimensions, orientation policy, transform presence,
- * top-level image count, and brand — read from the container without
- * booting the WASM decoder. The first call lazy-loads the small
- * `dist/inspect-walker-*.mjs` chunk (deploy `dist/` as a whole); every later
- * call is pure JavaScript over the bytes already in memory. This is the
+ * top-level image count, gain-map presence, and brand — read from the
+ * container without booting the WASM decoder. The first call lazy-loads the
+ * small `dist/inspect-walker-*.mjs` chunk (deploy `dist/` as a whole); every
+ * later call is pure JavaScript over the bytes already in memory. This is the
  * recommended pre-decode gate for large uploads: admit or refuse before
  * paying decoder-boot cost, and compare against the decoder's own caps
  * before allocating.
