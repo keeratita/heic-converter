@@ -1,5 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { mockState, resetConvertMocks } from './helpers/convert-mocks';
+import {
+  expectRejectedUpFront,
+  mockState,
+  resetConvertMocks,
+} from './helpers/convert-mocks';
 import {
   ASCII,
   POINTER,
@@ -32,7 +36,6 @@ vi.mock('../../src/wasm', async () => {
 });
 
 import { convertHeic, convertMany } from '../../src/index';
-import { HeicConverterError } from '../../src/errors';
 import type { ConvertOptions, ExifEditOptions, ExifEdits } from '../../src/types';
 
 const INPUT = new Uint8Array([1, 2, 3]);
@@ -76,20 +79,6 @@ const decodedWithBlock = (block: Uint8Array) => ({
   exif: block,
 });
 
-const expectRejectedUpFront = async (
-  promise: Promise<unknown>,
-  code: string,
-  messagePart?: RegExp
-): Promise<void> => {
-  const error = await promise.catch((e) => e);
-  expect(error).toBeInstanceOf(HeicConverterError);
-  expect(error).toMatchObject({ code });
-  if (messagePart) {
-    expect((error as Error).message).toMatch(messagePart);
-  }
-  expect(mockState.decoderInstances).toHaveLength(0);
-  expect(mockState.renderAndEncodeMock).not.toHaveBeenCalled();
-};
 
 describe('convertHeic - exif option validation', () => {
   beforeEach(() => {

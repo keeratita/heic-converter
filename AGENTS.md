@@ -27,6 +27,7 @@ Key design constraints:
 | `npm test` / `test:watch` / `test:coverage` | Unit tests (Vitest, Node); coverage thresholds in `vitest.config.mjs` are 100% on all axes — unreachable guards carry `/* v8 ignore */` with a reason |
 | `npm run test:e2e` | Playwright browser E2E (CSP sandbox + GitHub Pages demo) — needs `npx playwright install chromium` once |
 | `npm run test:e2e:webkit` | WebKit native-decode E2E (`nativeDecode: 'auto'`: native success path on capable realms, fallback elsewhere; `-- --require-native` fails when the native path is not exercised) — needs `npx playwright install webkit` once |
+| `node test/browser/measure-n7.mjs` | One-shot native-first measurement gate (Chromium timing + Node chunk costs; prints PASS/FAIL per gate) — needs `npm run build` + `npx playwright install chromium` first |
 | `npm run sandbox` | Interactive CSP sandbox at `http://localhost:3000` (`test/browser/server.mjs`) |
 | `npm run lint` | ESLint (also runs via `pre-commit`) |
 | `npm run typecheck` | `tsc --noEmit -p tsconfig.test.json` over `src/` **and** `test/` (`tsconfig.json` excludes `test/`) |

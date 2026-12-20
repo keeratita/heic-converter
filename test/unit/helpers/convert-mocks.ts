@@ -1,4 +1,5 @@
 import { expect, vi } from 'vitest';
+import { HeicConverterError } from '../../../src/errors';
 import type { DecodedImage } from '../../../src/types';
 import type { renderAndEncode } from '../../../src/render/canvas';
 
@@ -228,4 +229,25 @@ export function expectNoEffectiveResize(carrier: unknown): void {
   for (const knob of ['maxWidth', 'maxHeight', 'scale'] as const) {
     expect(carrierObject[knob], `resize carrier must not carry an effective ${knob}`).toBeUndefined();
   }
+}
+
+/**
+ * The shared "rejected before decode" assertion for the convert suites: a
+ * typed error with the expected code (plus an optional message pattern), zero
+ * decoder instances, and zero render calls. Extracted from two copies that had
+ * already drifted in assertion style.
+ */
+export async function expectRejectedUpFront(
+  promise: Promise<unknown>,
+  code: string,
+  messagePart?: RegExp
+): Promise<void> {
+  const error = await promise.catch((e) => e);
+  expect(error).toBeInstanceOf(HeicConverterError);
+  expect((error as HeicConverterError).code).toBe(code);
+  if (messagePart) {
+    expect((error as Error).message).toMatch(messagePart);
+  }
+  expect(mockState.decoderInstances).toHaveLength(0);
+  expect(mockState.renderAndEncodeMock).not.toHaveBeenCalled();
 }

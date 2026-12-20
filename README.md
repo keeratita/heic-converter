@@ -21,9 +21,9 @@ Designed specifically for environments with strict **Content Security Policy (CS
 - **Batch Conversion**: Convert many images at once with bounded concurrency via `convertMany` — with per-item results (`continueOnError`) and pooled decoders (`reuseDecoders`) for large batches.
 - **Raw Pixel Decoding**: `decodeHeic()` returns the `DecodedImage` (RGBA pixels, raw EXIF block, pending orientation) with no encode stage — one-shot lifecycle management for pipelines that want pixels rather than files (WebGL, custom encoders, Node-side toolchains). `decodeHeicAll()` returns every top-level image of a container (burst-shaped HEIC collections), primary first.
 - **Web Worker Helpers**: Offload single conversions (`convertHeicInWorker`) or whole batches (`convertManyInWorker`) to Web Workers to keep the UI thread responsive — live workers are reused across batch items, not booted per file.
-- **Native Decode by Default**: conversions decode with the platform's HEIC stack (`createImageBitmap` on Safari/iOS, Edge, Windows) first — skipping the ~231 KB gzipped WASM payload and its glue chunk on HEIC-capable hosts, where it is also ~4× faster; hosts without native HEIC support fall back to libheif automatically (one failed native attempt per conversion, measured sub-2 ms). `nativeDecode: false` pins libheif explicitly; any truthy `preserveExif` (incl. `'safe'`) or `applyOrientation: false` pins it too.
+- **Native Decode by Default**: conversions decode with the platform's HEIC stack (`createImageBitmap` on Safari/iOS, Edge, Windows) first — skipping the ~231 KB gzipped WASM payload and its glue chunk on HEIC-capable hosts, where it is also ~4× faster; hosts without native HEIC support fall back to libheif automatically (one failed native attempt per conversion — measured 0.1–0.3 ms typically, up to ~3 ms on a 24.5 MP image of ~673 ms total). `nativeDecode: false` pins libheif explicitly; any truthy `preserveExif` (incl. `'safe'`) or `applyOrientation: false` pins it too. Native decoding reports progress at completion only — tile-level progress remains a libheif feature.
 - **Output Shapes & Cancellation**: Return Blobs, base64 data URLs, or ArrayBuffers (`output`), and cancel in-flight work with an `AbortSignal` (`signal`) — worker conversions terminate immediately.
-- **Container Inspection**: `isHeic()` answers whether input bytes are a HEIC/HEIF container from the magic-byte `ftyp` scan, and `getHeicInfo()` reads coded dimensions, orientation policy, transform presence, image count, and gain-map presence (the Apple UDR marker on new iPhones) from the container header — both without booting the WebAssembly decoder.
+- **Container Inspection**: `isHeic()` answers whether input bytes are a HEIC/HEIF container from the magic-byte `ftyp` scan, and `getHeicInfo()` reads coded dimensions, orientation policy, transform presence, image count, gain-map presence (the Apple UDR marker on new iPhones), and the Exif metadata summary (make/model, exposure parameters, a GPS-presence verdict) via a whole-buffer signature scan — both without booting the WebAssembly decoder.
 - **Live Photos**: `isLivp()` / `heicFromLivp()` unpack `.livp` archives (the ZIP Apple uses for a Live Photo's still + video) in memory — structural verdict, streaming extraction caps, and the MOV's `contentIdentifier` for pairing files that AirDrop/email re-exported under new names.
 - **Target-Size Encoding**: `maxBytes` searches encoder quality within a bounded budget so output fits an upload cap; lossy formats only, best-effort when the budget is unreachable.
 
@@ -47,7 +47,7 @@ The HEIC-on-the-web space was paved by the libraries below. This table exists to
 
 | Library | Bundled libheif (last npm release) | First-decode payload | CSP-safe without `unsafe-eval` | Web Worker helpers | Node.js | TypeScript types | Runtime dependencies |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `@keeratita/heic-converter` | 1.23.7 (+ libde265 1.1.3), own pinned build — current as of 2026-12 | ≈ 246 KB gz (10.9 KB eager JS + 3.2 KB glue chunk + 232.2 KB wasm) | Yes — no `eval()`/`new Function()` generated | Yes — `convertHeicInWorker`, `convertManyInWorker` | Yes — raw RGBA decode via `LibheifDecoder` | Yes — ships `.d.ts` typings | Zero |
+| `@keeratita/heic-converter` | 1.23.7 (+ libde265 1.1.3), own pinned build — current as of 2026-12 | ≈ 247 KB gz (11.3 KB eager JS + 3.2 KB glue chunk + 232.2 KB wasm) | Yes — no `eval()`/`new Function()` generated | Yes — `convertHeicInWorker`, `convertManyInWorker` | Yes — raw RGBA decode via `LibheifDecoder` | Yes — ships `.d.ts` typings | Zero |
 | `heic2any` | ~1.17 (last release: March 2023) | ~600 KB wasm class bundle (order of magnitude) | CSP issues reported | None built in | — | — | — |
 | `heic-to` | 1.22.2 (last release: October 2026) | ~647 KB brotli (gzip not measured) | CSP issues reported | None built in | — | — | — |
 | `heic-convert` | libheif-js-based (last release: November 2023) | Not measured — rides on libheif-js | Not evaluated | — | Yes — Node-focused | Requested (#13) | — |
@@ -303,7 +303,7 @@ const jpegBlob = await convertHeic(heicBlob, {
 ```
 
 > [!NOTE]
-> The callback contract is enforced by the library: `percent` is always a finite number clamped to `0`–`100` (first call `0`, last call `100`). If your callback throws, the conversion fails with a `progress_callback_failed` error naming your message — the failure is attributed to the callback instead of crashing the WASM module.
+> The callback contract is enforced by the library: `percent` is always a finite number clamped to `0`–`100`. The `0` and intermediate values come from the **libheif path** — on native-capable hosts the default native strategy reports progress at completion only (a single `100`; `nativeDecode: false` restores incremental tile progress). The final `100` is always withheld until the whole conversion succeeded. If your callback throws, the conversion fails with a `progress_callback_failed` error naming your message — the failure is attributed to the callback instead of crashing the WASM module.
 
 > [!TIP]
 > Since the WebAssembly module runs on the main browser thread, the UI thread will be occupied during conversion. For maximum responsiveness when converting large images, it is highly recommended to run this library inside a standard JS **Web Worker** and communicate progress back to the main thread.
@@ -704,7 +704,7 @@ Converts a HEIC image file to a standard web format.
   - `quality`: `number` (0.0 to 1.0, applicable to JPEG, WebP, and AVIF. Default: `0.92`)
   - `maxBytes`: `number` (Target size of the encoded output in bytes — encoder quality is searched downward (floor `0.1`, at most 7 attempts) until the image fits; the highest-quality fitting encode wins. Lossy targets only (`png`/`svg` fail with `invalid_format`), best-effort when the budget is unreachable. Fails with `invalid_max_bytes` unless a positive integer; the budget counts EXIF injection, and `timeoutMs` covers the whole search in the worker APIs)
   - `decoder`: `IHeicDecoder` (Inject custom decoder instance)
-  - `onProgress`: `(percent: number) => void` (Optional callback, receives progress percentage from `0` to `100` during decoding)
+  - `onProgress`: `(percent: number) => void` (Optional callback, receives progress percentage from `0` to `100` during decoding — same caveat as `convertHeic`: native-capable realms report only the final `100` from the native path)
   - `maxWidth`: `number` (Downscale to fit within this width, preserving aspect ratio. Never upscales)
   - `maxHeight`: `number` (Downscale to fit within this height, preserving aspect ratio. Never upscales)
   - `scale`: `number` (Uniform scale factor, e.g. `0.5` halves the image. Takes precedence over `maxWidth`/`maxHeight`)
@@ -734,7 +734,7 @@ Converts multiple HEIC images with bounded concurrency. Results are returned in 
 
 ### `decodeHeic(input, options?)`
 
-Decodes to raw RGBA pixels with no encode stage — the `DecodedImage` contract (`{ width, height, data, orientation?, exif? }`) as a one-shot entry point. Stored pixels: `irot`/`imir` are applied by the decoder; an EXIF-only pending rotation is reported via `orientation` and left for you to apply. libheif only — the native strategy stays an opt-in on `convertHeic`. An owned decoder is initialized, decoded, and freed before the promise settles; an injected one is never freed.
+Decodes to raw RGBA pixels with no encode stage — the `DecodedImage` contract (`{ width, height, data, orientation?, exif? }`) as a one-shot entry point. Stored pixels: `irot`/`imir` are applied by the decoder; an EXIF-only pending rotation is reported via `orientation` and left for you to apply. libheif only — the platform-native strategy is a `convertHeic` concern (native-first by default there) and does not apply to raw decode. An owned decoder is initialized, decoded, and freed before the promise settles; an injected one is never freed.
 
 - **`input`**: `Blob` (including `File`), `ArrayBuffer`, or any `ArrayBufferView`
 - **`options`**: (optional) `DecodeOptions`

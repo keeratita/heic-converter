@@ -38,9 +38,10 @@ export async function initializeDecoder(decoder: IHeicDecoder): Promise<void> {
  *   swapped for those files, and no orientation is pending); an EXIF-only
  *   pending rotation is reported via `DecodedImage.orientation` and left for
  *   you to apply — `convertHeic` is where the library applies it.
- * - **libheif only.** The platform-native strategy stays an explicit opt-in
- *   on `convertHeic`; this entry point runs the bundled WASM decoder (or
- *   your injected `decoder`), so results are deterministic across realms.
+ * - **libheif only.** The platform-native strategy is a `convertHeic`
+ *   concern (native-first by default there) and does not apply to raw decode;
+ *   this entry point runs the bundled WASM decoder (or your injected
+ *   `decoder`), so results are deterministic across realms.
  * - **EXIF is carried, not injected.** `DecodedImage.exif` holds the raw
  *   block (normalized JPEG APP1 payload form) whenever the file has one;
  *   attaching it to your own encoder output is on you — there is no canvas

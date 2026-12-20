@@ -51,6 +51,22 @@
       decoder.free();
     }
 
+    // 3. Wasm-proof leg: pin `nativeDecode: false` so the libheif path runs
+    //    deterministically and the sibling `heic-decoder.wasm` MUST be fetched
+    //    — the Node-side harness tracks the request URLs and asserts the
+    //    sibling resolution. (The zero-config leg above only proves wasm
+    //    resolution on realms without a native HEIC decoder; on a native-
+    //    capable realm it completes without touching the WASM.)
+    const forced = await HeicConverter.convertHeic(bytes, {
+      to: 'jpeg',
+      nativeDecode: false,
+    });
+    if (forced.type !== 'image/jpeg' || forced.size === 0) {
+      throw new Error(`wasm-proof conversion produced ${forced.type} size=${forced.size}`);
+    }
+    lines.push(`wasm-proof ok type=${forced.type} size=${forced.size}`);
+    out.dataset.wasmLegDone = 'true';
+
     finish(null);
   } catch (error) {
     finish(error);

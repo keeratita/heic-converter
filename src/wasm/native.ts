@@ -42,15 +42,16 @@ export function isNativeHeicRefused(): boolean {
 /**
  * @internal Record an environment-class native failure so later calls skip
  * the attempt. The once-only warn is the breadcrumb: without it the page
- * silently loses the opt-in with nothing naming the cause.
+ * silently loses the native-first default with nothing naming the cause.
  */
 export function markNativeHeicRefused(): void {
   nativeHeicRefused = true;
   if (!refusedWarned) {
     refusedWarned = true;
     console.warn(
-      '@keeratita/heic-converter: native HEIC decoding is unavailable in this environment — ' +
-        'nativeDecode conversions will use the bundled decoder on this page.'
+      '@keeratita/heic-converter: native HEIC decoding is unavailable in this environment ' +
+        '(missing createImageBitmap or OffscreenCanvas) — conversions will use the bundled ' +
+        'decoder on this page.'
     );
   }
 }

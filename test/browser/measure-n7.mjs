@@ -1,9 +1,14 @@
 /**
  * N7 native-first default-flip measurement gate (one-shot harness).
  *
+ * Prerequisites: `npm run build` first (the Node gate imports `dist/index.mjs`
+ * and the built `dist/native-*.mjs` chunk — a stale or missing `dist/` fails
+ * with module-not-found), and Playwright's Chromium installed once
+ * (`npx playwright install chromium`). Run from the repo root:
+ *
  *   node test/browser/measure-n7.mjs
  *
- * Runs the plan §11.2 gates and prints every number plus a PASS/FAIL verdict:
+ * Prints every gate number plus a PASS/FAIL verdict:
  *   (i)   single small conversion — added median latency (default vs the
  *         explicit `nativeDecode: false` baseline) must be ≤ 2 ms;
  *   (ii)  single 24.5 MP conversion — no visible first-paint regression

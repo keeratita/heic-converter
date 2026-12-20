@@ -234,7 +234,8 @@ async function shapeOutput<S extends OutputShape>(blob: Blob, output: S): Promis
  * @throws HeicConverterError with a machine-readable `code`:
  *   `invalid_input` (unsupported input type or option value),
  *   `invalid_quality`, `invalid_resize`, `invalid_crop`,
- *   `invalid_format` (unknown `to` value), `decoder_init_failed` (WASM
+ *   `invalid_format` (unknown `to` value, or `exif` with a non-EXIF target),
+ *   `decoder_init_failed` (WASM
  *   module could not load), `decode_failed` (invalid/corrupt HEIC),
  *   `unsupported_environment` (no canvas APIs — e.g. Node.js, where raw RGBA
  *   decoding via `LibheifDecoder` is the supported path),

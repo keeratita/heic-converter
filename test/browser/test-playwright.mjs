@@ -300,11 +300,17 @@ async function runApiTests(page) {
 }
 
 // IIFE/CDN artifact: classic-script load under the sandbox CSP, zero-config
-// wasm resolution (sibling of the script URL), and the decoder-injection
-// override. The page's driver writes `zero-config ok …` / `injection ok …`
-// lines into #out (see test/browser/iife-e2e.js).
+// wasm resolution (sibling of the script URL), the decoder-injection override,
+// and a deterministic wasm-proof leg (`nativeDecode: false` forces the libheif
+// path, so the sibling binary MUST be fetched — tracked here via page requests,
+// which pins sibling resolution on ANY realm, native-capable or not). The
+// page's driver writes the `ok` lines into #out (test/browser/iife-e2e.js).
 async function runIife(page) {
   console.log('\n--- IIFE/CDN build: classic-script conversions ---');
+  const wasmRequests = [];
+  page.on('request', (request) => {
+    if (request.url().endsWith('heic-decoder.wasm')) wasmRequests.push(request.url());
+  });
   await page.goto(`${BASE_URL}/iife.html`);
   await page.waitForFunction(
     () => {
@@ -319,7 +325,19 @@ async function runIife(page) {
   console.log(text);
   if (!text.includes('zero-config ok')) fail('iife: zero-config conversion did not report ok');
   if (!text.includes('injection ok')) fail('iife: decoder-injection conversion did not report ok');
-  console.log('✅ IIFE checks OK: zero-config sibling wasm resolution + injection override');
+  if (!text.includes('wasm-proof ok')) fail('iife: wasm-proof leg did not report ok');
+  // The wasm-proof leg forces the libheif path: the binary must have been
+  // fetched, and every fetch must resolve to the artifact's sibling.
+  if (wasmRequests.length === 0) {
+    fail('iife: no heic-decoder.wasm request observed — the wasm-proof leg did not force the libheif path');
+  }
+  const offSibling = wasmRequests.filter((url) => !url.endsWith('/dist/heic-decoder.wasm'));
+  if (offSibling.length > 0) {
+    fail(`iife: wasm fetched from non-sibling URLs: ${offSibling.join(', ')}`);
+  }
+  console.log(
+    `✅ IIFE checks OK: sibling wasm resolution (${wasmRequests.length} fetch(es), all /dist/heic-decoder.wasm) + injection override`
+  );
 }
 
 async function runTest() {

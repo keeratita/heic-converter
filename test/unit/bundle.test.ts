@@ -172,20 +172,29 @@ const CJS_DEP = new RegExp(`require\\(\\s*${DEP}\\s*\\)`, 'g');
 const DYN_DEP = new RegExp(`import\\(\\s*${DEP}\\s*\\)`, 'g');
 
 /**
- * Static text in `src/messages/worker.ts`, extracted from source so the guard
- * covers entries added later. `Messages` is one object literal esbuild cannot
- * tree-shake per property, so worker-only text reaching the eager graph is a
+ * Static text in a chunk-local message file (`src/messages/worker.ts`,
+ * `src/messages/livp.ts`, …), extracted from source so the guard covers
+ * entries added later. `Messages` is one object literal esbuild cannot
+ * tree-shake per property, so chunk-local text reaching the eager graph is a
  * silent size regression — and `messages.test.ts` compares key names, blind to
- * where the text lands.
+ * where the text lands. The which-chunk-throws rule makes every non-core
+ * message file chunk-local; the leak guard enumerates them all.
  */
-function workerOnlyMessageFragments(): string[] {
-  const source = readFileSync(fileURLToPath(new URL('../../src/messages/worker.ts', import.meta.url)), 'utf8');
+function chunkLocalMessageFragments(messageFile: string): string[] {
+  const source = readFileSync(fileURLToPath(new URL(`../../src/messages/${messageFile}`, import.meta.url)), 'utf8');
   const literals = [
     ...[...source.matchAll(/'((?:[^'\\\n]|\\.){20,})'/g)].map(([, text]) => text),
     // Template literals: keep only the static pieces around `${...}` holes.
     ...[...source.matchAll(/`([^`\n]{20,})`/g)].flatMap(([, text]) => text.split(/\$\{[^}]*\}/))
   ];
-  return literals.map((text) => text.replace(/\\'/g, "'")).filter((text) => text.length >= 20 && !text.includes('\\'));
+  // The pure-identifier filter excludes backtick-quoted code words inside
+  // doc comments (e.g. `unsupported_environment` in livp.ts's JSDoc) — those
+  // are not message text, and the error-code string itself lives everywhere
+  // in the eager graph by design, so without the filter the guard false-
+  // positives on its own documentation.
+  return literals
+    .map((text) => text.replace(/\\'/g, "'"))
+    .filter((text) => text.length >= 20 && !text.includes('\\') && !/^[a-z_]+$/.test(text));
 }
 
 /** Files statically reachable from an entry — its chunk graph, dynamic edges excluded. */
@@ -233,15 +242,28 @@ describe.skipIf(!isBuilt && !isCI)('bundle boundaries (requires npm run build)',
     expect(bytes, `${chunk} is ${bytes} bytes — its code was hoisted into the eager chunk`).toBeGreaterThan(min);
   });
 
-  it('keeps worker-only error text out of the eagerly loaded graph', () => {
-    const fragments = workerOnlyMessageFragments();
-    expect(fragments.length, 'no worker message text found to guard').toBeGreaterThan(4);
+  it('keeps chunk-local error text out of the eagerly loaded graph', () => {
+    // Every non-core file under src/messages/ is chunk-local by the
+    // which-chunk-throws rule (worker.ts → the worker chunk, livp.ts → the
+    // livp-walker chunk). A static import from an eager module would silently
+    // ship chunk-local text to every consumer; the leak (~250-300 B for
+    // livp.ts) fits inside the remaining eager headroom, so no budget guard
+    // trips — this one does. New message files are covered without edits.
+    const messagesDir = fileURLToPath(new URL('../../src/messages/', import.meta.url));
+    const messageFiles = readdirSync(messagesDir).filter(
+      (name) => name.endsWith('.ts') && name !== 'core.ts'
+    );
+    expect(messageFiles.length, 'no chunk-local message files found to guard').toBeGreaterThan(1);
     const eager = [...eagerGraph().values(), ...staticGraph('index.js', CJS_DEP).values()].join('\n');
-    const leaked = fragments.filter((fragment) => eager.includes(fragment));
-    expect(
-      leaked.map((fragment) => `"${fragment.slice(0, 48)}…"`),
-      'worker-only message text reached the eager chunks — move the throwing validator into src/worker.ts'
-    ).toEqual([]);
+    for (const file of messageFiles) {
+      const fragments = chunkLocalMessageFragments(file);
+      expect(fragments.length, `no ${file} message text found to guard`).toBeGreaterThan(2);
+      const leaked = fragments.filter((fragment) => eager.includes(fragment));
+      expect(
+        leaked.map((fragment) => `"${fragment.slice(0, 48)}…"`),
+        `${file} text reached the eager chunks — the throwing module must stay lazy`
+      ).toEqual([]);
+    }
   });
 
   it('keeps the eagerly loaded JS within budget', () => {

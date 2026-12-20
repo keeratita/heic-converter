@@ -12,10 +12,11 @@ import type { ConvertOptions, IHeicDecoder } from './types';
 /**
  * The `nativeDecode` selection policy — the single source consulted by both
  * `convertHeic`'s strategy pick and `convertMany`'s pool gate, so they cannot
- * drift. `true` and the probe-first `'auto'` value take the same path (the
- * distinction is documentary until a native-first default adopts `'auto'`).
- * The native path yields no Exif item and cannot report stored geometry, so
- * those options pin the libheif path.
+ * drift. `true`, `'auto'`, and an ABSENT value all take the native path (only
+ * an explicit `false` pins libheif); `true` and `'auto'` differ only for the
+ * `convertMany` pool gate (`batchPoolEligible` pools unless native is
+ * EXPLICITLY selected and eligible). The native path yields no Exif item and
+ * cannot report stored geometry, so those options pin the libheif path.
  */
 export function nativeDecodeEligible(
   options: Pick<ConvertOptions, 'nativeDecode' | 'preserveExif' | 'applyOrientation'> | undefined

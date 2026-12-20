@@ -26,51 +26,51 @@ const bytesEqual = (a: Uint8Array, b: Uint8Array): boolean =>
   a.length === b.length && a.every((byte, i) => byte === b[i]);
 
 describe('committed .livp fixtures — isLivp / heicFromLivp', () => {
-    const still = readFixture('example.heic');
+  const still = readFixture('example.heic');
 
-    it('reports every committed fixture as a Live Photo archive', async () => {
-      expect(await isLivp(readFixture('livp-stored.livp'))).toBe(true);
-      expect(await isLivp(readFixture('livp-deflate.livp'))).toBe(true);
-      expect(await isLivp(readFixture('livp-contentid.livp'))).toBe(true);
-    });
+  it('reports every committed fixture as a Live Photo archive', async () => {
+    expect(await isLivp(readFixture('livp-stored.livp'))).toBe(true);
+    expect(await isLivp(readFixture('livp-deflate.livp'))).toBe(true);
+    expect(await isLivp(readFixture('livp-contentid.livp'))).toBe(true);
+  });
 
-    it('round-trips the stored still byte-for-byte', async () => {
-      const parts = await heicFromLivp(readFixture('livp-stored.livp'));
-      expect(bytesEqual(parts.heic, still)).toBe(true);
-      expect(parts.mov).toBeNull();
-      expect(parts.contentIdentifier).toBeUndefined();
-    });
+  it('round-trips the stored still byte-for-byte', async () => {
+    const parts = await heicFromLivp(readFixture('livp-stored.livp'));
+    expect(bytesEqual(parts.heic, still)).toBe(true);
+    expect(parts.mov).toBeNull();
+    expect(parts.contentIdentifier).toBeUndefined();
+  });
 
-    it('round-trips the deflate still byte-for-byte', async () => {
-      const parts = await heicFromLivp(readFixture('livp-deflate.livp'));
-      expect(bytesEqual(parts.heic, still)).toBe(true);
-      expect(parts.mov).toBeNull();
-    });
+  it('round-trips the deflate still byte-for-byte', async () => {
+    const parts = await heicFromLivp(readFixture('livp-deflate.livp'));
+    expect(bytesEqual(parts.heic, still)).toBe(true);
+    expect(parts.mov).toBeNull();
+  });
 
-    it('pairs the still with the video and reads the ContentIdentifier', async () => {
-      const parts = await heicFromLivp(readFixture('livp-contentid.livp'));
-      expect(bytesEqual(parts.heic, still)).toBe(true);
-      expect(parts.mov).not.toBeNull();
-      expect(parts.contentIdentifier).toBe(CONTENT_IDENTIFIER);
-    });
+  it('pairs the still with the video and reads the ContentIdentifier', async () => {
+    const parts = await heicFromLivp(readFixture('livp-contentid.livp'));
+    expect(bytesEqual(parts.heic, still)).toBe(true);
+    expect(parts.mov).not.toBeNull();
+    expect(parts.contentIdentifier).toBe(CONTENT_IDENTIFIER);
+  });
 
-    it('extracted stills are real HEIC containers with the fixture dimensions', async () => {
-      const parts = await heicFromLivp(readFixture('livp-deflate.livp'));
-      expect(await isHeic(parts.heic)).toBe(true);
-      const peeked = await getHeicInfo(parts.heic);
-      const direct = await getHeicInfo(still);
-      expect(peeked).not.toBeNull();
-      expect(peeked?.width).toBe(direct?.width);
-      expect(peeked?.height).toBe(direct?.height);
-      expect(peeked?.exif).toEqual(direct?.exif);
-    });
+  it('extracted stills are real HEIC containers with the fixture dimensions', async () => {
+    const parts = await heicFromLivp(readFixture('livp-deflate.livp'));
+    expect(await isHeic(parts.heic)).toBe(true);
+    const peeked = await getHeicInfo(parts.heic);
+    const direct = await getHeicInfo(still);
+    expect(peeked).not.toBeNull();
+    expect(peeked?.width).toBe(direct?.width);
+    expect(peeked?.height).toBe(direct?.height);
+    expect(peeked?.exif).toEqual(direct?.exif);
+  });
 
-    it('accepts Blob input (the resolveInputBytes path)', async () => {
-      const blob = new Blob([readFixture('livp-stored.livp').buffer as ArrayBuffer]);
-      const parts = await heicFromLivp(blob);
-      expect(bytesEqual(parts.heic, still)).toBe(true);
-      expect(await isLivp(blob)).toBe(true);
-    });
+  it('accepts Blob input (the resolveInputBytes path)', async () => {
+    const blob = new Blob([readFixture('livp-stored.livp').buffer as ArrayBuffer]);
+    const parts = await heicFromLivp(blob);
+    expect(bytesEqual(parts.heic, still)).toBe(true);
+    expect(await isLivp(blob)).toBe(true);
+  });
 });
 
 describe('corrupt deflate payload', () => {

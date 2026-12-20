@@ -1,5 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { mockState, resetConvertMocks } from './helpers/convert-mocks';
+import {
+  expectRejectedUpFront,
+  mockState,
+  resetConvertMocks,
+} from './helpers/convert-mocks';
 
 vi.mock('../../src/render/canvas', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../src/render/canvas')>();
@@ -23,20 +27,6 @@ import { HeicConverterError } from '../../src/errors';
 
 const INPUT = new Uint8Array([0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70]);
 
-const expectRejectedUpFront = async (
-  promise: Promise<unknown>,
-  code: string,
-  messagePart?: RegExp
-): Promise<void> => {
-  const error = await promise.catch((e) => e);
-  expect(error).toBeInstanceOf(HeicConverterError);
-  expect((error as HeicConverterError).code).toBe(code);
-  if (messagePart) {
-    expect((error as Error).message).toMatch(messagePart);
-  }
-  expect(mockState.decoderInstances).toHaveLength(0);
-  expect(mockState.renderAndEncodeMock).not.toHaveBeenCalled();
-};
 
 describe('convertHeic — colorSpace/background pass-through', () => {
   beforeEach(() => {
@@ -105,16 +95,9 @@ describe('convertHeic — colorSpace/background validation', () => {
     }
   );
 
-  it.each(['', 42, null, {}, [], '#000'])(
+  it.each(['', 42, null, {}, []])(
     'rejects background %o up front (type check)',
     async (value) => {
-      // '#000' is a VALID string — the type check passes it; this row pins
-      // that only the non-string/empty forms fail here.
-      if (value === '#000') {
-        await convertHeic(INPUT, { background: value });
-        expect(mockState.renderAndEncodeMock).toHaveBeenCalledOnce();
-        return;
-      }
       await expectRejectedUpFront(
         convertHeic(INPUT, { background: value } as never),
         'invalid_input',
@@ -122,6 +105,13 @@ describe('convertHeic — colorSpace/background validation', () => {
       );
     }
   );
+
+  it('passes a valid string through the type check to the render stage', async () => {
+    // The up-front check is type-only; the semantic parse is the pre-decode
+    // canvas gate (pinned at the canvas level in render-options.test.ts).
+    await convertHeic(INPUT, { background: '#000' });
+    expect(mockState.renderAndEncodeMock).toHaveBeenCalledOnce();
+  });
 });
 
 describe('convertMany — background gate', () => {

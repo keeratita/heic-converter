@@ -173,14 +173,17 @@ export async function isHeic(input: HeicInput): Promise<boolean> {
 }
 
 /**
- * Header-only peek: coded dimensions, orientation policy, transform presence,
- * top-level image count, gain-map presence, and brand — read from the
- * container without booting the WASM decoder. The first call lazy-loads the
- * small `dist/inspect-walker-*.mjs` chunk (deploy `dist/` as a whole); every
- * later call is pure JavaScript over the bytes already in memory. This is the
- * recommended pre-decode gate for large uploads: admit or refuse before
- * paying decoder-boot cost, and compare against the decoder's own caps
- * before allocating.
+ * Container peek: coded dimensions, orientation policy, transform presence,
+ * top-level image count, gain-map presence, the Exif metadata summary
+ * ({@link HeicInfo.exif}), and brand — read from the container without
+ * booting the WASM decoder. The orientation/transform/summary facts come
+ * from one whole-buffer `Exif\0\0` + fourcc signature scan (O(n) over the
+ * input, like the transform scan — not a header-only parse). The first call
+ * lazy-loads the small `dist/inspect-walker-*.mjs` chunk (deploy `dist/` as
+ * a whole); every later call is pure JavaScript over the bytes already in
+ * memory. This is the recommended pre-decode gate for large uploads: admit
+ * or refuse before paying decoder-boot cost, and compare against the
+ * decoder's own caps before allocating.
  *
  * Throws `invalid_input` when the input is definitively not HEIC (the
  * {@link isHeic} brand verdict, or an unsupported input type); throws
