@@ -1474,6 +1474,50 @@ describe('worker entry-point validation (main thread)', () => {
     expect(MockWorker.instances).toHaveLength(0);
   });
 
+  it('runs the semantic background gate on the main thread before any worker boot', async () => {
+    // The type check alone passes 'not-a-color'; the semantic parse (throwaway
+    // canvas) must reject it BEFORE a worker boots — the typed `invalid_input`
+    // the docs promise for all APIs, not stringified `worker_failed` after a
+    // full boot. The document mock emulates a real engine: an unparsable
+    // fillStyle assignment is ignored.
+    const originalDocument = global.document;
+    global.document = {
+      createElement: () => {
+        let fillStyle = '#000000';
+        return {
+          width: 0,
+          height: 0,
+          getContext: () => ({
+            get fillStyle() {
+              return fillStyle;
+            },
+            set fillStyle(value: string) {
+              if (/^(#[0-9a-fA-F]{3,8}$|rgba?\()/i.test(value)) fillStyle = value;
+            },
+          }),
+        };
+      },
+    } as unknown as typeof document;
+    try {
+      const error = await convertHeicInWorker(input(), {
+        workerUrl: validateUrl(),
+        background: 'not-a-color',
+      } as never).catch((e) => e);
+      expect(error).toMatchObject({ code: 'invalid_input' });
+      expect((error as Error).message).toContain('background must be a non-empty CSS color');
+      expect(MockWorker.instances).toHaveLength(0); // no boot paid for a bad option
+
+      const batchError = await convertManyInWorker([input()], {
+        workerUrl: validateUrl(),
+        background: 'not-a-color',
+      } as never).catch((e) => e);
+      expect(batchError).toMatchObject({ code: 'invalid_input' });
+      expect(MockWorker.instances).toHaveLength(0);
+    } finally {
+      global.document = originalDocument;
+    }
+  });
+
   it('convertManyInWorker validates batch knobs like convertMany does', async () => {
     // Batch-only knobs go through `validateBatchOptions`, so a malformed one
     // gets the same main-thread rejection `convertMany` gives — not a silently

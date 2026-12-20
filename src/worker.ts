@@ -11,6 +11,7 @@ import { clampPercent, progressCallbackFor, progressGateFor } from './progress';
 import { HeicConverterError } from './errors';
 import { runBoundedBatch } from './batch';
 import { validateBatchOptions, validateConvertOptions, MAX_BATCH_CONCURRENCY } from './validate';
+import { assertBackgroundColor } from './render/canvas';
 
 // Worker-only option validators live here, not in `./validate`: that module is
 // eager, so a validator reading a `WorkerMessages` string there would drag
@@ -284,6 +285,11 @@ export function convertHeicInWorker<S extends OutputShape = 'blob'>(
       // Same up-front validation as the in-process APIs: a typo surfaces its
       // own error code on the main thread instead of stringified `worker_failed`.
       validateConvertOptions(options);
+      // The semantic CSS parse runs here too — the worker realm would reject
+      // it as stringified `worker_failed` after paying a full boot, and the
+      // in-process contract ("an unparsable value rejects up front") is the
+      // one documented for all APIs.
+      assertBackgroundColor(options?.background);
       validateMaxConcurrentWorkers(options?.maxConcurrentWorkers);
       validateTimeoutMs(options?.timeoutMs);
     } catch (error) {
@@ -586,6 +592,10 @@ export async function convertManyInWorker<S extends OutputShape = 'blob'>(
   // through `validateBatchOptions` so both batch entry points enforce the same
   // rules — a knob registered on one side only is the drift it prevents.
   validateConvertOptions(options);
+  // The semantic CSS parse runs on the main thread here too (see
+  // convertHeicInWorker): an unparsable `background` rejects with its own
+  // `invalid_input` before any worker boot, never stringified `worker_failed`.
+  assertBackgroundColor(options.background);
   validateBatchOptions(options);
   validateMaxConcurrentWorkers(options.maxConcurrentWorkers);
   validateTimeoutMs(options.timeoutMs);

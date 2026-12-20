@@ -209,11 +209,9 @@ function staticGraph(entry: string, depPattern: RegExp): Map<string, string> {
 const eagerGraph = (): Map<string, string> => staticGraph('index.mjs', ESM_DEP);
 
 describe.skipIf(!isBuilt && !isCI)('bundle boundaries (requires npm run build)', () => {
-  // Read inside the tests: vitest runs describe callbacks even when the suite
-  // is skipped, so a top-level read would fail a fresh checkout instead of
-  // skipping.
-  const entrySource = (): string => readFileSync(`${DIST}/index.mjs`, 'utf8');
-
+  // Reads happen inside the tests: vitest runs describe callbacks even when
+  // the suite is skipped, so a top-level read would fail a fresh checkout
+  // instead of skipping.
   // ESM and CJS are separate tsup passes — check each so one cannot regress
   // while the other stays deferred.
   it.each(DEFERRED_MODULES)('defers $prefix behind a dynamic import', ({ prefix, min }) => {
@@ -221,7 +219,16 @@ describe.skipIf(!isBuilt && !isCI)('bundle boundaries (requires npm run build)',
     for (const [file, source] of eagerGraph()) {
       expect(new RegExp(`(?:from|import)\\s*["']\\./${chunk}["']`).test(source), `${file} statically imports ${chunk}`).toBe(false);
     }
-    expect(entrySource(), `${chunk} is not reachable from the entry`).toContain(`./${chunk}`);
+    // Reachability = a dynamic reference from SOME file of the eager graph,
+    // not necessarily index.mjs itself: esbuild hoists a module into a shared
+    // chunk once a lazy module imports it too (the worker wrapper's canvas
+    // import did exactly that), which moves the dynamic reference out of the
+    // entry. The static-import check above is the invariant; this proves the
+    // chunk is still wired to the eager graph at all.
+    const referencing = [...eagerGraph()]
+      .filter(([, source]) => source.includes(`./${chunk}`))
+      .map(([file]) => file);
+    expect(referencing, `${chunk} is not reachable from the eager graph`).not.toHaveLength(0);
     const bytes = bytesOf(chunk);
     expect(bytes, `${chunk} is ${bytes} bytes — its code was hoisted into the eager chunk`).toBeGreaterThan(min);
   });
@@ -255,10 +262,14 @@ describe.skipIf(!isBuilt && !isCI)('bundle boundaries (requires npm run build)',
         `${file} statically requires ${chunk}`
       ).toBe(false);
     }
-    const cjsEntry = readFileSync(`${DIST}/index.js`, 'utf8');
     // Presence, not exact syntax: esbuild's CJS `import()` helper form is an
     // implementation detail; the require-walk above already proved deferral.
-    expect(cjsEntry, `${chunk} is not reachable from the CJS entry`).toContain(`./${chunk}`);
+    // Reachability scans the whole CJS eager graph (shared-chunk hoisting can
+    // move the dynamic reference out of index.js — see the ESM test's note).
+    const cjsReferencing = [...staticGraph('index.js', CJS_DEP)]
+      .filter(([, source]) => source.includes(`./${chunk}`))
+      .map(([file]) => file);
+    expect(cjsReferencing, `${chunk} is not reachable from the CJS eager graph`).not.toHaveLength(0);
     const bytes = bytesOf(chunk);
     expect(bytes, `${chunk} is ${bytes} bytes — its code was hoisted into the eager CJS chunk`).toBeGreaterThan(min);
   });
