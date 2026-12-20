@@ -4,14 +4,14 @@
  * from the repo root; it reads `test/fixtures/example.heic`, assembles the
  * ZIPs with node:zlib's `deflateRawSync` (the walker's `DecompressionStream('deflate-raw')`
  * reads exactly this format), and writes the binaries. The fixtures are the
- * committed baseline per the design plan §6/§14 — a real `.livp` is an
- * optional future regression add-on, never a dependency.
+ * committed baseline; a real `.livp` is an optional future regression
+ * add-on, never a dependency.
  *
- * Entry layout mirrors `test/unit/helpers/livp-zip.ts` (CRCs zero — the
- * walker deliberately does not verify them); the MOV carries
- * `com.apple.quicktime.content.identifier` in the real `meta`/`keys`/`ilst`
- * layout (keys: `[version/flags][count]` then `[len]['mdta'][name]` entries;
- * ilst items: `[size]['----'][key index]` wrapping a `data` atom).
+ * The MOV mirrors the REAL Apple Live Photo shape verified against
+ * ExifTool's ProcessMOV/WriteKeys and the forum14874 real-sample dump:
+ * `meta` nested inside `moov`; `keys` = `[version/flags][count]` then
+ * `[len]['mdta'][name]` entries; keyed `ilst` items = `[size][key index u32
+ * AS the type field][data atom]` (no `'----'`, no in-content index).
  */
 import { deflateRawSync } from 'node:zlib';
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -102,18 +102,19 @@ function buildZip(entries) {
   return concat(...locals, cd, eocd);
 }
 
-/** Minimal MOV carrying the ContentIdentifier metadata key. */
+/** Minimal MOV carrying the ContentIdentifier key — the real Apple shape:
+ *  `meta` nested inside `moov`, keyed ilst items with the index as type. */
 function buildMov(contentIdentifier) {
   const ftyp = atom('ftyp', concat(ascii('qt  '), u32(0), ascii('qt  ')));
   const nameBytes = ascii('com.apple.quicktime.content.identifier');
   const keys = atom('keys', concat(u32(0), u32(1), u32(8 + nameBytes.length), ascii('mdta'), nameBytes));
   const valueBytes = ascii(contentIdentifier);
   const data = atom('data', concat(u32(1), u16(0), u16(0), valueBytes));
-  const item = atom('----', concat(u32(1), data));
+  const item = concat(u32(8 + data.length), u32(1), data);
   const ilst = atom('ilst', item);
   const hdlr = atom('hdlr', concat(u32(0), ascii('mdta'), new Uint8Array(8)));
   const meta = atom('meta', concat(u32(0), hdlr, keys, ilst));
-  return concat(ftyp, meta);
+  return concat(ftyp, atom('moov', meta));
 }
 
 // The pairing UUID is fixed so the committed fixture is reproducible; the

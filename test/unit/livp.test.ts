@@ -82,10 +82,14 @@ describe('isLivp — structural verdicts', () => {
     await expectCode(heicFromLivp(located), 'invalid_livp', /ZIP64/);
   });
 
-  it('does not false-positive on the ZIP64 signature inside compressed data', async () => {
-    // `PK\x06\x06` inside a STORED entry's bytes is a collision, not a marker:
-    // the locator check is position-based, so the archive still parses.
-    const collision = Uint8Array.from([0x50, 0x4b, 0x06, 0x06, 0x41, 0x42, 0x43, 0x44]);
+  it('does not false-positive on the ZIP64 locator signature inside compressed data', async () => {
+    // `PK\x06\x07` — the very signature the position-based check looks for —
+    // inside a STORED entry's bytes is a collision, not a marker: the archive
+    // still parses. A window-scan implementation would reject this archive,
+    // so the test discriminates the position-based rule (injecting the EOCD64
+    // RECORD signature `PK\x06\x06` instead would prove nothing — the walker
+    // never checks for it anywhere).
+    const collision = Uint8Array.from([0x50, 0x4b, 0x06, 0x07, 0x41, 0x42, 0x43, 0x44]);
     const zip = buildZip([{ name: 'image.heic', data: collision }]);
     expect(await isLivp(zip)).toBe(true);
     const parts = await heicFromLivp(zip);
@@ -284,6 +288,26 @@ describe('heicFromLivp — extraction', () => {
 });
 
 describe('heicFromLivp — caps and hostile payloads', () => {
+  it('sanitizes the attacker-controlled entry name in the over-cap message', async () => {
+    // Control characters and unbounded length must not reach error.message:
+    // the name is stripped (control chars -> space) and clamped like the
+    // decoder-detail sanitizer in src/wasm/wrapper.ts.
+    // The name must still classify as the still (ends in .heic) — the
+    // hostile payload rides the prefix, where the sanitizer must catch it.
+    const hostileName = `evil\n<img src=x onerror=alert(1)>\u0000\u0007${'x'.repeat(295)}.heic`;
+    const zip = buildZip([
+      { name: hostileName, data: STILL, declaredUncompSize: 300 * 1024 * 1024 },
+    ]);
+    const error = await expectCode(heicFromLivp(zip), 'invalid_livp');
+    const message = (error as Error).message;
+    // Asserting the CONTROL CHARS are gone is the point — same rule waiver
+    // as the walker's sanitizer.
+    // eslint-disable-next-line no-control-regex
+    expect(message).not.toMatch(/[\u0000-\u001f\u007f-\u009f]/);
+    expect(message.length).toBeLessThan(400);
+    expect(message).toContain('over the');
+  });
+
   it('rejects a declared size over the 256 MiB per-entry cap before streaming', async () => {
     const zip = buildZip([
       { name: 'image.heic', data: STILL, declaredUncompSize: 300 * 1024 * 1024 },
@@ -387,8 +411,17 @@ describe('heicFromLivp — contentIdentifier', () => {
     return -1;
   };
 
-  it('reads the identifier from the MOV metadata', async () => {
+  it('reads the identifier from a top-level meta (ISO-BMFF placement)', async () => {
     const parts = await heicFromLivp(zipWithMov(buildMov(UUID)));
+    expect(parts.contentIdentifier).toBe(UUID);
+  });
+
+  it('reads the identifier from a meta nested inside moov (the real Apple shape)', async () => {
+    // ExifTool's Movie table + the forum14874 real-sample dump: Apple Live
+    // Photo MOVs nest `meta` under `moov`. The top-level placement remains
+    // the fallback; both must resolve.
+    const nested = buildMov(UUID, { nestMetaInMoov: true });
+    const parts = await heicFromLivp(zipWithMov(nested));
     expect(parts.contentIdentifier).toBe(UUID);
   });
 
@@ -457,8 +490,10 @@ describe('heicFromLivp — contentIdentifier', () => {
       const payload = concatB(u32b(1), new Uint8Array([0, 0]), new Uint8Array([0, 0]), asciiB(value));
       return concatB(u32b(sizeOverride ?? payload.length + 8), asciiB('data'), payload);
     };
+    // Keyed item: the 1-based key index occupies the TYPE field; the content
+    // begins directly with the data atom (ExifTool's ProcessMOV/WriteKeys).
     const ilstItem = (keyIndex: number, data: Uint8Array): Uint8Array =>
-      qtAtom('----', concatB(u32b(keyIndex), data));
+      concatB(u32b(8 + data.length), u32b(keyIndex), data);
 
     // NUL-padded name: the reader truncates at the NUL and the item resolves.
     const nulPadded = handCraftedMov([
@@ -511,17 +546,25 @@ describe('heicFromLivp — contentIdentifier', () => {
     );
     expect((await heicFromLivp(zipWithMov(headerlessMeta))).contentIdentifier).toBeUndefined();
 
-    // Item whose value is key-index only: no room for a data atom.
-    const indexOnly = handCraftedMov([
+    // Foreign fourcc type field (a non-indexed iTunes-style item): the type
+    // reads as a huge "index" and never matches; the walk skips it.
+    const foreignType = handCraftedMov([
       keysAtom([keyEntry(KEY)]),
       qtAtom('ilst', qtAtom('----', u32b(1))),
     ]);
-    expect((await heicFromLivp(zipWithMov(indexOnly))).contentIdentifier).toBeUndefined();
+    expect((await heicFromLivp(zipWithMov(foreignType))).contentIdentifier).toBeUndefined();
 
-    // Item too small even for the key index: the walk skips it.
+    // Keyed index with no data atom after it: findDataAtom bails, item skipped.
+    const keyedWithoutData = handCraftedMov([
+      keysAtom([keyEntry(KEY)]),
+      qtAtom('ilst', concatB(u32b(8), u32b(1))),
+    ]);
+    expect((await heicFromLivp(zipWithMov(keyedWithoutData))).contentIdentifier).toBeUndefined();
+
+    // Keyed item too small for even the 8-byte header: the walk bails.
     const stubItem = handCraftedMov([
       keysAtom([keyEntry(KEY)]),
-      qtAtom('ilst', qtAtom('----', new Uint8Array(2))),
+      qtAtom('ilst', concatB(u32b(10), u32b(1), new Uint8Array(2))),
     ]);
     expect((await heicFromLivp(zipWithMov(stubItem))).contentIdentifier).toBeUndefined();
 

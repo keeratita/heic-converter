@@ -162,10 +162,19 @@ function atom(type: string, payload: Uint8Array): Uint8Array {
 /**
  * Builds a minimal MOV carrying `com.apple.quicktime.content.identifier` in
  * the real `meta`/`keys`/`ilst` layout (keys: `[version/flags][count]` then
- * `[len]['mdta'][name]` entries; ilst items: `[size]['----'][key index]`
- * wrapping a `data` atom). Omit `contentIdentifier` for the absent-key case.
+ * `[len]['mdta'][name]` entries; ilst keyed items: `[size][key index u32 AS
+ * the type field][data atom]` — ExifTool's ProcessMOV resolves items via
+ * `unpack('N', $tag)` and WriteKeys writes `Set32u($index)` as the atom tag;
+ * there is no `'----'` and no in-content index). `nestMetaInMoov` produces
+ * the real Apple Live Photo shape — `meta` nested inside `moov` (ExifTool's
+ * Movie table + the forum14874 real-sample dump); the default is the
+ * top-level ISO-BMFF placement (ExifTool's Main table). The walker accepts
+ * both.
  */
-export function buildMov(contentIdentifier?: string): Uint8Array {
+export function buildMov(
+  contentIdentifier?: string,
+  options?: { nestMetaInMoov?: boolean }
+): Uint8Array {
   const ftyp = atom('ftyp', concat(ascii('qt  '), u32(0), ascii('qt  ')));
   const metaChildren: Uint8Array[] = [atom('hdlr', concat(u32(0), ascii('mdta'), new Uint8Array(8)))];
   if (contentIdentifier !== undefined) {
@@ -178,11 +187,16 @@ export function buildMov(contentIdentifier?: string): Uint8Array {
     // data atom payload: [format u32][locale u16][region u16][value]; the
     // atom wrapper adds the 16-byte header (size+type+those 8 bytes).
     const data = atom('data', concat(u32(1), u16(0), u16(0), valueBytes));
-    const item = atom('----', concat(u32(1), data));
+    // Keyed item: the 1-based key index occupies the TYPE field; the
+    // content begins directly with the data atom.
+    const item = concat(u32(8 + data.length), u32(1), data);
     const ilst = atom('ilst', item);
     metaChildren.push(keys, ilst);
   }
   const meta = atom('meta', concat(u32(0), ...metaChildren));
+  if (options?.nestMetaInMoov === true) {
+    return concat(ftyp, atom('moov', meta));
+  }
   return concat(ftyp, meta);
 }
 

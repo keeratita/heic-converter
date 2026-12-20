@@ -89,6 +89,20 @@ function invalid(detail: string): never {
   throw new HeicConverterError('invalid_livp', LivpMessages.InvalidLivp(detail));
 }
 
+// ZIP entry names are attacker-controlled bytes decoded byte-wise (any
+// 0x00–0xFF, up to 65,535 bytes) and this is the one place a container
+// string reaches `error.message` — strip control characters and clamp
+// before they get there, the same shape as `sanitizeDecoderDetail` in
+// `src/wasm/wrapper.ts` (a shared module would be a forbidden chunk-to-
+// chunk edge; the walker stays self-contained).
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f]+/g;
+
+function sanitizeEntryName(name: string): string {
+  const cleaned = name.replace(CONTROL_CHARS, ' ').trim();
+  return cleaned.length > 200 ? `${cleaned.slice(0, 197)}...` : cleaned;
+}
+
 function unsupportedDecompression(): never {
   throw new HeicConverterError('unsupported_environment', LivpMessages.DecompressionUnsupported);
 }
@@ -295,7 +309,7 @@ async function extractEntry(bytes: Uint8Array, entry: CdEntry): Promise<Uint8Arr
   }
   if (entry.uncompSize > MAX_LIVP_ENTRY_BYTES) {
     invalid(
-      `entry "${entry.name}" declares ${entry.uncompSize} bytes, over the ${MAX_LIVP_ENTRY_BYTES}-byte cap`
+      `entry "${sanitizeEntryName(entry.name)}" declares ${entry.uncompSize} bytes, over the ${MAX_LIVP_ENTRY_BYTES}-byte cap`
     );
   }
 
@@ -443,7 +457,15 @@ const CONTENT_IDENTIFIER_KEY = 'com.apple.quicktime.content.identifier';
  * MakerNote ContentIdentifier is deliberately not read here.
  */
 function readContentIdentifier(mov: Uint8Array): string | undefined {
-  const meta = findAtom(mov, 0, mov.length, 'meta');
+  // `meta` lives top-level in ISO-BMFF-style files AND nested inside `moov`
+  // in Apple's QuickTime MOVs — ExifTool carries it in both its Main and
+  // Movie tables, and a real iPhone Live Photo dump (forum topic 14874)
+  // nests it under `moov`. Search both placements; the first found wins.
+  let meta = findAtom(mov, 0, mov.length, 'meta');
+  if (meta === null) {
+    const moov = findAtom(mov, 0, mov.length, 'moov');
+    if (moov !== null) meta = findAtom(mov, moov.content, moov.end, 'meta');
+  }
   if (meta === null) return undefined;
   // `meta` is a FullBox: version/flags precede its children.
   const children = meta.content + 4;
@@ -456,21 +478,21 @@ function readContentIdentifier(mov: Uint8Array): string | undefined {
   const targetIndex = names.indexOf(CONTENT_IDENTIFIER_KEY);
   if (targetIndex < 0) return undefined;
 
-  // Walk the item list: each item is `[size][type]` with a value starting
-  // `[key_index u32][data atom]`. Item types vary ('----' and friends); the
-  // key index plus a well-formed `data` atom is the contract. The walk is
-  // self-bounding: every iteration advances `pos` by ≥ 8 bytes.
+  // Walk the item list. A keyed item carries the 1-based key index in its
+  // TYPE field (`[size][keyIndex u32][data atom]` — ExifTool's ProcessMOV
+  // resolves items via `unpack('N', $tag)` and WriteKeys writes
+  // `Set32u($index)` as the atom tag; there is no `'----'` and no
+  // in-content index). Items whose type field is a real fourcc read as a
+  // huge index and never match; the walk is self-bounding (each iteration
+  // advances `pos` by ≥ 8 bytes).
   let pos = ilst.content;
   while (pos + 8 <= ilst.end) {
     const size = u32(mov, pos);
     if (size < 8 || pos + size > ilst.end) return undefined;
-    const valueStart = pos + 8;
-    if (valueStart + 4 <= pos + size) {
-      const keyIndex = u32(mov, valueStart);
-      if (keyIndex === targetIndex + 1) {
-        const data = findDataAtom(mov, valueStart + 4, pos + size);
-        if (data !== undefined) return data;
-      }
+    const keyIndex = u32(mov, pos + 4);
+    if (keyIndex === targetIndex + 1) {
+      const data = findDataAtom(mov, pos + 8, pos + size);
+      if (data !== undefined) return data;
     }
     pos += size;
   }
