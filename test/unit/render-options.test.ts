@@ -114,10 +114,11 @@ describe('assertBackgroundColor — pre-decode semantic gate', () => {
   );
 
   it.each(['#f0f1f2', '#e0e1e2', '#d0d1d2'])(
-    'accepts %s despite equaling a canary (collision-free disambiguation)',
+    'accepts %s (canary-equal and non-canary colors alike)',
     (color) => {
-      // A two-canary scheme would falsely reject these; three distinct
-      // canaries make every valid color move off at least one.
+      // The invariant: a valid candidate's serialization equals at most ONE
+      // distinct canary, so at least one iteration moves fillStyle off the
+      // canary — including a candidate that EQUALS the first canary.
       expect(() => assertBackgroundColor(color)).not.toThrow();
     }
   );

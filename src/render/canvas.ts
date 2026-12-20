@@ -296,12 +296,13 @@ function getContext2D(
  * throwaway 1×1 canvas so an unparsable value rejects with `invalid_input`
  * BEFORE any decoder work (the repo's validate-before-decode rule). An
  * unparsable assignment leaves `fillStyle` unchanged, so the candidate is
- * tried against three distinct canaries: a valid color normalizes to one of
- * them at most (and differs from the others), while an invalid one never
- * moves — three distinct canaries make the verdict collision-free (two
- * would falsely reject a candidate equal to the second canary). DOM-less
- * realms never reach here — the environment gate (`assertEncodeEnvironment`)
- * fires first, as with every canvas-dependent path.
+ * tried against two DISTINCT canaries. The invariant: a valid candidate's
+ * serialization equals at most ONE distinct canary, so at least one
+ * iteration moves `fillStyle` off the canary; an invalid one never moves
+ * (every iteration fails → reject). A third canary would be dead weight —
+ * its iteration only ever runs for unparsable inputs, where it cannot change
+ * the verdict. DOM-less realms never reach here — the environment gate
+ * (`assertEncodeEnvironment`) fires first, as with every canvas-dependent path.
  */
 export function assertBackgroundColor(background?: string): void {
   if (background === undefined) return;
@@ -311,7 +312,7 @@ export function assertBackgroundColor(background?: string): void {
     throw new HeicConverterError('render_encode_failed', Messages.ContextUnavailable);
   }
   let parsed = false;
-  for (const canary of ['#f0f1f2', '#e0e1e2', '#d0d1d2']) {
+  for (const canary of ['#f0f1f2', '#e0e1e2']) {
     ctx.fillStyle = canary;
     ctx.fillStyle = background;
     if (ctx.fillStyle !== canary) {
