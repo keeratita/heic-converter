@@ -127,6 +127,11 @@ export function __resetExifChunkWarning(): void {
   exifChunkWarned = false;
 }
 
+/** @internal Re-arm the one-shot EXIF-strip-withheld warning (tests only). */
+export function __resetExifStripWithheldWarning(): void {
+  exifStripWithheldWarned = false;
+}
+
 /**
  * Computes the target dimensions for the given resize options.
  * `scale` takes precedence over `maxWidth`/`maxHeight`; the latter only
@@ -414,6 +419,24 @@ export function notifyExifChunkLoadFailure(): void {
   }
   exifChunkWarned = true;
   console.warn(Messages.ExifChunkLoadWarning);
+}
+
+let exifStripWithheldWarned = false;
+
+/**
+ * @internal Records a fail-closed EXIF withhold (a requested strip whose
+ * verification failed), warning once per realm. The chunk warning's
+ * indistinguishability principle applies to the structural path too: a
+ * withheld injection must not look like a file with no Exif item — and a
+ * `'safe'` caller silently losing the camera parameters it was promised is
+ * exactly the kind of degradation an operator needs a breadcrumb for.
+ */
+export function notifyExifStripWithheld(): void {
+  if (exifStripWithheldWarned) {
+    return;
+  }
+  exifStripWithheldWarned = true;
+  console.warn(Messages.ExifStripWithheldWarning);
 }
 
 // Re-injects the source EXIF block into freshly encoded JPEG/PNG bytes when

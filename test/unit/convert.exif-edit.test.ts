@@ -17,6 +17,7 @@ import {
   rationalOf,
 } from './helpers/exif-block';
 import { EXIF_TAGS } from '../../src/render/exif';
+import { __resetExifStripWithheldWarning } from '../../src/render/canvas';
 
 vi.mock('../../src/render/canvas', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../src/render/canvas')>();
@@ -381,6 +382,7 @@ describe('convertHeic - exif option validation', () => {
 describe('convertHeic - exif pre-pass before render', () => {
   beforeEach(() => {
     resetConvertMocks();
+    __resetExifStripWithheldWarning();
   });
 
   it('applies set edits and strips before render, passing a shallow copy with nine positional args', async () => {
@@ -566,6 +568,29 @@ describe('convertHeic - exif pre-pass before render', () => {
     expect(args[6]).toBe(false); // withheld
     const passed = args[0] as typeof decoded;
     expect(passed.exif).toBe(decoded.exif); // unedited, just not injected
+  });
+
+  it('warns once per realm when a structural strip refusal withholds injection', async () => {
+    // The chunk warning's indistinguishability principle applies to the
+    // structural path too: a withheld injection must not look like a file
+    // with no Exif item. One-time per realm keeps hostile batches quiet, and
+    // the set-only degrade (no strip requested) never reaches this path.
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const built = buildExif({
+      ifd0: { entries: [{ tag: 0x1234, type: 13, count: 1 }] },
+      exif: { entries: [ASCII(EXIF_TAGS.make, 'OldMake', 12)] },
+    });
+    const decoded = decodedWithBlock(built.block);
+    resetConvertMocks({ decodeImpl: async () => decoded });
+
+    await convertHeic(INPUT, { preserveExif: 'safe' });
+    await convertHeic(INPUT, { preserveExif: 'safe' });
+
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect((warn.mock.calls[0] as string[])[0]).toMatch(/strip could not be verified/);
+    for (const call of mockState.renderAndEncodeMock.mock.calls) {
+      expect((call as unknown[])[6]).toBe(false); // both conversions withheld
+    }
   });
 
   it('keeps the degrade-to-unedited behavior for set-only requests', async () => {

@@ -1178,6 +1178,34 @@ describe('editExifBlock — strip verification (fail-closed contract)', () => {
     expect(result.block).not.toBe(noGps.block); // the serial strip applied
   });
 
+  it('reports UNVERIFIED when one requested strip verifies and the other refuses', () => {
+    // The conjunction is load-bearing: each requested strip's verdict must
+    // survive the other. GPS verifiably absent (nothing to strip) + serial
+    // refused must report false — a refactor that let one verdict overwrite
+    // the other (`stripVerified = gps.verified`) would report true and ship
+    // the unstripped block on the refusing side.
+    const serialRefused = buildExif({
+      ifd0: { entries: [POINTER(EXIF_TAGS.exifIfd, 'exif')] },
+      exif: { entries: [SHORT(EXIF_TAGS.bodySerialNumber, 7)] },
+    });
+    expect(
+      editExifBlockFull(serialRefused.block, { strip: ['gps', 'serial'] }).stripVerified
+    ).toBe(false);
+
+    // Mirror direction: clean serial + refused GPS (external region below
+    // the header) with both strips requested — catches the inverse refactor.
+    const gpsRefused = buildExif({
+      ifd0: {
+        entries: [POINTER(EXIF_TAGS.exifIfd, 'exif'), POINTER(EXIF_TAGS.gpsIfd, 'gps')],
+      },
+      exif: { entries: [ASCII(EXIF_TAGS.bodySerialNumber, 'SERIAL-1', 12)] },
+      gps: { entries: [{ tag: 2, type: 5, count: 1, offset: 4 }] },
+    });
+    expect(
+      editExifBlockFull(gpsRefused.block, { strip: ['gps', 'serial'] }).stripVerified
+    ).toBe(false);
+  });
+
   it('reports UNVERIFIED when the GPS strip is refused (overlap, unparsable, loop)', () => {
     // External region below the header.
     const overlap = buildExif({

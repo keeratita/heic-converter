@@ -112,6 +112,8 @@ describe('Messages', () => {
       expect(Messages.UnsupportedFormat('gif')).toContain('gif');
       expect(Messages.ExifChunkLoadWarning).toContain('dist/exif-');
       expect(Messages.ExifChunkLoadWarning).toContain('EXIF injector chunk could not be loaded');
+      expect(Messages.ExifStripWithheldWarning).toContain('EXIF strip could not be verified');
+      expect(Messages.ExifStripWithheldWarning).toContain('injection is withheld');
     });
   });
 

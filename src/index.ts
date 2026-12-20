@@ -9,6 +9,7 @@ import {
   assertBackgroundColor,
   blobToBase64,
   notifyExifChunkLoadFailure,
+  notifyExifStripWithheld,
 } from './render/canvas';
 import { Messages } from './messages/core';
 import { progressCallbackFor, progressGateFor } from './progress';
@@ -367,6 +368,12 @@ export async function convertHeic<S extends OutputShape = 'blob'>(
         }
         if (!result.stripVerified) {
           withholdExif = true;
+          // The chunk warning's principle applies to the structural path
+          // too: a withheld injection must not look like a file with no Exif
+          // item. stripVerified is false only for a requested strip (set-only
+          // requests are vacuously verified), so the warn never fires for a
+          // caller who asked to keep their metadata.
+          notifyExifStripWithheld();
         }
       }
     }

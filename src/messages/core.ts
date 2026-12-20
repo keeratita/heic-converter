@@ -80,6 +80,9 @@ export const Messages = {
   ExifChunkLoadWarning:
     '@keeratita/heic-converter: the EXIF injector chunk could not be loaded — converted without ' +
     'metadata; serve every file in dist/ together, with dist/exif-*.mjs as JavaScript.',
+  ExifStripWithheldWarning:
+    '@keeratita/heic-converter: the requested EXIF strip could not be verified on this input — ' +
+    'EXIF injection is withheld, so the output carries no EXIF metadata.',
   ScaleInvalid: (value: unknown): string =>
     `Scale must be a positive finite number, got: ${value}`,
   MaxWidthInvalid: (value: unknown): string =>

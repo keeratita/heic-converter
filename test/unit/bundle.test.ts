@@ -19,7 +19,17 @@ const isBuilt = existsSync(`${DIST}/index.mjs`);
 // publicDir would silently delete every guard in this file.
 const isCI = !!process.env.CI;
 
-// 33_000 (from 32_000): the N6 render options' irreducible eager surface —
+// 33_500 (from 33_000): the review round's observable fail-closed withhold —
+// `ExifStripWithheldWarning` + `notifyExifStripWithheld` + its one-shot flag +
+// the `__resetExifStripWithheldWarning` test hook + the pre-pass call site.
+// All irreducibly eager by contract: the warn fires from the main-thread edit
+// pre-pass (the withhold decision must not wait on a lazy chunk), and a
+// withheld injection that looked like "the file had no Exif item" is the exact
+// indistinguishability the chunk warning exists to break — a `'safe'` caller
+// silently losing the camera parameters it was promised needs the breadcrumb.
+// Measured 2026-12-20: CJS 33,250 B, ESM 31,220 B raw / 11,471 gz. ~250 B of
+// headroom keeps the tripwire sensitive.
+// Earlier: 33_000 (from 32_000): the N6 render options' irreducible eager surface —
 // `assertBackgroundColor`'s canary gate (a pre-decode contract: it must reject
 // an unparsable color before any decoder work in all four entry points), the
 // `colorSpace`/`background` union+type validators, two message builders, and
@@ -76,7 +86,7 @@ const isCI = !!process.env.CI;
 // Earlier history: 23_500 (from 23_000)
 // covered the native-chunk breadcrumb and fallback error-class
 // discrimination, which are entry-thread logic for the same reason.
-const EAGER_BUDGET_BYTES = 33_000;
+const EAGER_BUDGET_BYTES = 33_500;
 // A hoisted implementation leaves a re-export stub on the dynamic edge, so the
 // `import()` check alone passes.
 const DEFERRED_CHUNK_MIN_BYTES = 1_000;
