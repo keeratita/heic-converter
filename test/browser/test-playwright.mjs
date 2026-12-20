@@ -204,6 +204,9 @@ async function runDemoConversions(page) {
     },
     { timeout: 10000 }
   );
+  // The matte panel sits low in the form: scroll it into the viewport so the
+  // pointer coordinates land on the canvas rather than below the fold.
+  await page.locator('#matteCanvas').scrollIntoViewIfNeeded();
   const matteBox = await page.locator('#matteCanvas').boundingBox();
   await page.mouse.move(matteBox.x + matteBox.width / 2, matteBox.y + matteBox.height / 2);
   await page.mouse.down();
@@ -216,11 +219,40 @@ async function runDemoConversions(page) {
     () => (document.querySelector('#outFormat')?.textContent ?? '').includes('live preview'),
     { timeout: 15000 }
   );
-  await convertOnDemo(page, { format: 'jpeg', worker: 'main' });
-  console.log('✅ Demo adjustments OK: slider live preview + tuned export settled');
-  // Reset the slider so later runs are untuned.
+  // The dial must VISIBLY change the preview through the depth ramp: moving
+  // it swaps the preview bytes, and f16 (blur 0) restores a fresh sharp
+  // preview instead of leaving the last blurred frame stale.
+  const magneted = await page.evaluate(() => document.querySelector('#previewImg')?.src ?? '');
   await page.fill('#blur', '0');
   await page.dispatchEvent('#blur', 'input');
+  await page.waitForFunction(
+    (prev) => {
+      const img = document.querySelector('#previewImg');
+      return img && img.src && img.src !== prev && img.complete && img.naturalWidth > 0;
+    },
+    magneted,
+    { timeout: 20000 }
+  );
+  // One-click starting guess replaces the matte with an editable ellipse and
+  // re-runs the depth ramp.
+  const guessed = await page.evaluate(() => document.querySelector('#previewImg')?.src ?? '');
+  await page.click('#guessMatte');
+  await page.waitForFunction(
+    (prev) => {
+      const img = document.querySelector('#previewImg');
+      return img && img.src && img.src !== prev && img.complete && img.naturalWidth > 0;
+    },
+    guessed,
+    { timeout: 20000 }
+  );
+  await convertOnDemo(page, { format: 'jpeg', worker: 'main' });
+  console.log('✅ Demo adjustments OK: depth dial previews visibly + tuned export settled');
+  // Clear the matte and restore the default dial position so later runs are
+  // untuned (an armed matte turns the default blur into a 24 px ramp).
+  await page.click('#clearMatte');
+  await page.fill('#blur', '3');
+  await page.dispatchEvent('#blur', 'input');
+  await page.uncheck('#uniformSweep');
 
   // Orientation regressions (moved here when the interactive sandbox page was
   // removed): the EXIF-only file must come out upright PORTRAIT (the canvas

@@ -157,8 +157,12 @@ function schedulePreview() {
     return;
   }
   const adjustments = readAdjustments();
-  if (!adjustments) {
-    return; // back to defaults: the plain result is the Convert button's job
+  // Back to defaults: with a preview on screen, refresh it to the plain
+  // conversion instead of leaving the last adjusted frame stale (dial at f16
+  // must visibly restore the sharp image). No preview yet → the Convert
+  // button is the plain path's home.
+  if (!adjustments && !previewUrl) {
+    return;
   }
   clearTimeout(previewTimer);
   const id = ++previewId;
@@ -171,7 +175,7 @@ function schedulePreview() {
         to: 'jpeg',
         quality: 0.72,
         maxWidth: 480,
-        adjustments,
+        ...(adjustments ? { adjustments } : {}),
       });
       if (id !== previewId || converting) {
         return;
@@ -197,9 +201,10 @@ function updateDepthHint() {
   if (gated) {
     depthHint.hidden = false;
     depthHint.textContent =
-      'Depth dial active but no depth source: paint the subject matte, or tick ' +
-      '"uniform sweep". A uniform sweep blurs the whole frame — subject included — ' +
-      'because without a depth map or a matte there is nothing to grade against.';
+      'Depth dial has no depth source yet: click "Starting guess" (or paint the ' +
+      'subject matte), or tick "uniform sweep". A uniform sweep blurs the whole ' +
+      'frame — subject included — because without a depth map or a matte there is ' +
+      'nothing to grade against.';
   } else {
     depthHint.hidden = true;
   }
@@ -290,10 +295,41 @@ matteCanvas.addEventListener('pointerup', () => {
   // Painting the matte changes the depth source — the preview must follow.
   schedulePreview();
 });
+// Starting guess: an editable center-ellipse matte. One click arms the dial
+// (depth-weighted path live immediately); painting refines or Clear resets.
+// A guess, not detection — subject segmentation needs ML or capture-time
+// depth, neither of which exists in an exported HEIC.
+const guessMatteBtn = document.getElementById('guessMatte');
+guessMatteBtn.addEventListener('click', () => {
+  if (matteCanvas.width === 0 || matteCanvas.height === 0) {
+    return;
+  }
+  const mctx = matteCanvas.getContext('2d');
+  mctx.clearRect(0, 0, matteCanvas.width, matteCanvas.height);
+  mctx.fillStyle = 'rgba(255, 255, 255, 1)';
+  mctx.beginPath();
+  mctx.ellipse(
+    matteCanvas.width / 2,
+    matteCanvas.height / 2,
+    matteCanvas.width * 0.38,
+    matteCanvas.height * 0.45,
+    0,
+    0,
+    Math.PI * 2
+  );
+  mctx.fill();
+  hasMatte = true;
+  updateSubjectBox();
+  updateDepthHint();
+  schedulePreview();
+});
+
 clearMatteBtn.addEventListener('click', () => {
   clearMattePaint();
   updateSubjectBox();
   updateDepthHint();
+  // Clearing removes the depth source: the preview must return to plain.
+  schedulePreview();
 });
 
 function formatBytes(bytes) {
