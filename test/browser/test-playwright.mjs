@@ -184,8 +184,10 @@ async function runDemoConversions(page) {
   // Adjustments tuning: the sliders feed the SAME option the export uses.
   // The debounced live preview must render (480 px JPEG through the same
   // `adjustments` bag), and the export must settle with the tuning attached.
-  // A painted matte stroke turns the blur dial into the depth ramp's outer
-  // radius (mask rides the bag) — the depth pass runs in-browser here.
+  // The depth dial grades from the file's own depth plane (`depthSource`
+  // left unset): `example.heic` carries no depth image, so the library falls
+  // back to the uniform sweep — the dial must still move the preview with
+  // no matte painted (no gate, no auto-arm).
   await page.waitForFunction(
     () => {
       const c = document.querySelector('#matteCanvas');
@@ -193,61 +195,102 @@ async function runDemoConversions(page) {
     },
     { timeout: 20000 }
   );
-  // Auto-arm: moving the aperture dial with no depth source arms the
-  // starting-guess matte (the dial would otherwise do nothing, which reads
-  // as broken). The subject box appearing proves the matte was painted.
+  const uncovered = await page.evaluate(() => document.querySelector('#previewImg')?.src ?? '');
   await page.fill('#blur', '2');
   await page.dispatchEvent('#blur', 'input');
   await page.waitForFunction(
-    () => !document.querySelector('#matteSubjectBox').hidden,
-    { timeout: 10000 }
+    (prev) => {
+      const img = document.querySelector('#previewImg');
+      return (
+        img &&
+        img.src &&
+        img.src !== prev &&
+        img.complete &&
+        img.naturalWidth > 0 &&
+        (document.querySelector('#outFormat')?.textContent ?? '').includes('live preview')
+      );
+    },
+    uncovered,
+    { timeout: 20000 }
   );
-  // The matte panel sits low in the form: scroll it into the viewport so the
-  // pointer coordinates land on the canvas rather than below the fold.
-  await page.locator('#matteCanvas').scrollIntoViewIfNeeded();
-  const matteBox = await page.locator('#matteCanvas').boundingBox();
-  await page.mouse.move(matteBox.x + matteBox.width / 2, matteBox.y + matteBox.height / 2);
-  await page.mouse.down();
-  await page.mouse.move(matteBox.x + matteBox.width / 2 + 60, matteBox.y + matteBox.height / 2 + 30, { steps: 6 });
-  await page.mouse.up();
-  // Painting refines the auto-armed matte: the hint stays cleared and the
-  // preview runs through the depth-weighted path.
-  await page.waitForFunction(() => document.querySelector('#depthHint')?.hidden, { timeout: 10000 });
+  // Tap-to-focus: clicking the preview sets the normalized focus point, shows
+  // the focus ring at the clicked spot (over the image's displayed pixels),
+  // and re-runs the preview with `adjustments.focus` set. `example.heic` has
+  // no depth plane so the grading change is covered by the unit suites; this
+  // pins the demo wiring end-to-end.
+  await page.locator('#previewImg').scrollIntoViewIfNeeded();
+  const previewBox = await page.locator('#previewImg').boundingBox();
+  const clickX = Math.round(previewBox.width * 0.25);
+  const clickY = Math.round(previewBox.height * 0.35);
+  const focusedFrom = await page.evaluate(() => document.querySelector('#previewImg')?.src ?? '');
+  await page.locator('#previewImg').click({ position: { x: clickX, y: clickY } });
   await page.waitForFunction(
-    () => (document.querySelector('#outFormat')?.textContent ?? '').includes('live preview'),
-    { timeout: 15000 }
+    () => {
+      const marker = document.querySelector('#focusMarker');
+      return marker && !marker.hidden;
+    },
+    { timeout: 5000 }
   );
-  // The dial must VISIBLY change the preview through the depth ramp: moving
-  // it swaps the preview bytes, and f16 (blur 0) restores a fresh sharp
-  // preview instead of leaving the last blurred frame stale.
-  const magneted = await page.evaluate(() => document.querySelector('#previewImg')?.src ?? '');
-  await page.fill('#blur', '0');
-  await page.dispatchEvent('#blur', 'input');
+  const markerOffset = await page.evaluate(
+    ({ fx, fy }) => {
+      const img = document.querySelector('#previewImg').getBoundingClientRect();
+      const marker = document.querySelector('#focusMarker').getBoundingClientRect();
+      return {
+        dx: marker.left + marker.width / 2 - (img.left + img.width * fx),
+        dy: marker.top + marker.height / 2 - (img.top + img.height * fy),
+      };
+    },
+    { fx: clickX / previewBox.width, fy: clickY / previewBox.height }
+  );
+  if (Math.abs(markerOffset.dx) > 2 || Math.abs(markerOffset.dy) > 2) {
+    fail(`focus marker off the clicked point by ${markerOffset.dx.toFixed(1)}, ${markerOffset.dy.toFixed(1)} px`);
+  }
   await page.waitForFunction(
     (prev) => {
       const img = document.querySelector('#previewImg');
       return img && img.src && img.src !== prev && img.complete && img.naturalWidth > 0;
     },
-    magneted,
+    focusedFrom,
     { timeout: 20000 }
   );
-  // One-click starting guess replaces the matte with an editable ellipse and
-  // re-runs the depth ramp.
-  const guessed = await page.evaluate(() => document.querySelector('#previewImg')?.src ?? '');
+  // Matte fallback still works when the file has no depth image: a painted
+  // stroke shows the subject box and re-runs the preview through the matte
+  // ramp; Starting guess repaints an editable ellipse and re-runs too.
+  // The matte panel sits low in the form: scroll it into the viewport so the
+  // pointer coordinates land on the canvas rather than below the fold.
+  await page.locator('#matteCanvas').scrollIntoViewIfNeeded();
+  const matteBox = await page.locator('#matteCanvas').boundingBox();
+  const paintedFrom = await page.evaluate(() => document.querySelector('#previewImg')?.src ?? '');
+  await page.mouse.move(matteBox.x + matteBox.width / 2, matteBox.y + matteBox.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(matteBox.x + matteBox.width / 2 + 60, matteBox.y + matteBox.height / 2 + 30, { steps: 6 });
+  await page.mouse.up();
+  await page.waitForFunction(
+    () => !document.querySelector('#matteSubjectBox').hidden,
+    { timeout: 10000 }
+  );
+  await page.waitForFunction(
+    (prev) => {
+      const img = document.querySelector('#previewImg');
+      return img && img.src && img.src !== prev && img.complete && img.naturalWidth > 0;
+    },
+    paintedFrom,
+    { timeout: 20000 }
+  );
+  const guessedFrom = await page.evaluate(() => document.querySelector('#previewImg')?.src ?? '');
   await page.click('#guessMatte');
   await page.waitForFunction(
     (prev) => {
       const img = document.querySelector('#previewImg');
       return img && img.src && img.src !== prev && img.complete && img.naturalWidth > 0;
     },
-    guessed,
+    guessedFrom,
     { timeout: 20000 }
   );
   await convertOnDemo(page, { format: 'jpeg', worker: 'main' });
-  console.log('✅ Demo adjustments OK: depth dial previews visibly + tuned export settled');
+  console.log('✅ Demo adjustments OK: depth dial + tap-to-focus preview, matte fallback, tuned export');
   // Clear the matte and park the dial at f16 (blur 0) so later runs are
-  // untuned — and the dial's auto-arm stays inert (it only fires with a
-  // positive pixel radius), leaving the orientation/cancel runs plain.
+  // untuned; the next file selection resets the focus point/ring.
   await page.click('#clearMatte');
   await page.fill('#blur', '7');
   await page.dispatchEvent('#blur', 'input');
@@ -265,6 +308,9 @@ async function runDemoConversions(page) {
     await page.locator('#fileInput').setInputFiles(path.join(ROOT_DIR, 'test/fixtures', fixture));
     await page.waitForFunction(() =>
       document.querySelector('#status')?.textContent?.includes('File ready'));
+    if (!(await page.locator('#focusMarker').isHidden())) {
+      fail(`focus marker must reset on a new file (${fixture})`);
+    }
     await convertOnDemo(page, { format, maxWidth: 0, worker: 'main' });
     const dims = await page
       .locator('#previewImg')

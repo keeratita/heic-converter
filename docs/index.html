@@ -342,6 +342,21 @@
             text-align: center;
         }
 
+        /* Tap-to-focus marker: a ring drawn over the preview at the chosen
+           focus point (the Photos app's focus indicator, simplified to a
+           ring). Positioned in JS over the image's own pixels, so it tracks
+           the focus regardless of the preview's fitted size. */
+        .focus-marker {
+            position: absolute;
+            width: 46px;
+            height: 46px;
+            border: 2px solid #ffd60a;
+            border-radius: 50%;
+            transform: translate(-50%, -50%);
+            pointer-events: none;
+            box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.45);
+        }
+
         .actions {
             margin-top: 12px;
             display: flex;
@@ -521,8 +536,7 @@
                 <div>
                     <label for="blur">Depth: <span id="blurVal">f4.0</span></label>
                     <input id="blur" type="range" min="0" max="7" step="1" value="3">
-                    <p id="depthHint" class="depth-hint" hidden></p>
-                    <label class="sweep-label"><input id="uniformSweep" type="checkbox"> uniform sweep without a matte</label>
+                    <label class="sweep-label"><input id="uniformSweep" type="checkbox"> uniform sweep (ignore the file's depth)</label>
                 </div>
                 <div>
                     <label for="brightness">Brightness: <span id="brightnessVal">1.00</span></label>
@@ -542,7 +556,7 @@
 
             <div class="matte-wrap" id="matteWrap" hidden>
                 <div class="matte-head">
-                    <span class="matte-label">Mark the subject — brush paints the subject; depth blur ramps outside it</span>
+                    <span class="matte-label">Optional subject matte — fallback when the file has no depth image; use "uniform sweep" to ignore the file's depth</span>
                     <button id="guessMatte" type="button">Starting guess</button>
                     <button id="clearMatte" type="button">Clear matte</button>
                 </div>
@@ -578,6 +592,7 @@
             <div class="preview" id="preview">
                 <span id="previewHint">Your converted image preview appears here.</span>
                 <img id="previewImg" alt="Converted image preview">
+                <div class="focus-marker" id="focusMarker" hidden></div>
             </div>
             <div class="meta" id="outputMeta" hidden>
                 <div><strong>Format:</strong> <span id="outFormat">-</span></div>

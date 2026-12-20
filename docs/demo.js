@@ -25,7 +25,6 @@ const brightnessVal = document.getElementById('brightnessVal');
 const contrastVal = document.getElementById('contrastVal');
 const saturationVal = document.getElementById('saturationVal');
 const matteWrap = document.getElementById('matteWrap');
-const depthHint = document.getElementById('depthHint');
 const uniformSweepEl = document.getElementById('uniformSweep');
 const matteBaseImg = document.getElementById('matteBaseImg');
 const matteCanvas = document.getElementById('matteCanvas');
@@ -37,6 +36,7 @@ const progressEl = document.getElementById('progress');
 const statusEl = document.getElementById('status');
 const previewHint = document.getElementById('previewHint');
 const previewImg = document.getElementById('previewImg');
+const focusMarker = document.getElementById('focusMarker');
 const outputMeta = document.getElementById('outputMeta');
 const outFormat = document.getElementById('outFormat');
 const outSize = document.getElementById('outSize');
@@ -60,6 +60,10 @@ let previewUrl = null;
 let previewTimer = null;
 let previewId = 0;
 let converting = false;
+// Tap-to-focus: normalized {x, y} over the image (0..1), set by clicking the
+// preview. The depth pass reads the file's depth at this point and anchors
+// the sharp region there. Null = the depth pass's own default (image center).
+let focusPoint = null;
 // Matte state: the painted subject mask (depth blur's stand-in for the depth
 // map). `hasMatte` flips on the first stroke; the base preview under the
 // canvas is a small source conversion so the user can see what they mark.
@@ -76,17 +80,17 @@ const DEPTH_BLUR_PX = [64, 48, 36, 24, 16, 8, 3, 0];
 function readAdjustments() {
   const adjustments = {};
   const blur = DEPTH_BLUR_PX[Number(blurEl.value)];
-  // No depth source (no painted matte) and the uniform sweep not opted into:
-  // the dial does NOTHING — a uniform sweep blurs the whole frame, subject
-  // included, and surfacing that by surprise is the trap this gate exists to
-  // prevent. The hint under the dial explains what to do instead.
-  if (blur > 0 && !hasMatte && !uniformSweepEl.checked) {
-    return undefined;
-  }
+  // The depth dial grades from the file's own depth plane (`depthSource` left
+  // unset = the library's 'auto'), so there is no matte gate any more: a
+  // depth-carrying file works on the first dial move, and a file with no
+  // depth image falls back to the uniform sweep (the library's no-source path).
   const brightness = Number(brightnessEl.value);
   const contrast = Number(contrastEl.value);
   const saturation = Number(saturationEl.value);
   if (blur > 0) adjustments.blur = blur;
+  // Tap-to-focus: the normalized click point becomes the depth pass's focus
+  // anchor (the file's depth at that point is the sharp plane).
+  if (blur > 0 && focusPoint) adjustments.focus = focusPoint;
   if (brightness !== 1) adjustments.brightness = brightness;
   if (contrast !== 1) adjustments.contrast = contrast;
   if (saturation !== 1) adjustments.saturation = saturation;
@@ -96,9 +100,10 @@ function readAdjustments() {
   if (Object.keys(adjustments).length === 0) {
     return undefined;
   }
-  // A painted matte turns `blur` from a uniform sweep into the depth ramp's
-  // outer radius — the mask rides the bag at its painted resolution (the
-  // library scales it onto the target raster).
+  // A painted matte is a fallback depth source when the file carries no depth
+  // image, and an extra subject protection on top of the plane ramp when it
+  // does — the mask rides the bag at its painted resolution (the library
+  // scales it onto the target raster).
   if (hasMatte && blur > 0) {
     const mctx = matteCanvas.getContext('2d');
     const painted = mctx.getImageData(0, 0, matteCanvas.width, matteCanvas.height);
@@ -108,12 +113,18 @@ function readAdjustments() {
       data: painted.data,
     };
   }
-  // The demo's only depth sources are the painted matte and the uniform
-  // sweep; pinning `depthSource: 'mask'` keeps a container depth image from
-  // silently changing the dial's meaning (and keeps live previews from
-  // booting a depth probe). Library callers can leave it unset to grade from
-  // the file's own depth plane when one exists.
-  adjustments.depthSource = 'mask';
+  // Depth source: normally leave `depthSource` unset so the render stage
+  // prefers the file's OWN depth plane when the container carries one
+  // (`'auto'` is the library default), falling back to the painted matte and
+  // then the uniform sweep. The demo used to pin `'mask'`; with a real
+  // depth-carrying file in hand, grading from the file is the point — a
+  // manually painted matte then only reinforces the subject on top of the
+  // plane ramp. The "uniform sweep" opt-in pins `'mask'` to skip the
+  // container probe, so (with no matte) the blur stays the uniform sweep the
+  // checkbox promises.
+  if (uniformSweepEl.checked) {
+    adjustments.depthSource = 'mask';
+  }
   return adjustments;
 }
 
@@ -123,6 +134,37 @@ function updateAdjustmentLabels() {
   contrastVal.textContent = Number(contrastEl.value).toFixed(2);
   saturationVal.textContent = Number(saturationEl.value).toFixed(2);
 }
+
+// Tap-to-focus: clicking the preview sets the normalized focus point; the
+// depth pass reads the file's depth there and re-anchors the sharp region.
+// The marker is positioned over the image's own pixels (bounding rect), so
+// it tracks the focus at any fitted preview size.
+function updateFocusMarker() {
+  if (!focusPoint || !previewImg.naturalWidth) {
+    focusMarker.hidden = true;
+    return;
+  }
+  const containerRect = previewImg.parentElement.getBoundingClientRect();
+  const imgRect = previewImg.getBoundingClientRect();
+  focusMarker.hidden = false;
+  focusMarker.style.left = `${imgRect.left - containerRect.left + focusPoint.x * imgRect.width}px`;
+  focusMarker.style.top = `${imgRect.top - containerRect.top + focusPoint.y * imgRect.height}px`;
+}
+
+previewImg.addEventListener('click', (event) => {
+  if (!previewImg.naturalWidth) {
+    return;
+  }
+  const rect = previewImg.getBoundingClientRect();
+  focusPoint = {
+    x: Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width)),
+    y: Math.min(1, Math.max(0, (event.clientY - rect.top) / rect.height)),
+  };
+  updateFocusMarker();
+  schedulePreview();
+});
+previewImg.addEventListener('load', updateFocusMarker);
+window.addEventListener('resize', updateFocusMarker);
 
 // The subject box outlines the painted matte's bounds — the Photos app's
 // subject rectangle, derived from the mask rather than detected (detection
@@ -206,30 +248,16 @@ function schedulePreview() {
   }, 350);
 }
 
-function updateDepthHint() {
-  // Pixel radius (not the stop index): the hint tracks the same "is there
-  // blur to grade" condition as the gate and the dial's auto-arm, so f16
-  // (blur 0) never claims a missing depth source.
-  const gated = DEPTH_BLUR_PX[Number(blurEl.value)] > 0 && !hasMatte && !uniformSweepEl.checked;
-  if (gated) {
-    depthHint.hidden = false;
-    depthHint.textContent =
-      'Depth dial has no depth source yet: click "Starting guess" (or paint the ' +
-      'subject matte), or tick "uniform sweep". This demo grades from the painted ' +
-      'matte; a uniform sweep blurs the whole frame — subject included.';
-  } else {
-    depthHint.hidden = true;
-  }
-}
+// The old "no depth source" hint is gone: the dial now grades from the file's
+// own depth plane, so there is no matte-gated empty state to explain.
 
 uniformSweepEl.addEventListener('change', () => {
-  updateDepthHint();
   schedulePreview();
 });
 
-// Paints the editable center-ellipse subject matte (the "Starting guess")
-// and arms the dial. Returns false when the matte canvas is not sized yet
-// (the base preview has not loaded), so the caller can fall back to the hint.
+// Paints the editable center-ellipse subject matte (the "Starting guess").
+// Returns false when the matte canvas is not sized yet (the base preview has
+// not loaded), so the caller can skip the paint.
 // A guess, not detection — subject segmentation needs ML or capture-time
 // depth, neither of which exists in an exported HEIC.
 function paintStartingGuessMatte() {
@@ -256,24 +284,7 @@ function paintStartingGuessMatte() {
 
 for (const el of [blurEl, brightnessEl, contrastEl, saturationEl]) {
   el.addEventListener('input', () => {
-    // Moving the aperture dial with no depth source would do nothing (the
-    // gate in readAdjustments), which reads as a broken dial. Auto-arm the
-    // starting-guess matte so the depth ramp is live immediately; the guess
-    // is an editable stand-in the user can refine or Clear. Only the dial
-    // arms — the tone sliders never paint — and it checks the pixel radius
-    // (not the stop index), so f16 (blur 0) stays inert.
-    if (
-      el === blurEl &&
-      DEPTH_BLUR_PX[Number(blurEl.value)] > 0 &&
-      !hasMatte &&
-      !uniformSweepEl.checked
-    ) {
-      if (paintStartingGuessMatte()) {
-        updateSubjectBox();
-      }
-    }
     updateAdjustmentLabels();
-    updateDepthHint();
     schedulePreview();
   });
 }
@@ -346,12 +357,11 @@ matteCanvas.addEventListener('pointermove', (event) => {
 matteCanvas.addEventListener('pointerup', () => {
   mattePainting = false;
   updateSubjectBox();
-  updateDepthHint();
   // Painting the matte changes the depth source — the preview must follow.
   schedulePreview();
 });
-// Starting guess: one click paints the editable center-ellipse matte and arms
-// the dial (the same path the dial's auto-arm uses); painting refines it,
+// Starting guess: one click paints the editable center-ellipse matte (the
+// fallback depth source when the file carries none); painting refines it,
 // Clear resets.
 const guessMatteBtn = document.getElementById('guessMatte');
 guessMatteBtn.addEventListener('click', () => {
@@ -359,15 +369,14 @@ guessMatteBtn.addEventListener('click', () => {
     return;
   }
   updateSubjectBox();
-  updateDepthHint();
   schedulePreview();
 });
 
 clearMatteBtn.addEventListener('click', () => {
   clearMattePaint();
   updateSubjectBox();
-  updateDepthHint();
-  // Clearing removes the depth source: the preview must return to plain.
+  // Clearing removes the painted matte: a file with its own depth plane keeps
+  // grading from it; one without falls back to the uniform sweep.
   schedulePreview();
 });
 
@@ -398,6 +407,10 @@ function resetOutput() {
   }
   previewImg.style.display = 'none';
   previewImg.removeAttribute('src');
+  // A new file gets a fresh focus: the tap marker resets to hidden (the
+  // depth pass then anchors at its own default, the image center).
+  focusPoint = null;
+  focusMarker.hidden = true;
   previewHint.hidden = false;
   outputMeta.hidden = true;
   download.classList.remove('enabled');
