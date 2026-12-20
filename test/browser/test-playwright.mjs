@@ -193,13 +193,25 @@ async function runDemoConversions(page) {
     },
     { timeout: 20000 }
   );
+  // Gated dial: before the matte is painted the dial must not blur the
+  // frame — the hint under it explains what to do instead.
+  await page.fill('#blur', '2');
+  await page.dispatchEvent('#blur', 'input');
+  await page.waitForFunction(
+    () => {
+      const hint = document.querySelector('#depthHint');
+      return hint && !hint.hidden;
+    },
+    { timeout: 10000 }
+  );
   const matteBox = await page.locator('#matteCanvas').boundingBox();
   await page.mouse.move(matteBox.x + matteBox.width / 2, matteBox.y + matteBox.height / 2);
   await page.mouse.down();
   await page.mouse.move(matteBox.x + matteBox.width / 2 + 60, matteBox.y + matteBox.height / 2 + 30, { steps: 6 });
   await page.mouse.up();
-  await page.fill('#blur', '2'); // f2.8 — the dial's mid-range stop
-  await page.dispatchEvent('#blur', 'input');
+  // Painting the matte arms the dial: the hint clears and the preview runs
+  // through the depth-weighted path.
+  await page.waitForFunction(() => document.querySelector('#depthHint')?.hidden, { timeout: 10000 });
   await page.waitForFunction(
     () => (document.querySelector('#outFormat')?.textContent ?? '').includes('live preview'),
     { timeout: 15000 }

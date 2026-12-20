@@ -205,6 +205,30 @@
             margin-top: 14px;
         }
 
+        .depth-hint {
+          margin-top: 6px;
+          font-size: 0.82rem;
+          line-height: 1.4;
+          color: var(--accent);
+        }
+
+        .sweep-label {
+          display: flex;
+          gap: 6px;
+          align-items: center;
+          margin-top: 6px;
+          font-size: 0.8rem;
+          letter-spacing: 0;
+          text-transform: none;
+          color: var(--muted);
+        }
+
+        .sweep-label input {
+          width: 16px;
+          height: 16px;
+          accent-color: var(--primary);
+        }
+
         .matte-head {
             display: flex;
             align-items: center;
@@ -497,6 +521,8 @@
                 <div>
                     <label for="blur">Depth: <span id="blurVal">f4.0</span></label>
                     <input id="blur" type="range" min="0" max="7" step="1" value="3">
+                    <p id="depthHint" class="depth-hint" hidden></p>
+                    <label class="sweep-label"><input id="uniformSweep" type="checkbox"> uniform sweep without a matte</label>
                 </div>
                 <div>
                     <label for="brightness">Brightness: <span id="brightnessVal">1.00</span></label>

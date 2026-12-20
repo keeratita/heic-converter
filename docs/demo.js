@@ -25,6 +25,8 @@ const brightnessVal = document.getElementById('brightnessVal');
 const contrastVal = document.getElementById('contrastVal');
 const saturationVal = document.getElementById('saturationVal');
 const matteWrap = document.getElementById('matteWrap');
+const depthHint = document.getElementById('depthHint');
+const uniformSweepEl = document.getElementById('uniformSweep');
 const matteBaseImg = document.getElementById('matteBaseImg');
 const matteCanvas = document.getElementById('matteCanvas');
 const clearMatteBtn = document.getElementById('clearMatte');
@@ -74,6 +76,13 @@ const DEPTH_BLUR_PX = [64, 48, 36, 24, 16, 8, 3, 0];
 function readAdjustments() {
   const adjustments = {};
   const blur = DEPTH_BLUR_PX[Number(blurEl.value)];
+  // No depth source (no painted matte) and the uniform sweep not opted into:
+  // the dial does NOTHING — a uniform sweep blurs the whole frame, subject
+  // included, and surfacing that by surprise is the trap this gate exists to
+  // prevent. The hint under the dial explains what to do instead.
+  if (blur > 0 && !hasMatte && !uniformSweepEl.checked) {
+    return undefined;
+  }
   const brightness = Number(brightnessEl.value);
   const contrast = Number(contrastEl.value);
   const saturation = Number(saturationEl.value);
@@ -183,9 +192,28 @@ function schedulePreview() {
   }, 350);
 }
 
+function updateDepthHint() {
+  const gated = Number(blurEl.value) > 0 && !hasMatte && !uniformSweepEl.checked;
+  if (gated) {
+    depthHint.hidden = false;
+    depthHint.textContent =
+      'Depth dial active but no depth source: paint the subject matte, or tick ' +
+      '"uniform sweep". A uniform sweep blurs the whole frame — subject included — ' +
+      'because without a depth map or a matte there is nothing to grade against.';
+  } else {
+    depthHint.hidden = true;
+  }
+}
+
+uniformSweepEl.addEventListener('change', () => {
+  updateDepthHint();
+  schedulePreview();
+});
+
 for (const el of [blurEl, brightnessEl, contrastEl, saturationEl]) {
   el.addEventListener('input', () => {
     updateAdjustmentLabels();
+    updateDepthHint();
     schedulePreview();
   });
 }
@@ -258,10 +286,14 @@ matteCanvas.addEventListener('pointermove', (event) => {
 matteCanvas.addEventListener('pointerup', () => {
   mattePainting = false;
   updateSubjectBox();
+  updateDepthHint();
+  // Painting the matte changes the depth source — the preview must follow.
+  schedulePreview();
 });
 clearMatteBtn.addEventListener('click', () => {
   clearMattePaint();
   updateSubjectBox();
+  updateDepthHint();
 });
 
 function formatBytes(bytes) {
