@@ -24,11 +24,11 @@ const blurVal = document.getElementById('blurVal');
 const brightnessVal = document.getElementById('brightnessVal');
 const contrastVal = document.getElementById('contrastVal');
 const saturationVal = document.getElementById('saturationVal');
-const matteWrap = document.getElementById('matteWrap');
+const focusWrap = document.getElementById('focusWrap');
 const uniformSweepEl = document.getElementById('uniformSweep');
-const matteBaseImg = document.getElementById('matteBaseImg');
-const matteCanvas = document.getElementById('matteCanvas');
-const clearMatteBtn = document.getElementById('clearMatte');
+const focusBaseImg = document.getElementById('focusBaseImg');
+const focusBaseMarker = document.getElementById('focusBaseMarker');
+const resetFocusBtn = document.getElementById('resetFocus');
 const infoPanel = document.getElementById('infoPanel');
 const convertBtn = document.getElementById('convert');
 const cancelBtn = document.getElementById('cancel');
@@ -64,12 +64,9 @@ let converting = false;
 // preview. The depth pass reads the file's depth at this point and anchors
 // the sharp region there. Null = the depth pass's own default (image center).
 let focusPoint = null;
-// Matte state: the painted subject mask (depth blur's stand-in for the depth
-// map). `hasMatte` flips on the first stroke; the base preview under the
-// canvas is a small source conversion so the user can see what they mark.
-let matteUrl = null;
-let hasMatte = false;
-let mattePainting = false;
+// The focus panel's base preview is a small source conversion so the user can
+// pick a focus point before the live output preview exists.
+let focusBaseUrl = null;
 
 // The depth dial speaks camera stops (the Photos app's f-stop language),
 // mapped monotonically to the library's pixel radius: smaller f = shallower
@@ -100,28 +97,12 @@ function readAdjustments() {
   if (Object.keys(adjustments).length === 0) {
     return undefined;
   }
-  // A painted matte is a fallback depth source when the file carries no depth
-  // image, and an extra subject protection on top of the plane ramp when it
-  // does — the mask rides the bag at its painted resolution (the library
-  // scales it onto the target raster).
-  if (hasMatte && blur > 0) {
-    const mctx = matteCanvas.getContext('2d');
-    const painted = mctx.getImageData(0, 0, matteCanvas.width, matteCanvas.height);
-    adjustments.depthMask = {
-      width: matteCanvas.width,
-      height: matteCanvas.height,
-      data: painted.data,
-    };
-  }
   // Depth source: normally leave `depthSource` unset so the render stage
   // prefers the file's OWN depth plane when the container carries one
-  // (`'auto'` is the library default), falling back to the painted matte and
-  // then the uniform sweep. The demo used to pin `'mask'`; with a real
-  // depth-carrying file in hand, grading from the file is the point — a
-  // manually painted matte then only reinforces the subject on top of the
-  // plane ramp. The "uniform sweep" opt-in pins `'mask'` to skip the
-  // container probe, so (with no matte) the blur stays the uniform sweep the
-  // checkbox promises.
+  // (`'auto'` is the library default), falling back to the uniform sweep when
+  // the file has no depth image. The "uniform sweep" opt-in pins `'mask'` to
+  // skip the container probe; the demo paints no matte, so the library has no
+  // depth source and keeps the uniform sweep the checkbox promises.
   if (uniformSweepEl.checked) {
     adjustments.depthSource = 'mask';
   }
@@ -137,72 +118,53 @@ function updateAdjustmentLabels() {
 
 // Tap-to-focus: clicking the preview sets the normalized focus point; the
 // depth pass reads the file's depth there and re-anchors the sharp region.
-// The marker is positioned over the image's own pixels (bounding rect), so
-// it tracks the focus at any fitted preview size.
-function updateFocusMarker() {
-  if (!focusPoint || !previewImg.naturalWidth) {
-    focusMarker.hidden = true;
+// Each marker is positioned over its image's own pixels (bounding rect), so
+// it tracks the focus at any fitted size — the output preview and the focus
+// panel's base preview share the same state and stay in sync.
+function placeFocusMarker(img, marker, container) {
+  if (!focusPoint || !img.naturalWidth) {
+    marker.hidden = true;
     return;
   }
-  const containerRect = previewImg.parentElement.getBoundingClientRect();
-  const imgRect = previewImg.getBoundingClientRect();
-  focusMarker.hidden = false;
-  focusMarker.style.left = `${imgRect.left - containerRect.left + focusPoint.x * imgRect.width}px`;
-  focusMarker.style.top = `${imgRect.top - containerRect.top + focusPoint.y * imgRect.height}px`;
+  const containerRect = container.getBoundingClientRect();
+  const imgRect = img.getBoundingClientRect();
+  marker.hidden = false;
+  marker.style.left = `${imgRect.left - containerRect.left + focusPoint.x * imgRect.width}px`;
+  marker.style.top = `${imgRect.top - containerRect.top + focusPoint.y * imgRect.height}px`;
 }
 
-previewImg.addEventListener('click', (event) => {
-  if (!previewImg.naturalWidth) {
+function updateFocusMarker() {
+  placeFocusMarker(previewImg, focusMarker, previewImg.parentElement);
+  placeFocusMarker(focusBaseImg, focusBaseMarker, focusBaseImg.parentElement);
+}
+
+function setFocusFromClick(event, img) {
+  if (converting || !img.naturalWidth) {
     return;
   }
-  const rect = previewImg.getBoundingClientRect();
+  const rect = img.getBoundingClientRect();
   focusPoint = {
     x: Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width)),
     y: Math.min(1, Math.max(0, (event.clientY - rect.top) / rect.height)),
   };
   updateFocusMarker();
   schedulePreview();
-});
-previewImg.addEventListener('load', updateFocusMarker);
-window.addEventListener('resize', updateFocusMarker);
-
-// The subject box outlines the painted matte's bounds — the Photos app's
-// subject rectangle, derived from the mask rather than detected (detection
-// needs ML or capture-time depth; neither exists here). Sampled every 2 px:
-// the matte canvas is small and this runs once per stroke.
-function updateSubjectBox() {
-  const box = document.getElementById('matteSubjectBox');
-  const width = matteCanvas.width;
-  const height = matteCanvas.height;
-  if (!hasMatte || width === 0 || height === 0) {
-    box.hidden = true;
-    return;
-  }
-  const painted = matteCanvas.getContext('2d').getImageData(0, 0, width, height).data;
-  let minX = width;
-  let minY = height;
-  let maxX = -1;
-  let maxY = -1;
-  for (let y = 0; y < height; y += 2) {
-    for (let x = 0; x < width; x += 2) {
-      if (painted[(y * width + x) * 4 + 3] > 0) {
-        if (x < minX) minX = x;
-        if (x > maxX) maxX = x;
-        if (y < minY) minY = y;
-        if (y > maxY) maxY = y;
-      }
-    }
-  }
-  if (maxX < 0) {
-    box.hidden = true;
-    return;
-  }
-  box.hidden = false;
-  box.style.left = `${minX}px`;
-  box.style.top = `${minY}px`;
-  box.style.width = `${maxX - minX + 1}px`;
-  box.style.height = `${maxY - minY + 1}px`;
 }
+
+function resetFocus() {
+  focusPoint = null;
+  updateFocusMarker();
+}
+
+previewImg.addEventListener('click', (event) => setFocusFromClick(event, previewImg));
+focusBaseImg.addEventListener('click', (event) => setFocusFromClick(event, focusBaseImg));
+previewImg.addEventListener('load', updateFocusMarker);
+focusBaseImg.addEventListener('load', updateFocusMarker);
+window.addEventListener('resize', updateFocusMarker);
+resetFocusBtn.addEventListener('click', () => {
+  resetFocus();
+  schedulePreview();
+});
 
 function schedulePreview() {
   if (converting || !selectedFile || !conversionInput) {
@@ -248,39 +210,9 @@ function schedulePreview() {
   }, 350);
 }
 
-// The old "no depth source" hint is gone: the dial now grades from the file's
-// own depth plane, so there is no matte-gated empty state to explain.
-
 uniformSweepEl.addEventListener('change', () => {
   schedulePreview();
 });
-
-// Paints the editable center-ellipse subject matte (the "Starting guess").
-// Returns false when the matte canvas is not sized yet (the base preview has
-// not loaded), so the caller can skip the paint.
-// A guess, not detection — subject segmentation needs ML or capture-time
-// depth, neither of which exists in an exported HEIC.
-function paintStartingGuessMatte() {
-  if (matteCanvas.width === 0 || matteCanvas.height === 0) {
-    return false;
-  }
-  const mctx = matteCanvas.getContext('2d');
-  mctx.clearRect(0, 0, matteCanvas.width, matteCanvas.height);
-  mctx.fillStyle = 'rgba(255, 255, 255, 1)';
-  mctx.beginPath();
-  mctx.ellipse(
-    matteCanvas.width / 2,
-    matteCanvas.height / 2,
-    matteCanvas.width * 0.38,
-    matteCanvas.height * 0.45,
-    0,
-    0,
-    Math.PI * 2
-  );
-  mctx.fill();
-  hasMatte = true;
-  return true;
-}
 
 for (const el of [blurEl, brightnessEl, contrastEl, saturationEl]) {
   el.addEventListener('input', () => {
@@ -289,96 +221,40 @@ for (const el of [blurEl, brightnessEl, contrastEl, saturationEl]) {
   });
 }
 
-// The matte panel's base preview: a small source conversion so the user can
-// see what they are marking. The canvas overlays the img 1:1, so painted
-// coordinates ARE the mask's own pixels (the library scales the mask onto
-// the target raster).
-function loadMatteBase(input) {
-  matteWrap.hidden = false;
-  clearMattePaint();
+// The focus panel's base preview: a small source conversion so the user can
+// pick a focus point before the live output preview has rendered. Clicking it
+// feeds the same `focusPoint` state as the output preview's tap-to-focus.
+function loadFocusBase(input) {
+  focusWrap.hidden = false;
+  focusBaseImg.style.display = 'none';
+  focusBaseMarker.hidden = true;
   const id = conversionId;
   convertHeic(input, { to: 'jpeg', quality: 0.7, maxWidth: 480 })
     .then((blob) => {
       if (id !== conversionId) {
         return;
       }
-      if (matteUrl) {
-        URL.revokeObjectURL(matteUrl);
+      if (focusBaseUrl) {
+        URL.revokeObjectURL(focusBaseUrl);
       }
-      matteUrl = URL.createObjectURL(blob);
-      matteBaseImg.src = matteUrl;
-      matteBaseImg.onload = () => {
+      focusBaseUrl = URL.createObjectURL(blob);
+      focusBaseImg.src = focusBaseUrl;
+      focusBaseImg.onload = () => {
         if (id !== conversionId) {
           return;
         }
-        matteBaseImg.style.display = 'block';
-        matteCanvas.width = matteBaseImg.clientWidth;
-        matteCanvas.height = matteBaseImg.clientHeight;
+        focusBaseImg.style.display = 'block';
+        updateFocusMarker();
       };
     })
     .catch(() => {
       if (id !== conversionId) {
         return;
       }
-      // The matte panel is auxiliary: a failed base preview leaves it hidden.
-      matteWrap.hidden = true;
+      // The focus panel is auxiliary: a failed base preview leaves it hidden.
+      focusWrap.hidden = true;
     });
 }
-
-function clearMattePaint() {
-  hasMatte = false;
-  const mctx = matteCanvas.getContext('2d');
-  mctx.clearRect(0, 0, matteCanvas.width, matteCanvas.height);
-  updateSubjectBox();
-}
-
-function paintAt(event) {
-  const rect = matteCanvas.getBoundingClientRect();
-  const x = ((event.clientX - rect.left) / rect.width) * matteCanvas.width;
-  const y = ((event.clientY - rect.top) / rect.height) * matteCanvas.height;
-  const mctx = matteCanvas.getContext('2d');
-  mctx.fillStyle = 'rgba(255, 255, 255, 1)';
-  mctx.beginPath();
-  mctx.arc(x, y, 24, 0, Math.PI * 2);
-  mctx.fill();
-  hasMatte = true;
-}
-
-matteCanvas.addEventListener('pointerdown', (event) => {
-  mattePainting = true;
-  matteCanvas.setPointerCapture(event.pointerId);
-  paintAt(event);
-});
-matteCanvas.addEventListener('pointermove', (event) => {
-  if (mattePainting) {
-    paintAt(event);
-  }
-});
-matteCanvas.addEventListener('pointerup', () => {
-  mattePainting = false;
-  updateSubjectBox();
-  // Painting the matte changes the depth source — the preview must follow.
-  schedulePreview();
-});
-// Starting guess: one click paints the editable center-ellipse matte (the
-// fallback depth source when the file carries none); painting refines it,
-// Clear resets.
-const guessMatteBtn = document.getElementById('guessMatte');
-guessMatteBtn.addEventListener('click', () => {
-  if (!paintStartingGuessMatte()) {
-    return;
-  }
-  updateSubjectBox();
-  schedulePreview();
-});
-
-clearMatteBtn.addEventListener('click', () => {
-  clearMattePaint();
-  updateSubjectBox();
-  // Clearing removes the painted matte: a file with its own depth plane keeps
-  // grading from it; one without falls back to the uniform sweep.
-  schedulePreview();
-});
 
 function formatBytes(bytes) {
   if (bytes < 1024) return `${bytes} B`;
@@ -407,9 +283,9 @@ function resetOutput() {
   }
   previewImg.style.display = 'none';
   previewImg.removeAttribute('src');
-  // A new file gets a fresh focus: the tap marker resets to hidden (the
-  // depth pass then anchors at its own default, the image center).
-  focusPoint = null;
+  // Hide the preview ring while the output slot is empty; the focus point
+  // itself survives (a conversion must keep the chosen focus for its export
+  // and the focus panel keeps showing where it is).
   focusMarker.hidden = true;
   previewHint.hidden = false;
   outputMeta.hidden = true;
@@ -438,6 +314,7 @@ function setControlsEnabled(enabled) {
   brightnessEl.disabled = !enabled;
   contrastEl.disabled = !enabled;
   saturationEl.disabled = !enabled;
+  resetFocusBtn.disabled = !enabled;
   cancelBtn.hidden = enabled;
 }
 
@@ -541,6 +418,9 @@ async function setFile(file) {
   // stale completion must never repopulate cleared UI.
   conversionId++;
   const id = conversionId;
+  // A new file gets a fresh focus: markers reset to hidden and the depth
+  // pass anchors at its own default (the image center).
+  resetFocus();
 
   const reject = (message) => {
     // Clear any previous selection so the UI cannot keep acting on a stale file.
@@ -548,11 +428,12 @@ async function setFile(file) {
     conversionInput = null;
     fileMeta.hidden = true;
     infoPanel.hidden = true;
-    matteWrap.hidden = true;
-    if (matteUrl) {
-      URL.revokeObjectURL(matteUrl);
-      matteUrl = null;
+    focusWrap.hidden = true;
+    if (focusBaseUrl) {
+      URL.revokeObjectURL(focusBaseUrl);
+      focusBaseUrl = null;
     }
+    focusBaseImg.removeAttribute('src');
     convertBtn.disabled = true;
     fileInput.value = ''; // allow re-selecting the same file later
     resetOutput();
@@ -629,7 +510,7 @@ async function setFile(file) {
   setControlsEnabled(true);
   setStatus(`File ready. ${readyNote}Choose output settings and convert.`);
   peekContainer(input, extraRows);
-  loadMatteBase(input);
+  loadFocusBase(input);
 }
 
 // Clicks are handled natively by the `<label for="fileInput">` wrapper — a

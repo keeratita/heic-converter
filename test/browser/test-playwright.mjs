@@ -188,10 +188,12 @@ async function runDemoConversions(page) {
   // left unset): `example.heic` carries no depth image, so the library falls
   // back to the uniform sweep — the dial must still move the preview with
   // no matte painted (no gate, no auto-arm).
+  // The focus panel's base preview loads so the user can pick a focus point
+  // before touching the dial.
   await page.waitForFunction(
     () => {
-      const c = document.querySelector('#matteCanvas');
-      return c && c.width > 0 && c.height > 0;
+      const img = document.querySelector('#focusBaseImg');
+      return img && img.complete && img.naturalWidth > 0 && img.clientWidth > 0;
     },
     { timeout: 20000 }
   );
@@ -235,15 +237,27 @@ async function runDemoConversions(page) {
     ({ fx, fy }) => {
       const img = document.querySelector('#previewImg').getBoundingClientRect();
       const marker = document.querySelector('#focusMarker').getBoundingClientRect();
+      const base = document.querySelector('#focusBaseImg').getBoundingClientRect();
+      const baseMarker = document.querySelector('#focusBaseMarker').getBoundingClientRect();
       return {
         dx: marker.left + marker.width / 2 - (img.left + img.width * fx),
         dy: marker.top + marker.height / 2 - (img.top + img.height * fy),
+        baseDx: baseMarker.left + baseMarker.width / 2 - (base.left + base.width * fx),
+        baseDy: baseMarker.top + baseMarker.height / 2 - (base.top + base.height * fy),
+        baseMarkerHidden: document.querySelector('#focusBaseMarker').hidden,
       };
     },
     { fx: clickX / previewBox.width, fy: clickY / previewBox.height }
   );
   if (Math.abs(markerOffset.dx) > 2 || Math.abs(markerOffset.dy) > 2) {
     fail(`focus marker off the clicked point by ${markerOffset.dx.toFixed(1)}, ${markerOffset.dy.toFixed(1)} px`);
+  }
+  if (
+    markerOffset.baseMarkerHidden ||
+    Math.abs(markerOffset.baseDx) > 2 ||
+    Math.abs(markerOffset.baseDy) > 2
+  ) {
+    fail('focus panel marker must mirror the preview focus point');
   }
   await page.waitForFunction(
     (prev) => {
@@ -253,45 +267,66 @@ async function runDemoConversions(page) {
     focusedFrom,
     { timeout: 20000 }
   );
-  // Matte fallback still works when the file has no depth image: a painted
-  // stroke shows the subject box and re-runs the preview through the matte
-  // ramp; Starting guess repaints an editable ellipse and re-runs too.
-  // The matte panel sits low in the form: scroll it into the viewport so the
-  // pointer coordinates land on the canvas rather than below the fold.
-  await page.locator('#matteCanvas').scrollIntoViewIfNeeded();
-  const matteBox = await page.locator('#matteCanvas').boundingBox();
-  const paintedFrom = await page.evaluate(() => document.querySelector('#previewImg')?.src ?? '');
-  await page.mouse.move(matteBox.x + matteBox.width / 2, matteBox.y + matteBox.height / 2);
-  await page.mouse.down();
-  await page.mouse.move(matteBox.x + matteBox.width / 2 + 60, matteBox.y + matteBox.height / 2 + 30, { steps: 6 });
-  await page.mouse.up();
-  await page.waitForFunction(
-    () => !document.querySelector('#matteSubjectBox').hidden,
-    { timeout: 10000 }
+  // The focus point panel is the matte panel's replacement: clicking its
+  // source preview moves the shared focus point (both rings follow) and
+  // re-runs the live preview. Reset focus returns to the default center.
+  await page.locator('#focusBaseImg').scrollIntoViewIfNeeded();
+  const baseBox = await page.locator('#focusBaseImg').boundingBox();
+  const panelClickX = Math.round(baseBox.width * 0.7);
+  const panelClickY = Math.round(baseBox.height * 0.6);
+  const panelFrom = await page.evaluate(() => document.querySelector('#previewImg')?.src ?? '');
+  await page.locator('#focusBaseImg').click({ position: { x: panelClickX, y: panelClickY } });
+  const panelOffset = await page.evaluate(
+    ({ fx, fy }) => {
+      const base = document.querySelector('#focusBaseImg').getBoundingClientRect();
+      const baseMarker = document.querySelector('#focusBaseMarker').getBoundingClientRect();
+      const img = document.querySelector('#previewImg').getBoundingClientRect();
+      const marker = document.querySelector('#focusMarker').getBoundingClientRect();
+      return {
+        baseDx: baseMarker.left + baseMarker.width / 2 - (base.left + base.width * fx),
+        baseDy: baseMarker.top + baseMarker.height / 2 - (base.top + base.height * fy),
+        previewDx: marker.left + marker.width / 2 - (img.left + img.width * fx),
+        previewDy: marker.top + marker.height / 2 - (img.top + img.height * fy),
+      };
+    },
+    { fx: panelClickX / baseBox.width, fy: panelClickY / baseBox.height }
   );
+  if (
+    Math.abs(panelOffset.baseDx) > 2 ||
+    Math.abs(panelOffset.baseDy) > 2 ||
+    Math.abs(panelOffset.previewDx) > 2 ||
+    Math.abs(panelOffset.previewDy) > 2
+  ) {
+    fail('focus panel click must move both focus rings to the clicked point');
+  }
   await page.waitForFunction(
     (prev) => {
       const img = document.querySelector('#previewImg');
       return img && img.src && img.src !== prev && img.complete && img.naturalWidth > 0;
     },
-    paintedFrom,
+    panelFrom,
     { timeout: 20000 }
   );
-  const guessedFrom = await page.evaluate(() => document.querySelector('#previewImg')?.src ?? '');
-  await page.click('#guessMatte');
+  const resetFrom = await page.evaluate(() => document.querySelector('#previewImg')?.src ?? '');
+  await page.click('#resetFocus');
+  await page.waitForFunction(
+    () =>
+      document.querySelector('#focusMarker').hidden &&
+      document.querySelector('#focusBaseMarker').hidden,
+    { timeout: 5000 }
+  );
   await page.waitForFunction(
     (prev) => {
       const img = document.querySelector('#previewImg');
       return img && img.src && img.src !== prev && img.complete && img.naturalWidth > 0;
     },
-    guessedFrom,
+    resetFrom,
     { timeout: 20000 }
   );
   await convertOnDemo(page, { format: 'jpeg', worker: 'main' });
-  console.log('✅ Demo adjustments OK: depth dial + tap-to-focus preview, matte fallback, tuned export');
-  // Clear the matte and park the dial at f16 (blur 0) so later runs are
-  // untuned; the next file selection resets the focus point/ring.
-  await page.click('#clearMatte');
+  console.log('✅ Demo adjustments OK: depth dial + focus point panel, tap-to-focus preview, tuned export');
+  // Park the dial at f16 (blur 0) so later runs are untuned; the next file
+  // selection resets the focus point/ring.
   await page.fill('#blur', '7');
   await page.dispatchEvent('#blur', 'input');
   await page.uncheck('#uniformSweep');
@@ -308,8 +343,11 @@ async function runDemoConversions(page) {
     await page.locator('#fileInput').setInputFiles(path.join(ROOT_DIR, 'test/fixtures', fixture));
     await page.waitForFunction(() =>
       document.querySelector('#status')?.textContent?.includes('File ready'));
-    if (!(await page.locator('#focusMarker').isHidden())) {
-      fail(`focus marker must reset on a new file (${fixture})`);
+    if (
+      !(await page.locator('#focusMarker').isHidden()) ||
+      !(await page.locator('#focusBaseMarker').isHidden())
+    ) {
+      fail(`focus markers must reset on a new file (${fixture})`);
     }
     await convertOnDemo(page, { format, maxWidth: 0, worker: 'main' });
     const dims = await page
