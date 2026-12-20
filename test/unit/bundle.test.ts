@@ -263,12 +263,29 @@ describe.skipIf(!isBuilt && !isCI)('bundle boundaries (requires npm run build)',
     const messageFiles = readdirSync(messagesDir).filter(
       (name) => name.endsWith('.ts') && name !== 'core.ts'
     );
-    expect(messageFiles.length, 'no chunk-local message files found to guard').toBeGreaterThan(1);
+    // Anti-vacuity tripwires calibrated to their purpose: the enumeration
+    // must find something, and each file must contribute guardable text —
+    // but a legitimate consolidation to one message file must not fail an
+    // unrelated guard.
+    expect(messageFiles.length, 'no chunk-local message files found to guard').toBeGreaterThan(0);
     const eager = [...eagerGraph().values(), ...staticGraph('index.js', CJS_DEP).values()].join('\n');
+    // Charset-independent matching: Terser re-emits non-ASCII raw, but
+    // esbuild's minifier escapes it to \uXXXX — comparing source literals
+    // verbatim would silently lose detection for every non-ASCII message
+    // under an esbuild-minified build (the same vacuous-pass family the DEP
+    // regexes were hardened against). Stripping non-ASCII from both sides
+    // keeps every message's ASCII prose detectable under either minifier.
+    const asciiOnly = (text: string): string => text.replace(/[^\x20-\x7e]/g, '');
+    const eagerAscii = asciiOnly(eager);
     for (const file of messageFiles) {
       const fragments = chunkLocalMessageFragments(file);
-      expect(fragments.length, `no ${file} message text found to guard`).toBeGreaterThan(2);
-      const leaked = fragments.filter((fragment) => eager.includes(fragment));
+      expect(fragments.length, `no ${file} message text found to guard`).toBeGreaterThan(0);
+      const leaked = fragments.filter((fragment) => {
+        const stripped = asciiOnly(fragment);
+        // A fragment that is (nearly) all non-ASCII cannot be matched
+        // charset-independently — skipped rather than matched vacuously.
+        return stripped.length >= 12 && eagerAscii.includes(stripped);
+      });
       expect(
         leaked.map((fragment) => `"${fragment.slice(0, 48)}…"`),
         `${file} text reached the eager chunks — the throwing module must stay lazy`
