@@ -204,6 +204,20 @@ export interface ExifEditOptions {
 }
 
 /**
+ * Subject mask for depth-weighted blur (see {@link ConvertOptions.adjustments}):
+ * an RGBA plane whose ALPHA channel marks the subject — the stand-in for the
+ * depth map an exported HEIC does not carry. Interpreted in DISPLAY
+ * orientation at any resolution (the render stage scales it to the target
+ * raster), so it never touches stored-pixel coordinates.
+ */
+export interface DepthMask {
+  width: number;
+  height: number;
+  /** RGBA pixels, `width * height * 4` bytes; alpha > 0 = subject. */
+  data: Uint8Array | Uint8ClampedArray;
+}
+
+/**
  * Synthetic post-decode image adjustments (see {@link ConvertOptions.adjustments}
  * for the full contract: monotonic blur in source pixels, CSS-filter
  * multipliers, engine silent-ignore, bounds). Every field is optional; an
@@ -218,6 +232,20 @@ export interface ImageAdjustments {
   contrast?: number;
   /** CSS `saturate()` multiplier, `[0, 10]` (`0` = monochrome). Default `1`. */
   saturation?: number;
+  /**
+   * Subject mask for depth-weighted blur. When present (and `blur > 0`),
+   * `blur` stops being a uniform sweep and becomes the ramp's outer radius
+   * IN TARGET PIXELS: the subject (mask alpha) stays sharp, blur ramps
+   * across the feathered mask edge, full radius outside — the Portrait
+   * interaction shape, with the matte playing the depth map's role. Without
+   * a mask, `blur` remains the uniform source-pixel sweep.
+   */
+  depthMask?: DepthMask;
+  /**
+   * Feather radius of the depth mask in target pixels (`[0, 4096]`, default
+   * 48): the ramp between subject and full blur spans roughly twice this.
+   */
+  depthFalloff?: number;
 }
 
 export interface ConvertOptions extends ResizeOptions {

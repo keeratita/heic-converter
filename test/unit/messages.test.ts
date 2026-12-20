@@ -61,6 +61,7 @@ describe('Messages', () => {
       expect(
         Messages.AdjustmentsInvalid('blur must be a finite number in [0, 4096], got: -1')
       ).toBe('invalid adjustments: blur must be a finite number in [0, 4096], got: -1');
+      expect(Messages.DepthBlurChunkWarning).toContain('depth-blur chunk could not be loaded');
       expect(Messages.ExifInvalid('exif.set must be an object')).toBe(
         'Invalid exif option: exif.set must be an object'
       );

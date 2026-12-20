@@ -19,6 +19,14 @@ describe('buildAdjustmentFilter', () => {
     expect(buildAdjustmentFilter({ brightness: 1, contrast: 1.2, saturation: 1 })).toBe('contrast(1.2)');
   });
 
+  it('omits blur from the filter string when a depth mask takes it over', () => {
+    // With a mask, `blur` is the depth pass's outer radius — a uniform
+    // filter component would blur the subject too.
+    expect(
+      buildAdjustmentFilter({ blur: 8, brightness: 1.2, depthMask: { width: 1, height: 1, data: new Uint8Array(4) } })
+    ).toBe('brightness(1.2)');
+  });
+
   it('keeps a fixed component order: blur before the tone multipliers', () => {
     expect(
       buildAdjustmentFilter({ saturation: 0, contrast: 2, brightness: 0.5, blur: 3 })

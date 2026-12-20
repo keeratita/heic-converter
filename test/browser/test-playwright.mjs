@@ -184,7 +184,21 @@ async function runDemoConversions(page) {
   // Adjustments tuning: the sliders feed the SAME option the export uses.
   // The debounced live preview must render (480 px JPEG through the same
   // `adjustments` bag), and the export must settle with the tuning attached.
-  await page.fill('#blur', '40');
+  // A painted matte stroke turns the blur dial into the depth ramp's outer
+  // radius (mask rides the bag) — the depth pass runs in-browser here.
+  await page.waitForFunction(
+    () => {
+      const c = document.querySelector('#matteCanvas');
+      return c && c.width > 0 && c.height > 0;
+    },
+    { timeout: 20000 }
+  );
+  const matteBox = await page.locator('#matteCanvas').boundingBox();
+  await page.mouse.move(matteBox.x + matteBox.width / 2, matteBox.y + matteBox.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(matteBox.x + matteBox.width / 2 + 60, matteBox.y + matteBox.height / 2 + 30, { steps: 6 });
+  await page.mouse.up();
+  await page.fill('#blur', '2'); // f2.8 — the dial's mid-range stop
   await page.dispatchEvent('#blur', 'input');
   await page.waitForFunction(
     () => (document.querySelector('#outFormat')?.textContent ?? '').includes('live preview'),

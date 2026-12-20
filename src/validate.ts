@@ -216,6 +216,54 @@ function validateAdjustments(adjustments: unknown): void {
       }
     }
   }
+  const falloff = bag.depthFalloff;
+  if (falloff !== undefined) {
+    if (typeof falloff !== 'number' || !Number.isFinite(falloff) || falloff < 0 || falloff > ADJUSTMENT_MAX_BLUR) {
+      throw new HeicConverterError(
+        'invalid_input',
+        Messages.AdjustmentsInvalid(
+          `depthFalloff must be a finite number in [0, ${ADJUSTMENT_MAX_BLUR}], got: ${falloff}`
+        )
+      );
+    }
+  }
+  const mask = bag.depthMask;
+  if (mask !== undefined) {
+    if (typeof mask !== 'object' || mask === null || Array.isArray(mask)) {
+      throw new HeicConverterError(
+        'invalid_input',
+        Messages.AdjustmentsInvalid(`depthMask must be an object, got: ${mask}`)
+      );
+    }
+    const { width, height, data } = mask as { width?: unknown; height?: unknown; data?: unknown };
+    if (
+      typeof width !== 'number' ||
+      !Number.isInteger(width) ||
+      width <= 0 ||
+      typeof height !== 'number' ||
+      !Number.isInteger(height) ||
+      height <= 0
+    ) {
+      throw new HeicConverterError(
+        'invalid_input',
+        Messages.AdjustmentsInvalid(`depthMask dimensions must be positive integers, got: ${width} × ${height}`)
+      );
+    }
+    if (!(data instanceof Uint8Array) && !(data instanceof Uint8ClampedArray)) {
+      throw new HeicConverterError(
+        'invalid_input',
+        Messages.AdjustmentsInvalid(`depthMask.data must be a Uint8Array/Uint8ClampedArray, got: ${data}`)
+      );
+    }
+    if (data.length !== width * height * 4) {
+      throw new HeicConverterError(
+        'invalid_input',
+        Messages.AdjustmentsInvalid(
+          `depthMask.data length must be width × height × 4 = ${width * height * 4}, got: ${data.length}`
+        )
+      );
+    }
+  }
 }
 
 // Structural signal check so a non-AbortSignal value fails fast with

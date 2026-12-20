@@ -19,7 +19,14 @@ const isBuilt = existsSync(`${DIST}/index.mjs`);
 // publicDir would silently delete every guard in this file.
 const isCI = !!process.env.CI;
 
-// 35_000 (from 33_500): the image-adjustments surface — `validateAdjustments`
+// 37_000 (from 35_000): the depth-mask surface — `validateAdjustments`'
+// depthMask/depthFalloff bounds (eager by contract: validation precedes
+// decode), the lazy-import call site + degrade warning machinery in
+// `renderAndEncode`, and the `DepthBlurChunkWarning` message. The depth pass
+// ITSELF is deferred (dist/depth-blur-*.mjs, ~1.1 KB raw) — only its trigger
+// and its failure breadcrumb are eager. Measured 2026-12-20: CJS 36,375 B,
+// ESM 34,100 B raw / 12,443 gz. ~625 B headroom.
+// Earlier: 35_000 (from 33_500): the image-adjustments surface — `validateAdjustments`
 // (bounds-checked up front in all four entry points + worker APIs), the
 // `AdjustmentsInvalid` message, `buildAdjustmentFilter` (the single source of
 // the filter string), the bag wiring, and the scratch-canvas filtered draw in
@@ -94,7 +101,7 @@ const isCI = !!process.env.CI;
 // Earlier history: 23_500 (from 23_000)
 // covered the native-chunk breadcrumb and fallback error-class
 // discrimination, which are entry-thread logic for the same reason.
-const EAGER_BUDGET_BYTES = 35_000;
+const EAGER_BUDGET_BYTES = 37_000;
 // A hoisted implementation leaves a re-export stub on the dynamic edge, so the
 // `import()` check alone passes.
 const DEFERRED_CHUNK_MIN_BYTES = 1_000;
@@ -109,6 +116,10 @@ const DEFERRED_MODULES: Array<{ prefix: string; min: number }> = [
   // The Live Photo walker is a ZIP+MOV parser (~4 KB raw); the floor catches
   // a hoist stub.
   { prefix: 'livp-walker', min: DEFERRED_CHUNK_MIN_BYTES },
+  // The depth-blur pass is opt-in machinery (~1.1 KB raw ESM); fetched only
+  // when a conversion carries `adjustments.depthMask` — same deferral shape
+  // as the budget search and the EXIF editing machinery.
+  { prefix: 'depth-blur', min: 600 },
   // The budget search is tiny (~270 B raw) — a floor above the sub-200 B
   // hoist-stub size, below the real chunk, with room for the ±30 B build jitter.
   { prefix: 'encode-budget', min: 220 },
@@ -158,8 +169,10 @@ const FIRST_DECODE_MAX_GZ = 300_000;
 // every lazy module INLINED (esbuild IIFE cannot emit chunk files). The
 // headroom (~7.7% raw / ~10% gz) catches a module addition or a lost
 // minification; the artifact is a single-file CDN drop, so its ceilings are
-// deliberately looser than the per-chunk ones.
-const IIFE_MAX_BYTES = 75_000;
+// deliberately looser than the per-chunk ones. 2026-12-20: raw raised
+// 75,000 → 76,000 — the depth-blur chunk inlines into the single-file
+// artifact (75,016 raw / 24,861 gz measured; gz unchanged in range).
+const IIFE_MAX_BYTES = 76_000;
 const IIFE_MAX_GZ = 26_000;
 
 function chunkFile(prefix: string, ext = '.mjs'): string {

@@ -24,6 +24,10 @@ const blurVal = document.getElementById('blurVal');
 const brightnessVal = document.getElementById('brightnessVal');
 const contrastVal = document.getElementById('contrastVal');
 const saturationVal = document.getElementById('saturationVal');
+const matteWrap = document.getElementById('matteWrap');
+const matteBaseImg = document.getElementById('matteBaseImg');
+const matteCanvas = document.getElementById('matteCanvas');
+const clearMatteBtn = document.getElementById('clearMatte');
 const infoPanel = document.getElementById('infoPanel');
 const convertBtn = document.getElementById('convert');
 const cancelBtn = document.getElementById('cancel');
@@ -54,10 +58,22 @@ let previewUrl = null;
 let previewTimer = null;
 let previewId = 0;
 let converting = false;
+// Matte state: the painted subject mask (depth blur's stand-in for the depth
+// map). `hasMatte` flips on the first stroke; the base preview under the
+// canvas is a small source conversion so the user can see what they mark.
+let matteUrl = null;
+let hasMatte = false;
+let mattePainting = false;
+
+// The depth dial speaks camera stops (the Photos app's f-stop language),
+// mapped monotonically to the library's pixel radius: smaller f = shallower
+// depth of field = more background blur. f16 = no blur (the dial's floor).
+const DEPTH_STOPS = [1.4, 2, 2.8, 4, 5.6, 8, 11, 16];
+const DEPTH_BLUR_PX = [64, 48, 36, 24, 16, 8, 3, 0];
 
 function readAdjustments() {
   const adjustments = {};
-  const blur = Number(blurEl.value);
+  const blur = DEPTH_BLUR_PX[Number(blurEl.value)];
   const brightness = Number(brightnessEl.value);
   const contrast = Number(contrastEl.value);
   const saturation = Number(saturationEl.value);
@@ -67,14 +83,64 @@ function readAdjustments() {
   if (brightness !== 1) adjustments.brightness = brightness;
   if (contrast !== 1) adjustments.contrast = contrast;
   if (saturation !== 1) adjustments.saturation = saturation;
+  // A painted matte turns `blur` from a uniform sweep into the depth ramp's
+  // outer radius — the mask rides the bag at its painted resolution (the
+  // library scales it onto the target raster).
+  if (hasMatte && blur > 0) {
+    const mctx = matteCanvas.getContext('2d');
+    const painted = mctx.getImageData(0, 0, matteCanvas.width, matteCanvas.height);
+    adjustments.depthMask = {
+      width: matteCanvas.width,
+      height: matteCanvas.height,
+      data: painted.data,
+    };
+  }
   return Object.keys(adjustments).length > 0 ? adjustments : undefined;
 }
 
 function updateAdjustmentLabels() {
-  blurVal.textContent = `${blurEl.value} px`;
+  blurVal.textContent = `f${DEPTH_STOPS[Number(blurEl.value)].toFixed(1)}`;
   brightnessVal.textContent = Number(brightnessEl.value).toFixed(2);
   contrastVal.textContent = Number(contrastEl.value).toFixed(2);
   saturationVal.textContent = Number(saturationEl.value).toFixed(2);
+}
+
+// The subject box outlines the painted matte's bounds — the Photos app's
+// subject rectangle, derived from the mask rather than detected (detection
+// needs ML or capture-time depth; neither exists here). Sampled every 2 px:
+// the matte canvas is small and this runs once per stroke.
+function updateSubjectBox() {
+  const box = document.getElementById('matteSubjectBox');
+  const width = matteCanvas.width;
+  const height = matteCanvas.height;
+  if (!hasMatte || width === 0 || height === 0) {
+    box.hidden = true;
+    return;
+  }
+  const painted = matteCanvas.getContext('2d').getImageData(0, 0, width, height).data;
+  let minX = width;
+  let minY = height;
+  let maxX = -1;
+  let maxY = -1;
+  for (let y = 0; y < height; y += 2) {
+    for (let x = 0; x < width; x += 2) {
+      if (painted[(y * width + x) * 4 + 3] > 0) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+  }
+  if (maxX < 0) {
+    box.hidden = true;
+    return;
+  }
+  box.hidden = false;
+  box.style.left = `${minX}px`;
+  box.style.top = `${minY}px`;
+  box.style.width = `${maxX - minX + 1}px`;
+  box.style.height = `${maxY - minY + 1}px`;
 }
 
 function schedulePreview() {
@@ -123,6 +189,80 @@ for (const el of [blurEl, brightnessEl, contrastEl, saturationEl]) {
     schedulePreview();
   });
 }
+
+// The matte panel's base preview: a small source conversion so the user can
+// see what they are marking. The canvas overlays the img 1:1, so painted
+// coordinates ARE the mask's own pixels (the library scales the mask onto
+// the target raster).
+function loadMatteBase(input) {
+  matteWrap.hidden = false;
+  clearMattePaint();
+  const id = conversionId;
+  convertHeic(input, { to: 'jpeg', quality: 0.7, maxWidth: 480 })
+    .then((blob) => {
+      if (id !== conversionId) {
+        return;
+      }
+      if (matteUrl) {
+        URL.revokeObjectURL(matteUrl);
+      }
+      matteUrl = URL.createObjectURL(blob);
+      matteBaseImg.src = matteUrl;
+      matteBaseImg.onload = () => {
+        if (id !== conversionId) {
+          return;
+        }
+        matteBaseImg.style.display = 'block';
+        matteCanvas.width = matteBaseImg.clientWidth;
+        matteCanvas.height = matteBaseImg.clientHeight;
+      };
+    })
+    .catch(() => {
+      if (id !== conversionId) {
+        return;
+      }
+      // The matte panel is auxiliary: a failed base preview leaves it hidden.
+      matteWrap.hidden = true;
+    });
+}
+
+function clearMattePaint() {
+  hasMatte = false;
+  const mctx = matteCanvas.getContext('2d');
+  mctx.clearRect(0, 0, matteCanvas.width, matteCanvas.height);
+  updateSubjectBox();
+}
+
+function paintAt(event) {
+  const rect = matteCanvas.getBoundingClientRect();
+  const x = ((event.clientX - rect.left) / rect.width) * matteCanvas.width;
+  const y = ((event.clientY - rect.top) / rect.height) * matteCanvas.height;
+  const mctx = matteCanvas.getContext('2d');
+  mctx.fillStyle = 'rgba(255, 255, 255, 1)';
+  mctx.beginPath();
+  mctx.arc(x, y, 24, 0, Math.PI * 2);
+  mctx.fill();
+  hasMatte = true;
+}
+
+matteCanvas.addEventListener('pointerdown', (event) => {
+  mattePainting = true;
+  matteCanvas.setPointerCapture(event.pointerId);
+  paintAt(event);
+});
+matteCanvas.addEventListener('pointermove', (event) => {
+  if (mattePainting) {
+    paintAt(event);
+  }
+});
+matteCanvas.addEventListener('pointerup', () => {
+  mattePainting = false;
+  updateSubjectBox();
+});
+clearMatteBtn.addEventListener('click', () => {
+  clearMattePaint();
+  updateSubjectBox();
+});
 
 function formatBytes(bytes) {
   if (bytes < 1024) return `${bytes} B`;
@@ -288,6 +428,11 @@ async function setFile(file) {
     conversionInput = null;
     fileMeta.hidden = true;
     infoPanel.hidden = true;
+    matteWrap.hidden = true;
+    if (matteUrl) {
+      URL.revokeObjectURL(matteUrl);
+      matteUrl = null;
+    }
     convertBtn.disabled = true;
     fileInput.value = ''; // allow re-selecting the same file later
     resetOutput();
@@ -364,6 +509,7 @@ async function setFile(file) {
   setControlsEnabled(true);
   setStatus(`File ready. ${readyNote}Choose output settings and convert.`);
   peekContainer(input, extraRows);
+  loadMatteBase(input);
 }
 
 // Clicks are handled natively by the `<label for="fileInput">` wrapper — a

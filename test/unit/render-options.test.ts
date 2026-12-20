@@ -12,6 +12,7 @@ import type { DecodedImage } from '../../src/types';
 interface MockContext {
   fillStyle: string;
   filter: string;
+  globalCompositeOperation: string;
   fillRect: ReturnType<typeof vi.fn>;
   putImageData: ReturnType<typeof vi.fn>;
   createImageData: ReturnType<typeof vi.fn>;
@@ -49,6 +50,7 @@ const makeContext = (calls?: string[]): MockContext => {
       if (VALID_COLOR.test(value)) fillStyle = value;
     },
     filter: '',
+    globalCompositeOperation: 'source-over',
     fillRect: vi.fn(() => calls?.push('fillRect')),
     putImageData: vi.fn(() => calls?.push('putImageData')),
     createImageData: vi.fn((w: number, h: number) => ({ data: new Uint8ClampedArray(w * h * 4) })),
@@ -341,6 +343,99 @@ describe('renderAndEncode — render options bag', () => {
     expect(scratchCtx.drawImage).not.toHaveBeenCalled();
     expect(targetCtx.putImageData).not.toHaveBeenCalled();
     expect(targetCtx.drawImage).toHaveBeenCalledOnce();
+  });
+
+  it('runs the depth pass as canvas ops: feather, blurred layer, masked sharp overlay', async () => {
+    const targetCtx = makeContext(callOrder);
+    const sourceCtx = makeContext(callOrder);
+    const scratchCtx = makeContext(callOrder);
+    const maskNativeCtx = makeContext(callOrder);
+    const maskCtx = makeContext(callOrder);
+    const blurredCtx = makeContext(callOrder);
+    const sharpCtx = makeContext(callOrder);
+    contextResults = [targetCtx, sourceCtx, scratchCtx, maskNativeCtx, maskCtx, blurredCtx, sharpCtx];
+
+    await renderAndEncode(decodedImage(), 'jpeg', 0.92, undefined, true, undefined, false, undefined, undefined, {
+      adjustments: {
+        blur: 8,
+        depthMask: { width: 1, height: 1, data: new Uint8ClampedArray([255, 255, 255, 255]) },
+        depthFalloff: 12,
+      },
+    });
+
+    // The feather and the depth radius are filter assignments on their own
+    // contexts; the sharp overlay is masked with destination-in; the raster
+    // lands on the scratch canvas for the filtered draw.
+    expect(maskCtx.filter).toBe('blur(12px)');
+    expect(blurredCtx.filter).toBe('blur(8px)');
+    expect(sharpCtx.globalCompositeOperation).toBe('destination-in');
+    expect(maskNativeCtx.putImageData).toHaveBeenCalledOnce();
+    expect(scratchCtx.putImageData).toHaveBeenCalledOnce();
+    expect(targetCtx.putImageData).not.toHaveBeenCalled();
+  });
+
+  it('defaults the depth falloff when the bag omits it', async () => {
+    const targetCtx = makeContext(callOrder);
+    const sourceCtx = makeContext(callOrder);
+    const scratchCtx = makeContext(callOrder);
+    const maskNativeCtx = makeContext(callOrder);
+    const maskCtx = makeContext(callOrder);
+    const blurredCtx = makeContext(callOrder);
+    const sharpCtx = makeContext(callOrder);
+    contextResults = [targetCtx, sourceCtx, scratchCtx, maskNativeCtx, maskCtx, blurredCtx, sharpCtx];
+
+    await renderAndEncode(decodedImage(), 'jpeg', 0.92, undefined, true, undefined, false, undefined, undefined, {
+      adjustments: { blur: 4, depthMask: { width: 1, height: 1, data: new Uint8Array(4) } },
+    });
+
+    expect(maskCtx.filter).toBe('blur(48px)');
+  });
+
+  it('maps an unavailable context in the depth pass to render_encode_failed', async () => {
+    // Every getContext in the depth pass guards its context; a hole at each
+    // position must map to the same typed error (the queues below leave the
+    // earlier contexts real so the pass reaches the guarded site).
+    for (const hole of [3, 4, 5, 6]) {
+      const contexts = Array.from({ length: 7 }, () => makeContext(callOrder));
+      contextResults = contexts.map((ctx, i) => (i === hole ? undefined : ctx));
+      await expect(
+        renderAndEncode(decodedImage(), 'jpeg', 0.92, undefined, true, undefined, false, undefined, undefined, {
+          adjustments: { blur: 4, depthMask: { width: 1, height: 1, data: new Uint8Array(4) } },
+        })
+      ).rejects.toMatchObject({ code: 'render_encode_failed' });
+    }
+  });
+
+  it('skips the depth pass when the depth dial sits at zero', async () => {
+    const targetCtx = makeContext(callOrder);
+    const sourceCtx = makeContext(callOrder);
+    const scratchCtx = makeContext(callOrder);
+    contextResults = [targetCtx, sourceCtx, scratchCtx];
+
+    await renderAndEncode(decodedImage(), 'jpeg', 0.92, undefined, true, undefined, false, undefined, undefined, {
+      adjustments: { blur: 0, depthMask: { width: 1, height: 1, data: new Uint8Array(4) } },
+    });
+
+    // No depth canvases were created: the queue stayed three deep and the
+    // remaining getContext calls fell through to the default context.
+    expect(contextResults).toHaveLength(0);
+    expect(scratchCtx.filter).toBe('');
+  });
+
+  it('skips the depth pass when the bag carries a mask but no blur dial', async () => {
+    // `blur` undefined must not trip the `?? 0` arm into the pass: no mask,
+    // no dial, nothing to composite.
+    const targetCtx = makeContext(callOrder);
+    const sourceCtx = makeContext(callOrder);
+    const scratchCtx = makeContext(callOrder);
+    contextResults = [targetCtx, sourceCtx, scratchCtx];
+
+    await renderAndEncode(decodedImage(), 'jpeg', 0.92, undefined, true, undefined, false, undefined, undefined, {
+      adjustments: { depthMask: { width: 1, height: 1, data: new Uint8Array(4) } },
+    });
+
+    expect(contextResults).toHaveLength(0);
+    expect(scratchCtx.filter).toBe('');
   });
 
   it('maps an unavailable scratch context to render_encode_failed', async () => {

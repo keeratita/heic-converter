@@ -132,6 +132,27 @@ export function __resetExifStripWithheldWarning(): void {
   exifStripWithheldWarned = false;
 }
 
+let depthBlurChunkWarned = false;
+
+/**
+ * @internal Records a failed `depth-blur` chunk fetch, warning once per
+ * realm: the conversion degrades to the uniform blur, and the warning keeps
+ * that degradation distinguishable from a conversion that never asked for
+ * depth-weighted blur at all.
+ */
+export function notifyDepthBlurChunkLoadFailure(): void {
+  if (depthBlurChunkWarned) {
+    return;
+  }
+  depthBlurChunkWarned = true;
+  console.warn(Messages.DepthBlurChunkWarning);
+}
+
+/** @internal Re-arm the one-shot depth-blur chunk warning (tests only). */
+export function __resetDepthBlurChunkWarning(): void {
+  depthBlurChunkWarned = false;
+}
+
 /**
  * Computes the target dimensions for the given resize options.
  * `scale` takes precedence over `maxWidth`/`maxHeight`; the latter only
@@ -254,7 +275,7 @@ export function canvasToBlob(
 }
 
 // Creates a canvas of the given size, preferring `OffscreenCanvas`.
-function createCanvas(width: number, height: number): HTMLCanvasElement | OffscreenCanvas {
+export function createCanvas(width: number, height: number): HTMLCanvasElement | OffscreenCanvas {
   if (typeof OffscreenCanvas !== 'undefined') {
     return new OffscreenCanvas(width, height);
   }
@@ -287,7 +308,10 @@ export interface RenderOptions {
  */
 export function buildAdjustmentFilter(adjustments: ImageAdjustments): string {
   const parts: string[] = [];
-  if (adjustments.blur !== undefined && adjustments.blur > 0) {
+  // With a depth mask, `blur` is the depth ramp's outer radius applied by
+  // the depth pass — not a uniform filter component (double-applying would
+  // blur the subject too).
+  if (adjustments.blur !== undefined && adjustments.blur > 0 && adjustments.depthMask === undefined) {
     parts.push(`blur(${adjustments.blur}px)`);
   }
   if (adjustments.brightness !== undefined && adjustments.brightness !== 1) {
@@ -308,7 +332,7 @@ export function buildAdjustmentFilter(adjustments: ImageAdjustments): string {
 // yield an sRGB context and we proceed silently — unlike AVIF there is no
 // mislabel hazard. The settings argument is passed ONLY when requested so
 // existing getContext('2d') call shapes (and their test mocks) stay exact.
-function getContext2D(
+export function getContext2D(
   canvas: HTMLCanvasElement | OffscreenCanvas,
   colorSpace?: 'srgb' | 'display-p3'
 ): CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | null {
@@ -358,7 +382,7 @@ export function assertBackgroundColor(background?: string): void {
 
 // Releases the backing store of a canvas so its memory can be reclaimed
 // before a long-running encode step.
-function releaseCanvas(canvas: HTMLCanvasElement | OffscreenCanvas): void {
+export function releaseCanvas(canvas: HTMLCanvasElement | OffscreenCanvas): void {
   // `OffscreenCanvas.close()` exists at runtime but is missing from the
   // TypeScript DOM lib, so probe it structurally.
   const closable = canvas as OffscreenCanvas & { close?: () => void };
@@ -369,7 +393,7 @@ function releaseCanvas(canvas: HTMLCanvasElement | OffscreenCanvas): void {
   }
 }
 
-function writeImageData(
+export function writeImageData(
   ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D,
   data: Uint8ClampedArray,
   width: number,
@@ -654,6 +678,22 @@ export async function renderAndEncode(
     releaseCanvas(sourceCanvas);
   } else {
     writeImageData(ctx, data, width, height);
+  }
+
+  // Depth-weighted blur: with a mask on the bag, `blur` becomes the ramp's
+  // outer radius (target px) instead of a uniform sweep — the subject stays
+  // sharp and the blur ramps out across the feathered mask edge.
+  if (adjustments !== undefined && adjustments.depthMask !== undefined && (adjustments.blur ?? 0) > 0) {
+    // The depth pass is a lazy chunk (the opt-in-machinery precedent): a
+    // failed fetch degrades to the uniform blur with a one-time warning
+    // naming the missing file — a lost depth ramp must not look like a
+    // conversion that simply never asked for one.
+    const depthModule = await import('./depth-blur').catch(() => null);
+    if (depthModule) {
+      depthModule.applyDepthBlur(ctx, canvas, adjustments);
+    } else {
+      notifyDepthBlurChunkLoadFailure();
+    }
   }
 
   if (normalizedFormat === 'png') {

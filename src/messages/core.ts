@@ -84,6 +84,9 @@ export const Messages = {
   ExifStripWithheldWarning:
     '@keeratita/heic-converter: the requested EXIF strip could not be verified on this input — ' +
     'EXIF injection is withheld, so the output carries no EXIF metadata.',
+  DepthBlurChunkWarning:
+    '@keeratita/heic-converter: the depth-blur chunk could not be loaded — the blur was applied ' +
+    'uniformly instead of depth-weighted; serve every file in dist/ together, with dist/depth-blur-*.mjs as JavaScript.',
   ScaleInvalid: (value: unknown): string =>
     `Scale must be a positive finite number, got: ${value}`,
   MaxWidthInvalid: (value: unknown): string =>

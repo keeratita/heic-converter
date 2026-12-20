@@ -169,6 +169,47 @@ describe('convertHeic — adjustments validation', () => {
     );
   });
 
+  it('rejects malformed depth masks and falloffs up front', async () => {
+    const shortData = new Uint8Array(4 * 4 * 4 - 4);
+    await expectRejectedUpFront(
+      convertHeic(INPUT, { adjustments: { blur: 4, depthMask: { width: 2, height: 2, data: shortData } } as never }),
+      'invalid_input',
+      /depthMask\.data length/
+    );
+    await expectRejectedUpFront(
+      convertHeic(INPUT, { adjustments: { blur: 4, depthMask: { width: 0, height: 2, data: new Uint8Array(32) } } as never }),
+      'invalid_input',
+      /positive integers/
+    );
+    await expectRejectedUpFront(
+      convertHeic(INPUT, { adjustments: { blur: 4, depthMask: 'mask' } as never }),
+      'invalid_input',
+      /depthMask must be an object/
+    );
+    await expectRejectedUpFront(
+      convertHeic(INPUT, {
+        adjustments: { blur: 4, depthMask: { width: 1, height: 1, data: 'xx' } } as never,
+      }),
+      'invalid_input',
+      /Uint8Array/
+    );
+    await expectRejectedUpFront(
+      convertHeic(INPUT, { adjustments: { blur: 4, depthFalloff: -1 } }),
+      'invalid_input',
+      /depthFalloff/
+    );
+  });
+
+  it('accepts a well-formed depth mask and rides it through the bag', async () => {
+    const depthMask = { width: 2, height: 2, data: new Uint8ClampedArray(2 * 2 * 4).fill(255) };
+    await convertHeic(INPUT, { adjustments: { blur: 4, depthMask, depthFalloff: 12 } });
+    const args = mockState.renderAndEncodeMock.mock.calls[0] as unknown[];
+    expect(args).toHaveLength(10);
+    const bag = args[9] as { adjustments?: { depthMask?: unknown; depthFalloff?: number } };
+    expect(bag.adjustments?.depthMask).toBe(depthMask);
+    expect(bag.adjustments?.depthFalloff).toBe(12);
+  });
+
   it('accepts the documented bounds and ignores unknown keys', async () => {
     // Zero multipliers are valid CSS (black / gray / monochrome), not a
     // rejection — the bounds test pins that reading.

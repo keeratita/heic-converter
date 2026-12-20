@@ -1536,6 +1536,16 @@ describe('worker entry-point validation (main thread)', () => {
     expect(batchError).toMatchObject({ code: 'invalid_input' });
     expect((batchError as Error).message).toContain('invalid adjustments: brightness');
     expect(MockWorker.instances).toHaveLength(0);
+
+    // The depth-mask bounds validate on the main thread too — a mis-shaped
+    // mask never reaches a worker boot.
+    const maskError = await convertHeicInWorker(input(), {
+      workerUrl: validateUrl(),
+      adjustments: { blur: 4, depthMask: { width: 2, height: 2, data: new Uint8Array(8) } },
+    } as never).catch((e) => e);
+    expect(maskError).toMatchObject({ code: 'invalid_input' });
+    expect((maskError as Error).message).toContain('depthMask.data length');
+    expect(MockWorker.instances).toHaveLength(0);
   });
 
   it('convertManyInWorker validates batch knobs like convertMany does', async () => {
