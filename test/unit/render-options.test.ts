@@ -16,6 +16,7 @@ interface MockContext {
   fillRect: ReturnType<typeof vi.fn>;
   putImageData: ReturnType<typeof vi.fn>;
   createImageData: ReturnType<typeof vi.fn>;
+  getImageData: ReturnType<typeof vi.fn>;
   drawImage: ReturnType<typeof vi.fn>;
   setTransform: ReturnType<typeof vi.fn>;
 }
@@ -54,6 +55,11 @@ const makeContext = (calls?: string[]): MockContext => {
     fillRect: vi.fn(() => calls?.push('fillRect')),
     putImageData: vi.fn(() => calls?.push('putImageData')),
     createImageData: vi.fn((w: number, h: number) => ({ data: new Uint8ClampedArray(w * h * 4) })),
+    getImageData: vi.fn((_x: number, _y: number, w: number, h: number) => ({
+      width: w,
+      height: h,
+      data: new Uint8ClampedArray(w * h * 4),
+    })),
     drawImage: vi.fn(() => calls?.push('drawImage')),
     setTransform: vi.fn(() => calls?.push('setTransform')),
   } as unknown as MockContext;
@@ -209,10 +215,21 @@ describe('renderAndEncode — render options bag', () => {
       data: Uint8ClampedArray;
       width: number;
       height: number;
-      constructor(data: Uint8ClampedArray, width: number, height: number) {
-        this.data = data;
-        this.width = width;
-        this.height = height;
+      constructor(
+        dataOrWidth: Uint8ClampedArray | number,
+        widthOrHeight: number,
+        height?: number
+      ) {
+        if (typeof dataOrWidth === 'number') {
+          // The depth plane path constructs `new ImageData(w, h)`.
+          this.width = dataOrWidth;
+          this.height = widthOrHeight;
+          this.data = new Uint8ClampedArray(dataOrWidth * widthOrHeight * 4);
+        } else {
+          this.data = dataOrWidth;
+          this.width = widthOrHeight;
+          this.height = height as number;
+        }
       }
     } as unknown as typeof ImageData;
   });
@@ -436,6 +453,135 @@ describe('renderAndEncode — render options bag', () => {
 
     expect(contextResults).toHaveLength(0);
     expect(scratchCtx.filter).toBe('');
+  });
+
+  it('runs the plane path from a usable depth plane and omits the uniform blur filter', async () => {
+    const targetCtx = makeContext(callOrder);
+    const sourceCtx = makeContext(callOrder);
+    const scratchCtx = makeContext(callOrder);
+    const blurredCtx = makeContext(callOrder);
+    contextResults = [targetCtx, sourceCtx, scratchCtx, blurredCtx];
+
+    await renderAndEncode(decodedImage(), 'jpeg', 0.92, undefined, true, undefined, false, undefined, undefined, {
+      adjustments: { blur: 8, brightness: 1.2 },
+      depthPlane: {
+        width: 2,
+        height: 2,
+        count: 1,
+        stride: 2,
+        representation: 1,
+        plane: new Uint8Array([255, 0, 0, 0]),
+      },
+    });
+
+    // No mask on the bag: the container plane alone arms the depth pass.
+    // `blur` is its outer radius, not a uniform filter component.
+    expect(sourceCtx.filter).toBe('brightness(1.2)');
+    expect(blurredCtx.filter).toBe('blur(8px)');
+    expect(targetCtx.getImageData).toHaveBeenCalledWith(0, 0, 2, 2);
+    expect(targetCtx.putImageData).toHaveBeenCalledOnce();
+  });
+
+  it('ignores the plane when depthSource is mask — uniform blur stays in the filter', async () => {
+    const targetCtx = makeContext(callOrder);
+    const sourceCtx = makeContext(callOrder);
+    const scratchCtx = makeContext(callOrder);
+    contextResults = [targetCtx, sourceCtx, scratchCtx];
+
+    await renderAndEncode(decodedImage(), 'jpeg', 0.92, undefined, true, undefined, false, undefined, undefined, {
+      adjustments: { blur: 8, depthSource: 'mask' },
+      depthPlane: {
+        width: 2,
+        height: 2,
+        count: 1,
+        stride: 2,
+        representation: 1,
+        plane: new Uint8Array([255, 0, 0, 0]),
+      },
+    });
+
+    expect(sourceCtx.filter).toBe('blur(8px)');
+    expect(targetCtx.getImageData).not.toHaveBeenCalled();
+    expect(targetCtx.putImageData).not.toHaveBeenCalled();
+  });
+
+  it('grades a plane with a painted matte as extra subject protection', async () => {
+    const targetCtx = makeContext(callOrder);
+    const sourceCtx = makeContext(callOrder);
+    const scratchCtx = makeContext(callOrder);
+    const blurredCtx = makeContext(callOrder);
+    const maskCtx = makeContext(callOrder);
+    const maskNativeCtx = makeContext(callOrder);
+    contextResults = [targetCtx, sourceCtx, scratchCtx, blurredCtx, maskCtx, maskNativeCtx];
+
+    await renderAndEncode(decodedImage(), 'jpeg', 0.92, undefined, true, undefined, false, undefined, undefined, {
+      adjustments: { blur: 4, depthMask: { width: 1, height: 1, data: new Uint8Array(4) } },
+      depthPlane: {
+        width: 2,
+        height: 2,
+        count: 1,
+        stride: 2,
+        representation: 1,
+        plane: new Uint8Array([0, 0, 255, 255]),
+      },
+    });
+
+    expect(sourceCtx.filter).toBe('');
+    expect(targetCtx.putImageData).toHaveBeenCalledOnce();
+    expect(maskNativeCtx.putImageData).toHaveBeenCalledOnce();
+  });
+
+  it('falls back to the painted matte when the plane is malformed', async () => {
+    const targetCtx = makeContext(callOrder);
+    const sourceCtx = makeContext(callOrder);
+    const scratchCtx = makeContext(callOrder);
+    const maskNativeCtx = makeContext(callOrder);
+    const maskCtx = makeContext(callOrder);
+    const blurredCtx = makeContext(callOrder);
+    const sharpCtx = makeContext(callOrder);
+    contextResults = [targetCtx, sourceCtx, scratchCtx, maskNativeCtx, maskCtx, blurredCtx, sharpCtx];
+
+    await renderAndEncode(decodedImage(), 'jpeg', 0.92, undefined, true, undefined, false, undefined, undefined, {
+      adjustments: { blur: 4, depthMask: { width: 1, height: 1, data: new Uint8Array(4) } },
+      depthPlane: {
+        width: 2,
+        height: 2,
+        count: 1,
+        stride: 2,
+        representation: 1,
+        plane: new Uint8Array(1),
+      },
+    });
+
+    // The malformed plane is rejected before the depth pass; the painted
+    // matte remains the source, so the mask ramp (not the plane mix) runs.
+    expect(sourceCtx.filter).toBe('');
+    expect(maskCtx.filter).toBe('blur(48px)');
+    expect(blurredCtx.filter).toBe('blur(4px)');
+    expect(maskNativeCtx.putImageData).toHaveBeenCalledOnce();
+    expect(targetCtx.putImageData).not.toHaveBeenCalled();
+  });
+
+  it('falls through to the uniform sweep for a zero-dimension plane', async () => {
+    const targetCtx = makeContext(callOrder);
+    const sourceCtx = makeContext(callOrder);
+    const scratchCtx = makeContext(callOrder);
+    contextResults = [targetCtx, sourceCtx, scratchCtx];
+
+    await renderAndEncode(decodedImage(), 'jpeg', 0.92, undefined, true, undefined, false, undefined, undefined, {
+      adjustments: { blur: 8 },
+      depthPlane: {
+        width: 0,
+        height: 0,
+        count: 1,
+        stride: 0,
+        representation: -1,
+        plane: new Uint8Array(0),
+      },
+    });
+
+    expect(sourceCtx.filter).toBe('blur(8px)');
+    expect(targetCtx.putImageData).not.toHaveBeenCalled();
   });
 
   it('maps an unavailable scratch context to render_encode_failed', async () => {

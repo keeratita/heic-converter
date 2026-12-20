@@ -33,6 +33,7 @@ export type DecodeAllImpl = (
 export interface MockDecoderInstance {
   initialize: ReturnType<typeof vi.fn>;
   decode: ReturnType<typeof vi.fn>;
+  decodeDepth: ReturnType<typeof vi.fn>;
   decodeAll: ReturnType<typeof vi.fn>;
   free: ReturnType<typeof vi.fn>;
 }

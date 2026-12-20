@@ -307,18 +307,84 @@ export interface RenderOptions {
 }
 
 /**
+ * The effective container depth plane: honored only when the caller has not
+ * forced the painted matte (`depthSource: 'mask'`) and the plane is usable.
+ * A probe can hand back a zero-dimension plane for a malformed depth item,
+ * and an injected decoder can return mismatched dimensions/stride/data; any
+ * of those must fall through to the matte/uniform paths, not grade from
+ * nothing (or loop on a non-finite dimension).
+ */
+function effectiveDepthPlane(
+  adjustments: ImageAdjustments | undefined,
+  depthPlane: DepthPlane | null | undefined
+): DepthPlane | null {
+  if (adjustments?.depthSource === 'mask') {
+    return null;
+  }
+  if (depthPlane === null || depthPlane === undefined) {
+    return null;
+  }
+  const { width, height, stride } = depthPlane;
+  if (!Number.isInteger(width) || width <= 0 || !Number.isInteger(height) || height <= 0) {
+    return null;
+  }
+  // `plane` is untrusted at runtime (an injected decoder can return anything):
+  // a missing/non-view plane or one whose element width is not 1 or 2 bytes
+  // must be rejected rather than throwing on `.BYTES_PER_ELEMENT`/indexing.
+  const plane: unknown = depthPlane.plane;
+  if (!ArrayBuffer.isView(plane)) {
+    return null;
+  }
+  const elementBytes = (plane as { BYTES_PER_ELEMENT?: unknown }).BYTES_PER_ELEMENT;
+  if (elementBytes !== 1 && elementBytes !== 2) {
+    return null;
+  }
+  const length = (plane as Uint8Array | Uint16Array).length;
+  if (!Number.isInteger(stride) || stride <= 0 || stride % elementBytes !== 0) {
+    return null;
+  }
+  const row = stride / elementBytes;
+  if (row < width || length < (height - 1) * row + width) {
+    return null;
+  }
+  return depthPlane;
+}
+
+/**
+ * Whether the depth-weighted pass will run: `blur > 0` with a usable depth
+ * source — the container plane unless `depthSource: 'mask'`, otherwise the
+ * painted matte. One definition shared by the render stage and
+ * `buildAdjustmentFilter`, so the uniform `blur()` and the depth pass can
+ * never both apply.
+ */
+export function depthPassActive(
+  adjustments: ImageAdjustments,
+  depthPlane: DepthPlane | null = null
+): boolean {
+  if ((adjustments.blur ?? 0) <= 0) {
+    return false;
+  }
+  return effectiveDepthPlane(adjustments, depthPlane) !== null || adjustments.depthMask !== undefined;
+}
+
+/**
  * The canvas-filter string for an adjustments bag: components in a fixed
  * order, defaults omitted (a blur of `0` or a multiplier of `1` contributes
  * nothing), so an all-default bag yields `''` — which `ctx.filter` reads as
  * "none" and costs nothing. Exported for the unit tests; the order is part
- * of the contract (blur before the tone multipliers).
+ * of the contract (blur before the tone multipliers). Pass the same plane the
+ * render stage received so `blur()` is omitted whenever the depth pass takes
+ * it over (a mask, or a usable container plane).
  */
-export function buildAdjustmentFilter(adjustments: ImageAdjustments): string {
+export function buildAdjustmentFilter(
+  adjustments: ImageAdjustments,
+  depthPlane: DepthPlane | null = null
+): string {
   const parts: string[] = [];
-  // With a depth mask, `blur` is the depth ramp's outer radius applied by
+  // With a depth source, `blur` is the depth ramp's outer radius applied by
   // the depth pass — not a uniform filter component (double-applying would
   // blur the subject too).
-  if (adjustments.blur !== undefined && adjustments.blur > 0 && adjustments.depthMask === undefined) {
+  if (!depthPassActive(adjustments, depthPlane) && adjustments.blur !== undefined && adjustments.blur > 0) {
     parts.push(`blur(${adjustments.blur}px)`);
   }
   if (adjustments.brightness !== undefined && adjustments.brightness !== 1) {
@@ -618,6 +684,18 @@ export async function renderAndEncode(
   const colorSpace = renderOptions?.colorSpace;
   const background = renderOptions?.background;
   const adjustments = renderOptions?.adjustments;
+  const depthPlane = renderOptions?.depthPlane ?? null;
+  const depthWanted = adjustments !== undefined && depthPassActive(adjustments, depthPlane);
+  // Fetch the depth pass BEFORE drawing: a failed fetch must leave `blur()`
+  // in the filtered draw as the uniform fallback, which means the filter
+  // string has to know whether the depth pass is available.
+  const depthModule = depthWanted ? await import('./depth-blur').catch(() => null) : null;
+  // When the depth chunk failed to load, drop the depth source from the
+  // filter inputs so `buildAdjustmentFilter` keeps the uniform `blur()`.
+  const filterAdjustments =
+    depthWanted && depthModule === null && adjustments !== undefined
+      ? { ...adjustments, depthMask: undefined, depthSource: 'mask' as const }
+      : adjustments;
   const canvas = createCanvas(target.width, target.height);
   const ctx = getContext2D(canvas, colorSpace);
   if (!ctx) {
@@ -650,7 +728,10 @@ export async function renderAndEncode(
         throw new HeicConverterError('render_encode_failed', Messages.ContextUnavailable);
       }
       writeImageData(scratchCtx, data, width, height);
-      sourceCtx.filter = buildAdjustmentFilter(adjustments);
+      sourceCtx.filter = buildAdjustmentFilter(
+        filterAdjustments as ImageAdjustments,
+        depthModule === null ? null : depthPlane
+      );
       sourceCtx.drawImage(scratch, 0, 0);
       releaseCanvas(scratch);
     } else {
@@ -687,17 +768,24 @@ export async function renderAndEncode(
     writeImageData(ctx, data, width, height);
   }
 
-  // Depth-weighted blur: with a mask on the bag, `blur` becomes the ramp's
-  // outer radius (target px) instead of a uniform sweep — the subject stays
-  // sharp and the blur ramps out across the feathered mask edge.
-  if (adjustments !== undefined && adjustments.depthMask !== undefined && (adjustments.blur ?? 0) > 0) {
-    // The depth pass is a lazy chunk (the opt-in-machinery precedent): a
-    // failed fetch degrades to the uniform blur with a one-time warning
-    // naming the missing file — a lost depth ramp must not look like a
-    // conversion that simply never asked for one.
-    const depthModule = await import('./depth-blur').catch(() => null);
+  // Depth-weighted blur: with a depth source (the container's plane, or a
+  // painted mask), `blur` becomes the ramp's outer radius (target px)
+  // instead of a uniform sweep — the subject stays sharp and the blur ramps
+  // out across the depth gradient or the feathered mask edge.
+  if (depthWanted && adjustments !== undefined) {
+    // The depth pass is a lazy chunk: a failed fetch already kept the
+    // uniform `blur()` in the filtered draw above; the one-time warning
+    // naming the missing file makes that fallback distinguishable from a
+    // conversion that simply never asked for depth-weighted blur.
     if (depthModule) {
-      depthModule.applyDepthBlur(ctx, canvas, adjustments, renderOptions?.depthPlane ?? null);
+      // `applyDepthBlur` re-applies the `depthSource` policy; handing it the
+      // effective plane keeps a forced matte from ever grading the file's.
+      depthModule.applyDepthBlur(
+        ctx,
+        canvas,
+        adjustments,
+        effectiveDepthPlane(adjustments, depthPlane)
+      );
     } else {
       notifyDepthBlurChunkLoadFailure();
     }

@@ -234,4 +234,62 @@ describe('applyDepthBlur — the container depth plane', () => {
     const clamped = putImageData.mock.calls[0][0] as ImageData;
     expect(Array.from(clamped.data.slice(12, 16))).toEqual(RASTER);
   });
+
+  it('ignores the plane under depthSource: mask and no-ops without a mask', () => {
+    // `'mask'` forces the painted matte: the plane must not grade, and with
+    // no mask there is nothing to do (the render stage would have kept the
+    // uniform sweep, so this path is defence in depth).
+    const ctx = {
+      filter: '',
+      getImageData: () => makeImageData(2, 2, RASTER),
+      putImageData,
+    };
+    putImageData.mockClear();
+    applyDepthBlur(
+      ctx as never,
+      { width: 2, height: 2 } as never,
+      { blur: 8, depthSource: 'mask' },
+      plane([255, 0, 0, 0])
+    );
+    expect(putImageData).not.toHaveBeenCalled();
+  });
+
+  it('no-ops when neither a plane nor a mask is present', () => {
+    const ctx = {
+      filter: '',
+      getImageData: () => makeImageData(2, 2, RASTER),
+      putImageData,
+    };
+    for (const badPlane of [null, plane([1, 2, 3, 4])]) {
+      if (badPlane !== null) {
+        badPlane.width = 0;
+      }
+      putImageData.mockClear();
+      applyDepthBlur(ctx as never, { width: 2, height: 2 } as never, { blur: 8 }, badPlane);
+      expect(putImageData).not.toHaveBeenCalled();
+    }
+  });
+
+  it('indexes 16-bit planes by element, not by byte stride', () => {
+    // 2×2 Uint16 plane: stride is 4 BYTES (2 elements per row). Near at
+    // top-left, far elsewhere — same grade as the 8-bit twin above.
+    const ctx = {
+      filter: '',
+      getImageData: () => makeImageData(2, 2, RASTER),
+      putImageData,
+    };
+    putImageData.mockClear();
+    const wide: DepthPlane = {
+      width: 2,
+      height: 2,
+      count: 1,
+      stride: 4,
+      representation: 1,
+      plane: new Uint16Array([65535, 0, 0, 0]),
+    };
+    applyDepthBlur(ctx as never, { width: 2, height: 2 } as never, { blur: 8 }, wide);
+    const out = putImageData.mock.calls[0][0] as ImageData;
+    expect(Array.from(out.data.slice(0, 4))).toEqual(BLURRED);
+    expect(Array.from(out.data.slice(12, 16))).toEqual(RASTER);
+  });
 });

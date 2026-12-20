@@ -213,10 +213,10 @@ export interface ExifEditOptions {
 
 /**
  * Subject mask for depth-weighted blur (see {@link ConvertOptions.adjustments}):
- * an RGBA plane whose ALPHA channel marks the subject — the stand-in for the
- * depth map an exported HEIC does not carry. Interpreted in DISPLAY
- * orientation at any resolution (the render stage scales it to the target
- * raster), so it never touches stored-pixel coordinates.
+ * an RGBA plane whose ALPHA channel marks the subject — the painted stand-in
+ * for a container depth plane. Interpreted in DISPLAY orientation at any
+ * resolution (the render stage scales it to the target raster), so it never
+ * touches stored-pixel coordinates.
  */
 export interface DepthMask {
   width: number;
@@ -230,15 +230,17 @@ export interface DepthMask {
  * `heif_aux_images.h` depth channel, via the wrapper's depth probe).
  * `representation` is `heif_depth_representation_type_*` (0 = uniform
  * inverse Z, 1 = uniform disparity, 2 = uniform Z, 3 = nonuniform
- * disparity); the polarity handling for 1 vs 2 lives in the depth pass.
- * `plane` is one byte per pixel (8-bit planes) or two (16-bit planes,
- * little-endian as the WASM heap lays them out).
+ * disparity), exposed for callers; the depth pass grades on |depth − focus|,
+ * which is invariant under a global flip, so disparity and Z planes grade
+ * identically. `plane` is one byte per pixel (8-bit planes) or two (16-bit
+ * planes, little-endian as the WASM heap lays them out).
  */
 export interface DepthPlane {
   width: number;
   height: number;
   /** Depth images on the primary handle (libheif's enumeration). */
   count: number;
+  /** Row pitch of `plane` in BYTES (libheif's stride; equals the element row length for 16-bit planes). */
   stride: number;
   representation: number;
   plane: Uint8Array | Uint16Array;
@@ -246,12 +248,12 @@ export interface DepthPlane {
 
 /**
  * Synthetic post-decode image adjustments (see {@link ConvertOptions.adjustments}
- * for the full contract: monotonic blur in source pixels, CSS-filter
- * multipliers, engine silent-ignore, bounds). Every field is optional; an
- * omitted field (or `1` for the multipliers, `0` for blur) is a no-op.
+ * for the full contract: blur and depth-weighted blur, CSS-filter multipliers,
+ * engine silent-ignore, bounds). Every field is optional; an omitted field
+ * (or `1` for the multipliers, `0` for blur) is a no-op.
  */
 export interface ImageAdjustments {
-  /** Extra blur radius in source-image pixels, `[0, 4096]`. `0` or omitted = no blur. */
+  /** Extra blur radius in source-image pixels, `[0, 4096]`. `0` or omitted = no blur. With a usable depth source this becomes the depth ramp's outer radius in target pixels instead. */
   blur?: number;
   /** CSS `brightness()` multiplier, `[0, 10]` (`0` = black). Default `1` (unchanged). */
   brightness?: number;
@@ -260,12 +262,15 @@ export interface ImageAdjustments {
   /** CSS `saturate()` multiplier, `[0, 10]` (`0` = monochrome). Default `1`. */
   saturation?: number;
   /**
-   * Subject mask for depth-weighted blur. When present (and `blur > 0`),
-   * `blur` stops being a uniform sweep and becomes the ramp's outer radius
-   * IN TARGET PIXELS: the subject (mask alpha) stays sharp, blur ramps
-   * across the feathered mask edge, full radius outside — the Portrait
-   * interaction shape, with the matte playing the depth map's role. Without
-   * a mask, `blur` remains the uniform source-pixel sweep.
+   * Subject mask for depth-weighted blur. When the depth pass runs — a
+   * usable container depth plane (unless `depthSource: 'mask'`), or this
+   * mask when no plane is used — `blur` stops being a uniform sweep and
+   * becomes the ramp's outer radius IN TARGET PIXELS: the subject stays
+   * sharp, blur ramps across the depth gradient (or the feathered mask edge
+   * outside it), full radius at the far extreme. With a file depth plane
+   * present, the matte additionally protects its painted subject on top of
+   * the depth ramp. Without any depth source, `blur` remains the uniform
+   * source-pixel sweep.
    */
   depthMask?: DepthMask;
   /**
@@ -356,16 +361,21 @@ export interface ConvertOptions extends ResizeOptions {
    * target format carries them: `blur` (extra blur radius in SOURCE-image
    * pixels — monotonic: it can only ADD blur on top of any baked-in look,
    * never remove it; scale-invariant under resize because the pass runs at
-   * native resolution), `brightness`/`contrast`/`saturation` (CSS-filter
-   * multipliers, `1` = unchanged). An engine without canvas-filter support
-   * silently ignores the whole bag (no probe, no error — the output is
-   * simply unadjusted, and a demo preview built on the same filter string
-   * degrades identically, so what you see is what you get). This is
-   * post-processing of the decoded raster: it cannot re-composite a
-   * baked-in Portrait-mode blur or an f-stop (neither the depth map nor the
-   * sharp original exists in an exported HEIC, and libheif's C API exposes
-   * neither). Any value outside the documented bounds rejects up front with
-   * `invalid_input`.
+   * native resolution — unless a usable depth source takes it over as the
+   * depth ramp's outer radius in TARGET pixels), `brightness`/`contrast`/
+   * `saturation` (CSS-filter multipliers, `1` = unchanged), and depth-weighted
+   * blur from a usable container depth plane (`depthSource: 'auto'`) or a
+   * painted `depthMask` (`depthSource: 'mask'` forces the matte). A container
+   * depth plane is probed only when `blur > 0` and `depthSource !== 'mask'`;
+   * probe failure or absence falls back to the matte, then the uniform sweep.
+   * An engine without canvas-filter support silently ignores the whole bag
+   * (no error — the output is simply unadjusted, and a demo preview built on
+   * the same filter string degrades identically, so what you see is what you
+   * get). This is post-processing of the decoded raster: it cannot
+   * re-composite a baked-in Portrait-mode blur or an f-stop — the sharp
+   * original is never in an exported HEIC, and most exports carry only depth
+   * *descriptors*, no depth item. Any value outside the documented bounds
+   * rejects up front with `invalid_input`.
    */
   adjustments?: ImageAdjustments;
 

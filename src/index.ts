@@ -337,11 +337,14 @@ export async function convertHeic<S extends OutputShape = 'blob'>(
     // Pixel data is heap-independent (see LibheifDecoder), so freeing the
     // decoder here is safe.
     // Depth probe before the free: the probe needs a live decoder, and only
-    // when the user asked for depth adjustment without forcing the matte.
-    // Probe failure or absence degrades to the matte/uniform paths — a
-    // conversion never dies on a missing depth source.
+    // when the conversion will actually grade from a depth plane — a blur
+    // dial above zero and no forced matte (`depthSource: 'mask'`). A
+    // brightness-only bag must not boot a WASM decoder for a plane it will
+    // never read. Probe failure or absence degrades to the matte/uniform
+    // paths — a conversion never dies on a missing depth source.
     let depthPlane: DepthPlane | null = null;
-    if (options?.adjustments !== undefined && options.adjustments.depthSource !== 'mask') {
+    const adjustments = options?.adjustments;
+    if (adjustments !== undefined && (adjustments.blur ?? 0) > 0 && adjustments.depthSource !== 'mask') {
       try {
         if (typeof decoder.decodeDepth === 'function') {
           depthPlane = await decoder.decodeDepth(buffer);

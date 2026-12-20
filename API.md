@@ -55,6 +55,8 @@ import {
   type DecodedImage,
   type DecodeOptions,
   type DecodeAllOptions,
+  type DepthMask,
+  type DepthPlane,
   type ExifEditOptions,
   type ExifEdits,
   type HeicConverterErrorCode,
@@ -62,6 +64,7 @@ import {
   type HeicInfo,
   type HeicInput,
   type IHeicDecoder,
+  type ImageAdjustments,
   type ImageFormat,
   type LibheifDecoderOptions,
   type LivePhotoParts,
@@ -98,6 +101,7 @@ import {
 | Type | [`ImageFormat`](#imageformat) | Output format union |
 | Type | [`OutputShape`](#outputshape) / [`ConvertResult`](#convertresult) | Result representation and its mapped type |
 | Type | [`ConvertOptions`](#convertoptions) / [`ConvertManyOptions`](#convertmanyoptions) | Option bags for the two in-process APIs |
+| Type | [`ImageAdjustments`](#imageadjustments) / [`DepthMask`](#depthmask) / [`DepthPlane`](#depthplane) | Post-decode tuning, painted subject mask, container depth plane |
 | Type | [`ExifEditOptions`](#exifeditoptions) / [`ExifEdits`](#exifedits) | EXIF rewrite/strip request and the tag values it accepts |
 | Type | [`WorkerConvertOptions`](#workerconvertoptions) / [`WorkerBatchOptions`](#workerbatchoptions) | Option bags for the two worker APIs |
 | Type | [`ResizeOptions`](#resizeoptions) / [`CropOptions`](#cropoptions) | Geometry options |
@@ -441,7 +445,7 @@ These fields are shared by [`convertHeic`](#convertheicinput-options) and [`conv
 | `nativeDecode` | `boolean \| 'auto'` | `'auto'` | Decode with the platform's native HEIC support (`createImageBitmap`) instead of the bundled libheif WASM; falls back to libheif transparently. Native-first is the default posture — an absent value behaves as `'auto'`; an explicit `false` pins libheif. Ignored when `decoder` is injected, any truthy `preserveExif` (incl. `'safe'`), or `applyOrientation: false` | `invalid_input` |
 | `colorSpace` | `'srgb' \| 'display-p3'` | `'srgb'` | Canvas color space for the render stage — `'display-p3'` requests a P3-tagged 2D context via the context-creation settings. Every canvas of one conversion is created with the same requested space. See [Render options](#render-options-colorspace--background) | `invalid_input` |
 | `background` | `string` | — | CSS color the raster is composited over before encode. Parsed on a throwaway canvas BEFORE any decode work — an unparsable value rejects up front. See [Render options](#render-options-colorspace--background) | `invalid_input` |
-| `adjustments` | [`ImageAdjustments`](#image-adjustments-adjustments) | — | Synthetic post-decode tuning — extra blur plus brightness/contrast/saturation multipliers — applied BEFORE encode so every target format carries it. Bounds-checked up front. See [Image adjustments](#image-adjustments-adjustments) | `invalid_input` |
+| `adjustments` | [`ImageAdjustments`](#imageadjustments) | — | Synthetic post-decode tuning — extra blur, brightness/contrast/saturation multipliers, and depth-weighted blur from a painted matte or the container's own depth image — applied BEFORE encode so every target format carries it. Bounds-checked up front. See [Image adjustments](#image-adjustments-adjustments) | `invalid_input` |
 | `output` | [`OutputShape`](#outputshape) | `'blob'` | Representation of the result; also selects the return type | `invalid_input` |
 | `signal` | `AbortSignal` | — | Cooperative cancellation; rejects with `aborted` | `invalid_input` |
 | `decoder` | [`IHeicDecoder`](#iheicdecoder) | fresh `LibheifDecoder` | Inject a custom decoder. The library never calls `free()` on an injected instance | — (worker APIs: `invalid_input`) |
@@ -521,15 +525,19 @@ Two render-stage options ride the conversion's trailing options bag (the frozen 
 
 ### Image adjustments (`adjustments`)
 
-**`adjustments: ImageAdjustments`** — synthetic post-decode tuning (`{ blur?, brightness?, contrast?, saturation?, depthMask?, depthFalloff? }`) applied BEFORE encode, so every target format carries it:
+**`adjustments: ImageAdjustments`** — synthetic post-decode tuning (`{ blur?, brightness?, contrast?, saturation?, depthMask?, depthFalloff?, depthSource?, focus? }`) applied BEFORE encode, so every target format carries it:
 
-- **Semantics**: `blur` is an extra blur radius in **source-image pixels** — the pass runs at native resolution (a scratch canvas + one filtered draw at identity scale), so the radius is scale-invariant under orientation/crop/resize. The multipliers are CSS-filter semantics: `brightness`/`contrast`/`saturate` with `1` = unchanged, `0` = black / gray / monochrome. Component order is fixed (blur first); defaults are omitted from the filter string.
-- **Depth-weighted blur (`depthMask`)**: a painted subject mask (`DepthMask`: RGBA plane, alpha = subject, any resolution, DISPLAY orientation — the library scales it onto the target raster) plays the depth map's role: the subject stays sharp and blur ramps across the mask's feathered edge (`depthFalloff`, default 48 target px) to the full `blur` radius — **in target pixels** in this mode — outside it. When the container carries its own depth image, the per-pixel grading runs from that plane instead (`DepthPlane`: the decoded depth channel — width/height/stride/representation plus the plane bytes; `adjustments.depthSource: 'auto'` prefers it, `'mask'` forces the painted matte, and `adjustments.focus` picks the focus point the depth distance is measured from). The two-level mix (sharp ↔ full `blur`) grades every pixel by |depth − focus| over the focus-relative maximum, so disparity and Z planes grade identically; `representation` stays exposed for callers. The matte is a stand-in, not detection: an exported HEIC carries no depth map, so nothing here re-composites a baked-in Portrait blur or f-stop. The pass is a **lazy chunk** (`dist/depth-blur-*.mjs`); a failed fetch degrades to the uniform blur with a one-time warning naming the missing file (`__resetDepthBlurChunkWarning` test hook).
-- **Monotonic blur — what it cannot do**: the blur can only ADD on top of any baked-in look. It cannot remove or re-composite a baked-in Portrait-mode blur or an f-stop: an exported HEIC carries neither the depth map nor the sharp original (libheif 1.23.7 does expose depth-image accessors — `heif_aux_images.h`'s `heif_image_handle_has_depth_image` and friends — but our shipped wrapper does not call them, and the file under test carries no depth channel: the apdi/`depthData` XMP descriptors describe capture-time data absent from the export), so there is nothing in the file to re-blur against. This is post-processing of the decoded raster, honestly named — not a Portrait preset. UIs may present `blur` as an f-stop dial (the demo maps camera stops `1.4…16` monotonically onto a pixel table); the library's unit stays pixels.
-- **What depth mode cannot do (verified against a real iPhone 17 Pro Max file, not assumed)**: the Photos editor's per-plane grading (mid-ground vs background vs subject at different blur levels, silhouette-tight boundaries) needs **per-pixel depth**. The exported HEIC keeps only *descriptors* of the capture-time disparity image — XMP `depthData:Filtered/Accuracy/Quality` and `apdi:AuxiliaryImageType=disparity` (format `'hdis'`, stored `'L008'`) — while the container's item inventory holds **no depth/disparity item**: the auxiliary pixels live in the OS asset library, not in the export. libheif 1.23.7 does expose depth-image accessors (`heif_aux_images.h`), but our shipped wrapper does not call them and this file has no depth channel to read — a depth-driven renderer (blur pyramid + per-pixel radius, the portrait editors' model) needs a depth source this file does not carry. And metadata is descriptive, not a control: splicing a modified Exif block into a file copy changed the returned EXIF bytes and left the rendered pixels **bit-identical** — no renderer in this stack (libheif reads planes via `heif_image_get_plane_readonly`; EXIF arrives through a separate metadata API) composites blur from metadata. Depth mode is therefore a single-plane screen-space stand-in (matte + feather); per-plane grading and silhouette-tight transitions are unrepresentable in this library by construction.
-- **Bounds** (checked up front, all four entry points + worker APIs): `blur` ∈ `[0, 4096]`; each multiplier ∈ `[0, 10]`; `depthFalloff` ∈ `[0, 4096]`; `depthMask` needs positive integer dimensions and `width × height × 4` bytes of RGBA; a non-object bag rejects with `invalid_input`; unknown keys are ignored (the repo's unknown-option posture).
-- **Engine posture**: engines without canvas-filter support silently ignore the whole bag (no probe, no error — the output is simply unadjusted, and a preview built on the same filter string degrades identically, so what you see is what you get).
-- **Cost**: when set, the render stage takes the source-canvas path (one native-resolution scratch canvas + one filtered draw, released before encode). `putImageData` ignores `ctx.filter`, which is why the tuning rides a filtered draw instead.
+- **Semantics**: `blur` is an extra blur radius in **source-image pixels** — the pass runs at native resolution (a scratch canvas + one filtered draw at identity scale), so the radius is scale-invariant under orientation/crop/resize — unless a depth source takes it over (below), in which case it is the outer radius **in target pixels**. The multipliers are CSS-filter semantics: `brightness`/`contrast`/`saturate` with `1` = unchanged, `0` = black / gray / monochrome. Component order is fixed (blur first); defaults are omitted from the filter string. A bag without a usable depth source keeps `blur` as the uniform source-pixel sweep.
+- **Depth-weighted blur (`depthMask` / container depth)**: with `blur > 0` and a usable depth source, the depth pass runs instead of the uniform sweep:
+  - **Container depth plane** (when the container carries its own depth image and `depthSource` is unset/`'auto'`): `convertHeic` probes the decoder (`IHeicDecoder.decodeDepth`) and grades every pixel by `|depth − focus|` over the focus-relative maximum, mixed between the sharp raster and the full `blur` radius (two levels — not a K-level pyramid). `focus` is a normalized `{ x, y }` point in `[0, 1]` (default `{ x: 0.5, y: 0.5 }`) whose depth sets the focus plane. Polarity is ignored (`|depth − focus|` is flip-invariant), so disparity and Z planes grade identically; `representation` stays exposed on [`DepthPlane`](#depthplane) for callers. The probe runs only when `blur > 0` and `depthSource !== 'mask'`; a decoder without `decodeDepth` (including the native strategy) falls back to a temporary bundled `LibheifDecoder` probe; a probe refusal, decode error, or absent depth image silently degrades to the next source. Depth-plane coordinates map to the display-space raster by normalized position; libheif applies the depth item's own transforms, and alignment when only the primary item is rotated (`irot`/`imir`) is unverified (no real rotated depth-carrying fixture exists).
+  - **Painted matte** (`depthMask`: RGBA plane, alpha = subject, any resolution, DISPLAY orientation — the library scales it onto the target raster): when no usable plane is used (or `depthSource: 'mask'` forces the matte even if the file has depth), the subject stays sharp and blur ramps across the mask's feathered edge (`depthFalloff`, default 48 target px) to the full `blur` radius outside it. When a depth plane is also used, the matte additionally protects its painted subject on top of the depth ramp.
+  - **No depth source**: with neither a usable plane nor a mask, `blur` remains the uniform source-pixel sweep.
+  - **Lazy chunk**: the pass is a lazy chunk (`dist/depth-blur-*.mjs`); a failed fetch degrades to the uniform `blur()` sweep with a one-time warning naming the missing file (`__resetDepthBlurChunkWarning` test hook).
+- **Monotonic blur — what it cannot do**: the blur can only ADD on top of any baked-in look. It cannot remove or re-composite a baked-in Portrait-mode blur or an f-stop: an exported HEIC never carries the sharp original, and most exports carry no depth image at all — the real iPhone 17 Pro Max file used for verification keeps only *descriptors* (XMP `depthData` + `apdi:AuxiliaryImageType=disparity`, format `'hdis'`) and no depth item. When a container does carry a depth image, the wrapper probes it and grades from that plane; that still grades the already-decoded raster from a depth source, not the original capture. UIs may present `blur` as an f-stop dial (the demo maps camera stops `1.4…16` monotonically onto a pixel table); the library's unit stays pixels.
+- **What depth mode cannot do (verified against a real iPhone 17 Pro Max file, not assumed)**: the Photos editor's per-plane grading (mid-ground vs background vs subject at different blur radii, silhouette-tight boundaries) needs both **per-pixel depth** and a variable-radius blur pyramid. The verified exported HEIC keeps only *descriptors* of the capture-time disparity image — XMP `depthData:Filtered/Accuracy/Quality` and `apdi:AuxiliaryImageType=disparity` (format `'hdis'`, stored `'L008'`) — while the container's item inventory holds **no depth/disparity item**: the auxiliary pixels live in the OS asset library, not in the export. libheif 1.23.7 does expose depth-image accessors (`heif_aux_images.h`), which the wrapper now calls (`heic_depth_decode` / `heic_depth_result_free`) for containers that actually carry a depth item — this file has no depth channel to read, so it uses the matte fallback. And metadata is descriptive, not a control: splicing a modified Exif block into a file copy changed the returned EXIF bytes and left the rendered pixels **bit-identical** — no renderer in this stack composites blur from metadata. Even with a depth plane, this implementation mixes two levels (sharp ↔ full `blur`) per pixel rather than the Photos editor's K-level pyramid, and samples the plane in display coordinates; the real-export case remains a single-plane screen-space stand-in (matte + feather).
+- **Bounds** (checked up front, all four entry points + worker APIs): `blur` ∈ `[0, 4096]`; each multiplier ∈ `[0, 10]`; `depthFalloff` ∈ `[0, 4096]`; `depthSource` ∈ `'auto' | 'mask'`; `focus` (when given) requires finite `x` and `y` ∈ `[0, 1]`; `depthMask` needs positive integer dimensions and `width × height × 4` bytes of RGBA; a non-object bag rejects with `invalid_input`; unknown keys are ignored (the repo's unknown-option posture).
+- **Engine posture**: engines without canvas-filter support silently ignore the whole bag (no error — the output is simply unadjusted; a depth probe, when one runs, is harmless, and a preview built on the same filter string degrades identically, so what you see is what you get).
+- **Cost**: when set, the render stage takes the source-canvas path (one native-resolution scratch canvas + one filtered draw, released before encode). `putImageData` ignores `ctx.filter`, which is why the tuning rides a filtered draw instead. With a depth source, the lazy depth chunk loads once and the depth pass runs after the transform/resize on the target raster; from a container plane it keeps the raster plus one blurred layer and writes the mixed output.
 
 ### Output size budget (`maxBytes`)
 
@@ -698,6 +706,73 @@ The mapping is driven by the generic `output` option, so `await convertHeic(f, {
 
 The option bag accepted by [`convertHeic`](#convertheicinput-options); see [Shared options](#shared-options) for the field-by-field table. Structurally it extends [`ResizeOptions`](#resizeoptions).
 
+### `ImageAdjustments`
+
+The synthetic post-decode tuning bag accepted by [`ConvertOptions.adjustments`](#image-adjustments-adjustments):
+
+```ts
+interface ImageAdjustments {
+  blur?: number;
+  brightness?: number;
+  contrast?: number;
+  saturation?: number;
+  depthMask?: DepthMask;
+  depthFalloff?: number;
+  depthSource?: 'auto' | 'mask';
+  focus?: { x: number; y: number };
+}
+```
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `blur` | `number` | Extra blur radius in source-image pixels, `[0, 4096]`; `0` or omitted = no blur. With a usable depth source it becomes the depth ramp's outer radius in target pixels instead (the uniform sweep is suppressed; see [Image adjustments](#image-adjustments-adjustments)) |
+| `brightness` | `number` | CSS `brightness()` multiplier, `[0, 10]` (`0` = black). Default `1` (unchanged) |
+| `contrast` | `number` | CSS `contrast()` multiplier, `[0, 10]` (`0` = gray). Default `1` |
+| `saturation` | `number` | CSS `saturate()` multiplier, `[0, 10]` (`0` = monochrome). Default `1` |
+| `depthMask` | [`DepthMask`](#depthmask) | Painted subject mask for depth-weighted blur. Drives the depth pass when no usable container plane is used; with a container plane it additionally protects its painted subject on top of the depth ramp |
+| `depthFalloff` | `number` | Feather radius of `depthMask` in target pixels, `[0, 4096]`. Default `48` |
+| `depthSource` | `'auto' \| 'mask'` | Depth source policy. `'auto'` (default) prefers a usable container depth plane and falls back to `depthMask`; `'mask'` forces the painted matte even when the file has depth (and skips the depth probe) |
+| `focus` | `{ x: number; y: number }` | Focus point in normalized `[0, 1]` coordinates (default `{ x: 0.5, y: 0.5 }`); its depth in the container plane sets the focus plane |
+
+Every field is optional; an omitted field (or `1` for the multipliers, `0` for `blur`) is a no-op, and an all-default bag produces no filter string. Invalid values reject up front with `invalid_input` in all conversion entry points (including the worker APIs); unknown keys are ignored.
+
+### `DepthMask`
+
+```ts
+interface DepthMask {
+  width: number;
+  height: number;
+  data: Uint8Array | Uint8ClampedArray;
+}
+```
+
+A painted subject mask interpreted in **display** orientation at any resolution (the render stage scales it onto the target raster): positive integer dimensions with `width × height × 4` bytes of RGBA; alpha marks the subject (`alpha > 0` = subject). Non-object, dimension, data-type, or length violations reject with `invalid_input`.
+
+### `DepthPlane`
+
+```ts
+interface DepthPlane {
+  width: number;
+  height: number;
+  count: number;
+  stride: number;
+  representation: number;
+  plane: Uint8Array | Uint16Array;
+}
+```
+
+A decoded depth plane from the container's own depth image, as returned by [`IHeicDecoder.decodeDepth`](#iheicdecoder) / [`LibheifDecoder.decodeDepth`](#libheifdecoder):
+
+| Field | Notes |
+| --- | --- |
+| `width`, `height` | Positive integer pixel dimensions of the depth plane |
+| `count` | Number of depth images on the primary handle (libheif's enumeration) |
+| `stride` | Row pitch of `plane` in **BYTES** (libheif's stride); must be a positive integer divisible by `plane.BYTES_PER_ELEMENT` with `stride / BYTES_PER_ELEMENT >= width` |
+| `representation` | `heif_depth_representation_type_*` (`0` uniform inverse Z, `1` uniform disparity, `2` uniform Z, `3` nonuniform disparity) or `-1` unknown; exposed for callers. The depth pass grades on `|depth − focus|`, which is invariant under a global flip, so it does not branch on this value |
+| `plane` | JS-owned pixel rows: one byte per sample (`Uint8Array`) or two (a little-endian `Uint16Array`, as the WASM heap lays out 16-bit planes), at least `(height − 1) × (stride / BYTES_PER_ELEMENT) + width` elements |
+
+A plane that fails these structural checks (from an injected decoder, for example) is ignored by the render stage and the next depth source is used — matte, then uniform sweep. It never fails a conversion.
+
 ### `ExifEditOptions`
 
 The option bag accepted by [`ConvertOptions.exif`](#exif-editing-exif); requires a truthy `preserveExif` (`true` or `'safe'`) and a JPEG/PNG target.
@@ -787,6 +862,7 @@ The contract behind `options.decoder`, implemented by [`LibheifDecoder`](#libhei
 interface IHeicDecoder {
   initialize(): Promise<void>;
   decode(data: Uint8Array, onProgress?: (percent: number) => void): Promise<DecodedImage>;
+  decodeDepth?(data: Uint8Array): Promise<DepthPlane | null>;
   free(): void;
 }
 ```
@@ -795,6 +871,7 @@ Lifecycle rules the library follows, which implementations may rely on:
 
 - `initialize()` is called before every `decode()`; repeated/concurrent calls must be cheap (memoize the load).
 - `decode()` is awaited before the library calls `free()`, so the returned `DecodedImage` must not reference decoder-owned memory that `free()` releases — copy pixels out.
+- `decodeDepth()` is optional: `convertHeic` calls it after `decode()` (before `free()`) only when the adjustments bag asks for depth-weighted blur from the container (`blur > 0` and `depthSource !== 'mask'`). Resolves `null` when the container carries no depth image; a decoder without the method (including the bundled native strategy) is paired with a temporary bundled `LibheifDecoder` probe. Probe errors, absence, or a malformed plane degrade to the painted matte / uniform sweep — they never fail the conversion.
 - `free()` is called at most once per conversion, and **never** on a decoder you injected: you own its lifetime.
 - With `convertMany`, one injected instance is shared by all concurrent conversions, so `decode()` must be safe to call concurrently (no shared mutable state across in-flight decodes).
 
@@ -827,6 +904,7 @@ class LibheifDecoder implements IHeicDecoder {
   initialize(): Promise<void>;
   decode(data: Uint8Array, onProgress?: (percent: number) => void): Promise<DecodedImage>;
   decodeAll(data: Uint8Array, onProgress?: (percent: number) => void): Promise<DecodedImage[]>;
+  decodeDepth(data: Uint8Array): Promise<DepthPlane | null>;
   free(): void;
 }
 ```
@@ -836,6 +914,7 @@ class LibheifDecoder implements IHeicDecoder {
 | `initialize()` | Loads the glue chunk and instantiates the module. The load promise is memoized, so concurrent calls load at most once per instance; a failed load is retryable. Rejects are surfaced by the callers as `decoder_init_failed` |
 | `decode(data, onProgress?)` | Decodes to raw RGBA. Callable without a prior `initialize()` (it initializes on demand) and callable again after `free()` (it transparently re-initializes). Progress values are normalized to `0`–`100`, and a throwing callback is contained — it never reaches the WASM module or aborts it |
 | `decodeAll(data, onProgress?, signal?)` | Decodes every top-level image of one container, primary first (thumbnails, grid tiles, and aux sources excluded). Each image's 0–100 events map into the global `[i, i+1)/count` band; the loop yields a macrotask between images so the UI can breathe; `signal` is honored at those image boundaries (an aborted call stops launching further images); per-image failures name the position ("image *i* of *N*"); the cumulative payload (pixels + EXIF bytes) is capped at 1 GiB — exceeding it rejects with `decode_failed`. This is also the multi-image path for custom WASM hosting: configure `locateFile`/`wasmBinary` on the instance and call it directly (`decodeHeicAll` has no decoder injection). **Not part of `IHeicDecoder`** — that contract stays single-image, so injected decoders are unaffected |
+| `decodeDepth(data)` | Probes the container's own depth image (libheif's depth channel via `heif_aux_images.h`). Resolves `null` for a successful probe with no depth image; a malformed container rejects with the same typed `decode_failed` as `decode()`, and a WASM trap marks the instance faulted. No progress wiring (the probe is synchronous and the plane is small). The returned plane is a JS-owned copy (survives `free()`); `stride` is the row pitch in BYTES, and 16-bit planes (detected when `stride × height = width × height × 2`) arrive as a little-endian `Uint16Array`. Callable without a prior `initialize()` and after `free()` (re-initializes on demand). Optional on `IHeicDecoder`; `convertHeic` calls it only when the adjustments ask for container-depth grading (`blur > 0`, `depthSource !== 'mask'`) |
 | `free()` | Releases the module and instance. Idempotent, safe while `initialize()` is in flight (the in-flight load is discarded), and clears the fault mark because a fresh module means a fresh heap |
 
 If a decode traps inside the module (`WebAssembly.RuntimeError`, abort), the instance is marked faulted — its emmalloc arena is unusable afterwards — and the error is reported as a typed `decode_failed` with the original on `cause`. `convertMany({ reuseDecoders: true })` uses that mark to free a poisoned instance instead of leasing it to the next item.
@@ -1002,7 +1081,7 @@ type HeicConverterErrorCode =
 
 | `code` | Thrown by | Meaning |
 | --- | --- | --- |
-| `invalid_input` | all APIs (conversion + raw decode) | Unsupported input type; non-boolean `applyOrientation`/`continueOnError`/`reuseDecoders`, `preserveExif` outside `true`/`false`/`'safe'`, `nativeDecode` outside `true`/`false`/`'auto'`, `colorSpace` outside `'srgb'`/`'display-p3'`, `background` not a non-empty string or not a parsable CSS color (semantic parse runs pre-decode), `adjustments` not an object or with a field outside `[0, 4096]` (blur) / `[0, 10]` (multipliers), unknown `output`, malformed `signal`; malformed `exif` option (unknown keys, bad types/ranges, non-ASCII strings, bad `strip` members, or `exif` without a truthy `preserveExif`); or a worker helper called with a `decoder` |
+| `invalid_input` | all APIs (conversion + raw decode) | Unsupported input type; non-boolean `applyOrientation`/`continueOnError`/`reuseDecoders`, `preserveExif` outside `true`/`false`/`'safe'`, `nativeDecode` outside `true`/`false`/`'auto'`, `colorSpace` outside `'srgb'`/`'display-p3'`, `background` not a non-empty string or not a parsable CSS color (semantic parse runs pre-decode), `adjustments` not an object or with `blur`/`depthFalloff` outside `[0, 4096]`, a multiplier outside `[0, 10]`, `depthSource` outside `'auto'`/`'mask'`, malformed `focus` (`x`/`y` finite in `[0, 1]`), or malformed `depthMask` (non-positive/non-integer dimensions, non-Uint8 data, length ≠ `width × height × 4`), unknown `output`, malformed `signal`; malformed `exif` option (unknown keys, bad types/ranges, non-ASCII strings, bad `strip` members, or `exif` without a truthy `preserveExif`); or a worker helper called with a `decoder` |
 | `invalid_quality` | all conversion APIs | `quality` outside `0.0`–`1.0` or not a finite number |
 | `invalid_resize` | all conversion APIs | `scale`/`maxWidth`/`maxHeight` not positive finite numbers, or target size exceeds 16384 px |
 | `invalid_format` | all conversion APIs | Unknown `to` value, `maxBytes` combined with `to: 'png'`/`'svg'`, or `exif` with a non-EXIF target (`webp`/`avif`/`svg`) |

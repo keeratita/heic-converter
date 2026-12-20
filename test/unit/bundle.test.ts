@@ -19,7 +19,13 @@ const isBuilt = existsSync(`${DIST}/index.mjs`);
 // publicDir would silently delete every guard in this file.
 const isCI = !!process.env.CI;
 
-// 39_000 (from 37_000): the wrapper's depth probe surface — `decodeDepth()` +
+// 39_500 (from 39_000): the depth-source wiring — `effectiveDepthPlane` +
+// `depthPassActive` (shared by the filter string and the depth-pass trigger)
+// and the narrowed probe gate (blur > 0, not depthSource 'mask'), all eager
+// by contract: the filter string and pass trigger are built before the first
+// draw, and the probe gate precedes decoder work. Measured 2026-12-20: CJS
+// 38,897 B, ESM 36,481 B raw — ~600 B headroom.
+// Earlier: 39_000 (from 37_000): the wrapper's depth probe surface — `decodeDepth()` +
 // `readDepthResult()` + the DepthResult header constants + the two extra
 // export-probe entries, all eager by contract (the probe runs before decode
 // completes and must not wait on a lazy chunk). Measured 2026-12-20: CJS
@@ -106,7 +112,7 @@ const isCI = !!process.env.CI;
 // Earlier history: 23_500 (from 23_000)
 // covered the native-chunk breadcrumb and fallback error-class
 // discrimination, which are entry-thread logic for the same reason.
-const EAGER_BUDGET_BYTES = 39_000;
+const EAGER_BUDGET_BYTES = 39_500;
 // A hoisted implementation leaves a re-export stub on the dynamic edge, so the
 // `import()` check alone passes.
 const DEFERRED_CHUNK_MIN_BYTES = 1_000;
@@ -121,9 +127,10 @@ const DEFERRED_MODULES: Array<{ prefix: string; min: number }> = [
   // The Live Photo walker is a ZIP+MOV parser (~4 KB raw); the floor catches
   // a hoist stub.
   { prefix: 'livp-walker', min: DEFERRED_CHUNK_MIN_BYTES },
-  // The depth-blur pass is opt-in machinery (~1.1 KB raw ESM); fetched only
-  // when a conversion carries `adjustments.depthMask` — same deferral shape
-  // as the budget search and the EXIF editing machinery.
+  // The depth-blur pass is opt-in machinery (~2.5 KB raw ESM); fetched only
+  // when a conversion carries a depth source (a usable container plane or a
+  // painted matte) — same deferral shape as the budget search and the EXIF
+  // editing machinery.
   { prefix: 'depth-blur', min: 600 },
   // The budget search is tiny (~270 B raw) — a floor above the sub-200 B
   // hoist-stub size, below the real chunk, with room for the ±30 B build jitter.
@@ -178,9 +185,15 @@ const FIRST_DECODE_MAX_GZ = 300_000;
 // 75,000 → 76,000 — the depth-blur chunk inlines into the single-file
 // artifact (75,016 raw / 24,861 gz measured; gz unchanged in range). Later
 // the same day: 76,000 → 79,000 — the wrapper's depth probe and the rebuilt
-// glue inline as well (78,625 raw measured; gz unchanged in range).
-const IIFE_MAX_BYTES = 79_000;
-const IIFE_MAX_GZ = 26_000;
+// glue inline as well (78,625 raw measured; gz unchanged in range). Later the
+// same day: 79,000 → 80,000 — the depth-source wiring in the eager graph plus
+// 16-bit row indexing in the inlined depth-blur chunk (79,071 raw measured; gz
+// unchanged in range). 2026-12-20 (review pass): gz 26,000 → 27,000 — the
+// effectiveDepthPlane/depthPassActive guards and the pre-draw chunk fetch added
+// ~94 B gz (79,457 raw / 26,069 gz at the guard change; 79,567 / 26,085 after
+// the C++ hardening rebuild grew the inlined glue — node 26.12.1).
+const IIFE_MAX_BYTES = 80_000;
+const IIFE_MAX_GZ = 27_000;
 
 function chunkFile(prefix: string, ext = '.mjs'): string {
   const file = readdirSync(DIST).find((name) => name.startsWith(`${prefix}-`) && name.endsWith(ext));

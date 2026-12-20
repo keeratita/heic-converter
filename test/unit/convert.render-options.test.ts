@@ -225,6 +225,38 @@ describe('convertHeic — adjustments validation', () => {
     );
   });
 
+  it('skips the depth probe when blur is zero or absent', async () => {
+    // A brightness-only bag (or a zero-depth dial) never reads a plane, so
+    // the probe must not boot WASM on a native realm for nothing.
+    await convertHeic(INPUT, { adjustments: { brightness: 1.2 } });
+    expect(mockState.decoderInstances[0].decodeDepth).not.toHaveBeenCalled();
+
+    resetConvertMocks();
+    await convertHeic(INPUT, { adjustments: { blur: 0, brightness: 1.2 } });
+    expect(mockState.decoderInstances[0].decodeDepth).not.toHaveBeenCalled();
+  });
+
+  it('skips the depth probe under depthSource: mask even for a depthless injected decoder', async () => {
+    const plainDecoder = {
+      initialize: vi.fn(async () => undefined),
+      decode: vi.fn(async () => mockState.defaultDecodedImage),
+      free: vi.fn(),
+    };
+    resetConvertMocks();
+    await convertHeic(INPUT, {
+      decoder: plainDecoder as never,
+      adjustments: { blur: 4, depthSource: 'mask' },
+    });
+    // No probe ran: the probe's fresh-LibheifDecoder fallback was not built.
+    expect(mockState.decoderInstances).toHaveLength(0);
+    expect(mockState.renderAndEncodeMock).toHaveBeenCalledOnce();
+  });
+
+  it('does not probe without adjustments', async () => {
+    await convertHeic(INPUT, {});
+    expect(mockState.decoderInstances[0].decodeDepth).not.toHaveBeenCalled();
+  });
+
   it('probes through a fresh LibheifDecoder when the decoder lacks decodeDepth', async () => {
     // An injected decoder without the optional depth method: the probe builds
     // a LibheifDecoder itself (mocked in this suite) and the conversion

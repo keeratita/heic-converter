@@ -86,12 +86,16 @@ function readAdjustments() {
   const brightness = Number(brightnessEl.value);
   const contrast = Number(contrastEl.value);
   const saturation = Number(saturationEl.value);
-  // Defaults (blur 0, multipliers 1) contribute nothing — an all-default bag
-  // is omitted entirely so the render stage keeps its fast path.
   if (blur > 0) adjustments.blur = blur;
   if (brightness !== 1) adjustments.brightness = brightness;
   if (contrast !== 1) adjustments.contrast = contrast;
   if (saturation !== 1) adjustments.saturation = saturation;
+  // Defaults (blur 0, multipliers 1) contribute nothing — an all-default bag
+  // is omitted entirely so the render stage keeps its fast path and a default
+  // preview never enters the adjustments branch.
+  if (Object.keys(adjustments).length === 0) {
+    return undefined;
+  }
   // A painted matte turns `blur` from a uniform sweep into the depth ramp's
   // outer radius — the mask rides the bag at its painted resolution (the
   // library scales it onto the target raster).
@@ -104,7 +108,13 @@ function readAdjustments() {
       data: painted.data,
     };
   }
-  return Object.keys(adjustments).length > 0 ? adjustments : undefined;
+  // The demo's only depth sources are the painted matte and the uniform
+  // sweep; pinning `depthSource: 'mask'` keeps a container depth image from
+  // silently changing the dial's meaning (and keeps live previews from
+  // booting a depth probe). Library callers can leave it unset to grade from
+  // the file's own depth plane when one exists.
+  adjustments.depthSource = 'mask';
+  return adjustments;
 }
 
 function updateAdjustmentLabels() {
@@ -202,9 +212,8 @@ function updateDepthHint() {
     depthHint.hidden = false;
     depthHint.textContent =
       'Depth dial has no depth source yet: click "Starting guess" (or paint the ' +
-      'subject matte), or tick "uniform sweep". A uniform sweep blurs the whole ' +
-      'frame — subject included — because without a depth map or a matte there is ' +
-      'nothing to grade against.';
+      'subject matte), or tick "uniform sweep". This demo grades from the painted ' +
+      'matte; a uniform sweep blurs the whole frame — subject included.';
   } else {
     depthHint.hidden = true;
   }

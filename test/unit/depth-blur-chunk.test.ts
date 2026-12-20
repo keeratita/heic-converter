@@ -21,25 +21,31 @@ describe('depth-blur chunk degradation', () => {
   let originalDocument: typeof document;
   let originalOffscreenCanvas: typeof OffscreenCanvas;
   let originalImageData: typeof ImageData;
+  let contexts: Record<string, unknown>[];
 
   beforeEach(() => {
     originalDocument = global.document;
     originalOffscreenCanvas = global.OffscreenCanvas;
     originalImageData = global.ImageData;
+    contexts = [];
     global.document = {
       createElement: () => ({
         width: 0,
         height: 0,
-        getContext: () => ({
-          fillStyle: '#000000',
-          filter: '',
-          globalCompositeOperation: 'source-over',
-          putImageData: vi.fn(),
-          drawImage: vi.fn(),
-          fillRect: vi.fn(),
-          setTransform: vi.fn(),
-          createImageData: vi.fn(),
-        }),
+        getContext: () => {
+          const ctx: Record<string, unknown> = {
+            fillStyle: '#000000',
+            filter: '',
+            globalCompositeOperation: 'source-over',
+            putImageData: vi.fn(),
+            drawImage: vi.fn(),
+            fillRect: vi.fn(),
+            setTransform: vi.fn(),
+            createImageData: vi.fn(),
+          };
+          contexts.push(ctx);
+          return ctx;
+        },
         toBlob: (callback: (blob: Blob | null) => void) =>
           callback(new Blob(['blob'], { type: 'image/jpeg' })),
       }),
@@ -79,5 +85,8 @@ describe('depth-blur chunk degradation', () => {
 
     expect(warn).toHaveBeenCalledTimes(1);
     expect((warn.mock.calls[0] as string[])[0]).toContain('depth-blur chunk could not be loaded');
+    // The fallback is a real uniform blur, not a silently unadjusted raster:
+    // the source filtered draw must still carry `blur(8px)`.
+    expect(contexts.some((ctx) => ctx.filter === 'blur(8px)')).toBe(true);
   });
 });

@@ -539,8 +539,8 @@ struct DepthResult {
     int32_t representation;  // heif_depth_representation_type_* (0..3), -1 unknown
     uint32_t plane;           // heap pointer: `height` rows of `stride` bytes, or 0
     uint32_t stride;
-    int32_t error;            // utf8 detail bytes, or 0
-    int32_t error_len;
+    uint32_t error;            // utf8 detail bytes, or 0
+    uint32_t error_len;
     // Private state — released by heic_depth_result_free, never read by JS:
     heif_image* img;
     heif_context* ctx;
@@ -555,57 +555,73 @@ DepthResult* make_depth_error(const std::string& message) {
     memset(r, 0, sizeof(*r));
     r->representation = -1;
     r->error_store = new std::vector<char>(message.begin(), message.end());
-    r->error = (int32_t)(uintptr_t)r->error_store->data();
-    r->error_len = (int32_t)r->error_store->size();
+    r->error = (uint32_t)(uintptr_t)r->error_store->data();
+    r->error_len = (uint32_t)r->error_store->size();
     return r;
 }
 
 DepthResult* decode_depth(const uint8_t* bytes, size_t len) {
-    heif_context* ctx = heif_context_alloc();
-    heif_error err = heif_context_read_from_memory_without_copy(ctx, bytes, len, nullptr);
-    if (err.code != heif_error_Ok) {
-        heif_context_free(ctx);
-        return make_depth_error(err.message);
+    // Shared parse front (the one heic_decode/heic_decode_at use): applies the
+    // decode security limits (max_image_size_pixels), checks heif_context_alloc,
+    // and returns sanitized error strings — a depth plane is a decode like any
+    // other and must not bypass those bounds.
+    std::string err;
+    heif_context* ctx = parse_context(bytes, len, &err);
+    if (ctx == nullptr) {
+        return make_depth_error(err);
     }
     heif_image_handle* handle = nullptr;
-    err = heif_context_get_primary_image_handle(ctx, &handle);
-    if (err.code != heif_error_Ok) {
+    heif_error err_handle = heif_context_get_primary_image_handle(ctx, &handle);
+    if (err_handle.code != heif_error_Ok) {
         heif_context_free(ctx);
-        return make_depth_error(err.message);
+        return make_depth_error(heif_error_to_string(err_handle));
     }
-    DepthResult* r = new DepthResult();
-    memset(r, 0, sizeof(*r));
-    r->representation = -1;
-    r->ctx = ctx;
     const int count = heif_image_handle_get_number_of_depth_images(handle);
-    r->count = count;
     if (count <= 0) {
-        return r; // a successful probe with nothing to read
+        // A successful probe with nothing to read. The primary handle is owned
+        // here and must be released; the result owns only the context.
+        heif_image_handle_release(handle);
+        DepthResult* r = new DepthResult();
+        memset(r, 0, sizeof(*r));
+        r->representation = -1;
+        r->count = count;
+        r->ctx = ctx;
+        return r;
     }
     heif_item_id ids[4] = {0, 0, 0, 0};
     const int listed = heif_image_handle_get_list_of_depth_image_IDs(handle, ids, 4);
     if (listed <= 0) {
+        heif_image_handle_release(handle);
         heif_context_free(ctx);
         return make_depth_error("depth image IDs unreadable");
     }
+    // libheif heap-allocates the representation info and the caller must free
+    // it (heif_depth_representation_info_free); read the enum, then release.
+    int32_t representation = -1;
     const heif_depth_representation_info* info = nullptr;
     if (heif_image_handle_get_depth_image_representation_info(handle, ids[0], &info) == heif_error_Ok &&
         info != nullptr) {
-        r->representation = (int32_t)info->depth_representation_type;
+        representation = (int32_t)info->depth_representation_type;
+        heif_depth_representation_info_free(info);
     }
     heif_image_handle* dhandle = nullptr;
-    err = heif_image_handle_get_depth_image_handle(handle, ids[0], &dhandle);
-    if (err.code != heif_error_Ok) {
+    heif_error err_depth = heif_image_handle_get_depth_image_handle(handle, ids[0], &dhandle);
+    // The primary handle is no longer needed — the depth handle holds its own
+    // reference to the depth image item — so release it on both paths.
+    heif_image_handle_release(handle);
+    if (err_depth.code != heif_error_Ok) {
         heif_context_free(ctx);
-        return make_depth_error(err.message);
+        return make_depth_error(heif_error_to_string(err_depth));
     }
     heif_image* img = nullptr;
     // undefined colorspace/chroma => libheif picks the depth image's native
     // representation (monochrome at its native bit depth).
-    err = heif_decode_image(dhandle, &img, heif_colorspace_undefined, heif_chroma_undefined, nullptr);
-    if (err.code != heif_error_Ok) {
+    heif_error err_decode = heif_decode_image(dhandle, &img, heif_colorspace_undefined, heif_chroma_undefined, nullptr);
+    // The depth handle is spent once the image is decoded; release on both paths.
+    heif_image_handle_release(dhandle);
+    if (err_decode.code != heif_error_Ok) {
         heif_context_free(ctx);
-        return make_depth_error(err.message);
+        return make_depth_error(heif_error_to_string(err_decode));
     }
     int stride = 0;
     heif_channel channel = heif_channel_interleaved;
@@ -629,12 +645,21 @@ DepthResult* decode_depth(const uint8_t* bytes, size_t len) {
         heif_context_free(ctx);
         return make_depth_error("Depth plane exceeds the supported limits");
     }
+    // Allocate the result only on success — every failure path above returns
+    // make_depth_error directly, so there is no early allocation to leak. The
+    // image and context stay alive until JS copies the plane;
+    // heic_depth_result_free ends them.
+    DepthResult* r = new DepthResult();
+    memset(r, 0, sizeof(*r));
     r->has = 1;
+    r->count = count;
     r->width = width;
     r->height = height;
+    r->representation = representation;
     r->plane = (uint32_t)(uintptr_t)p;
     r->stride = (uint32_t)stride;
     r->img = img;
+    r->ctx = ctx;
     return r;
 }
 

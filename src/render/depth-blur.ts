@@ -10,7 +10,8 @@ import {
 
 /**
  * Depth-weighted blur — a LAZY chunk, fetched only when a conversion carries
- * `adjustments.depthMask` (the opt-in-machinery precedent: encode-budget,
+ * a depth source (`adjustments.depthMask`, or a probed container depth plane
+ * under `depthSource: 'auto'`; the opt-in-machinery precedent: encode-budget,
  * the EXIF editing machinery, and the native strategy all defer the same
  * way; the eager graph pays nothing for a feature most conversions never
  * touch). The helpers it needs live in the eager render stage; a lazy chunk
@@ -21,12 +22,14 @@ import {
 const DEFAULT_DEPTH_FALLOFF = 48;
 
 /**
- * Depth-weighted blur: the matte plays the depth map's role. The subject
- * (mask alpha, feathered by `depthFalloff`) stays sharp; blur ramps across
- * the feathered edge and reaches `blur` px outside it — the Portrait
- * interaction shape without a depth map in the file (an exported HEIC does
- * not carry one). Canvas-ops only (no per-pixel JS), at target resolution in
- * DISPLAY orientation: the matte never touches stored-pixel coordinates.
+ * Depth-weighted blur with either source. A usable container plane (unless
+ * `depthSource: 'mask'`) is graded per pixel; otherwise the painted matte
+ * plays the depth map's role — the subject (mask alpha, feathered by
+ * `depthFalloff`) stays sharp, blur ramps across the feathered edge and
+ * reaches `blur` px outside it. Both paths run at target resolution in
+ * DISPLAY orientation, after the orientation/crop/resize transform. The
+ * render stage only fetches this chunk when a source exists; the no-source
+ * return is defence in depth so a direct caller cannot crash on it.
  */
 export function applyDepthBlur(
   ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D,
@@ -35,11 +38,15 @@ export function applyDepthBlur(
   depthPlane: DepthPlane | null = null
 ): void {
   const radius = adjustments.blur as number;
-  if (depthPlane !== null && depthPlane.width > 0 && depthPlane.height > 0) {
-    applyDepthBlurFromPlane(ctx, canvas, adjustments, radius, depthPlane);
+  const plane = adjustments.depthSource === 'mask' ? null : depthPlane;
+  if (plane !== null && plane.width > 0 && plane.height > 0) {
+    applyDepthBlurFromPlane(ctx, canvas, adjustments, radius, plane);
     return;
   }
-  const mask = adjustments.depthMask as DepthMask;
+  const mask = adjustments.depthMask;
+  if (mask === undefined) {
+    return;
+  }
   const falloff = adjustments.depthFalloff ?? DEFAULT_DEPTH_FALLOFF;
 
   // The painted matte, scaled to the target raster…
@@ -98,11 +105,13 @@ export function applyDepthBlur(
 /**
  * Depth grading from the container's own depth plane: the portrait editors'
  * model, per pixel — blur weight from the depth distance to the focus point,
- * mixed between two levels (sharp and the full `blur` radius). Polarity
- * follows `representation`: disparity and inverse-Z read near = high, Z
- * reads near = low. Two levels keep the transient at three target-size
- * buffers (raster, blurred layer, output); a true variable-radius pyramid
- * would need K+1 and is out of scope for a one-shot conversion.
+ * mixed between two levels (sharp and the full `blur` radius). Polarity is
+ * deliberately ignored: |depth − focus| is invariant under a global flip, so
+ * disparity and inverse-Z planes grade identically; `representation` stays
+ * exposed to callers but does not change the mix. Two levels keep the
+ * transient at three target-size buffers (raster, blurred layer, output); a
+ * true variable-radius pyramid would need K+1 and is out of scope for a
+ * one-shot conversion.
  */
 function applyDepthBlurFromPlane(
   ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D,
@@ -114,6 +123,9 @@ function applyDepthBlurFromPlane(
   const w = canvas.width;
   const h = canvas.height;
   const { width: pw, height: ph, stride, plane } = depthPlane;
+  // `stride` is libheif's row pitch in BYTES; 16-bit planes arrive as a
+  // Uint16Array, so indexing in elements divides the byte width out.
+  const row = stride / plane.BYTES_PER_ELEMENT;
 
   // Normalize the plane to 0..1. Polarity is deliberately NOT normalized:
   // the blur weight is |depth − focus| over max(focus, 1−focus), which is
@@ -123,7 +135,7 @@ function applyDepthBlurFromPlane(
   let max = -Infinity;
   for (let y = 0; y < ph; y++) {
     for (let x = 0; x < pw; x++) {
-      const v = plane[y * stride + x];
+      const v = plane[y * row + x];
       if (v < min) min = v;
       if (v > max) max = v;
     }
@@ -132,7 +144,7 @@ function applyDepthBlurFromPlane(
   const depthAt = (x: number, y: number): number => {
     const px = Math.min(pw - 1, Math.max(0, Math.floor((x / w) * pw)));
     const py = Math.min(ph - 1, Math.max(0, Math.floor((y / h) * ph)));
-    return (plane[py * stride + px] - min) / span;
+    return (plane[py * row + px] - min) / span;
   };
 
   const focus = adjustments.focus ?? { x: 0.5, y: 0.5 };
