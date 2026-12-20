@@ -46,6 +46,15 @@ const RESULT_EXIF_LEN = 24; // Uint32
 const RESULT_ERROR = 28; // Uint32 heap address of utf8 detail, or 0
 const RESULT_ERROR_LEN = 32; // Uint32
 
+// Aggregate payload budget for `decodeAll()`'s returned array: the WASM-side
+// result is released per image, but the JS-side array retains every image's
+// pixels, and `count` is attacker-controlled up to libheif's max_items bound
+// (1000). 1 GiB = 4× the single-image RGBA cap (64 MP × 4 B = 256 MB), so
+// the worst-case retained payload stays around a gigabyte; a container that
+// exceeds it rejects the whole call with `decode_failed` before the next
+// copy is paid for.
+export const MAX_DECODE_ALL_PAYLOAD_BYTES = 1024 * 1024 * 1024;
+
 // libheif builds some error strings from raw container bytes (fourccs, mime
 // types, item names), so the detail returned by `decode()` is untrusted input
 // headed for `error.message` — and from there to log lines and, in the demo,
@@ -58,6 +67,28 @@ const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f]+/g;
 function sanitizeDecoderDetail(detail: string): string {
   const cleaned = detail.replace(CONTROL_CHARS, ' ').trim();
   return cleaned.length > 200 ? `${cleaned.slice(0, 197)}...` : cleaned;
+}
+
+// Yields a macrotask so `decodeAll()`'s loop lets the event loop breathe
+// between images: progress events paint and input drains mid-container.
+// MessageChannel's port round-trip is a macrotask that is NOT subject to
+// background-tab timer throttling — `setTimeout(0)` clamps to ~1 s per yield
+// when the tab is backgrounded, catastrophically slowing large containers.
+// Environments without MessageChannel degrade to a microtask: the loop still
+// progresses, just not paintably.
+function yieldToEventLoop(): Promise<void> {
+  if (typeof MessageChannel === 'undefined') {
+    return Promise.resolve();
+  }
+  return new Promise<void>((resolve) => {
+    const channel = new MessageChannel();
+    channel.port1.onmessage = (): void => {
+      channel.port1.close();
+      channel.port2.close();
+      resolve();
+    };
+    channel.port2.postMessage(0);
+  });
 }
 
 export class LibheifDecoder implements IHeicDecoder {
@@ -120,6 +151,8 @@ export class LibheifDecoder implements IHeicDecoder {
           // `dist/` upload) — a load-stage verdict, not a decode one.
           const missing = [
             typeof module._heic_decode === 'function' ? null : '_heic_decode',
+            typeof module._heic_image_count === 'function' ? null : '_heic_image_count',
+            typeof module._heic_decode_at === 'function' ? null : '_heic_decode_at',
             typeof module._heic_result_free === 'function' ? null : '_heic_result_free',
             typeof module._malloc === 'function' ? null : '_malloc',
             typeof module._free === 'function' ? null : '_free',
@@ -168,35 +201,30 @@ export class LibheifDecoder implements IHeicDecoder {
     // Contain host progress throws (they must never reach the C++ boundary)
     // and normalize to the documented [0, 100] range. A throw disables this
     // decode's remaining events — the containment the embind path gave with
-    // its per-call callback.
+    // its per-call callback — so exactly one error is ever recorded (the
+    // slot dies on the first throw; a re-entrant decode() wires its own
+    // callback via save/restore). `throw undefined` is still a throw: the
+    // sentinel is a boolean, not a value test.
+    let progressErrorSeen = false;
     let progressError: unknown;
     const wrappedProgress = onProgress
       ? (percent: number): void => {
           try {
             onProgress(clampPercent(percent));
           } catch (error) {
-            progressError = progressError ?? error;
+            progressErrorSeen = true;
+            progressError = error;
             module.__progressCb = null;
           }
         }
       : null;
 
-    // Heap-backed input would overlap the `_malloc` slot `HEAPU8.set` writes
-    // into — copy it out first. (Caller-reachable via a leaked module ref.)
-    const input = data.buffer === module.HEAPU8.buffer ? new Uint8Array(data) : data;
-
     let decoded: DecodedImage;
     let inputPtr = 0;
     let resultPtr = 0;
     try {
-      inputPtr = module._malloc(input.byteLength);
-      if (inputPtr === 0) {
-        throw new HeicConverterError(
-          'decode_failed',
-          Messages.DecodeInputAllocFailed(input.byteLength)
-        );
-      }
-      module.HEAPU8.set(input, inputPtr);
+      const uploaded = this.uploadInput(module, data);
+      inputPtr = uploaded.inputPtr;
 
       // The progress slot is installed and consumed within ONE synchronous
       // task: the single JS thread serializes decodes sharing the module, so
@@ -205,84 +233,20 @@ export class LibheifDecoder implements IHeicDecoder {
       const previousProgressCb = module.__progressCb ?? null;
       module.__progressCb = wrappedProgress;
       try {
-        resultPtr = module._heic_decode(inputPtr, input.byteLength);
+        resultPtr = module._heic_decode(inputPtr, uploaded.input.byteLength);
       } finally {
         module.__progressCb = previousProgressCb;
       }
 
-      // Re-read the heap: `ALLOW_MEMORY_GROWTH` may have replaced it during
-      // the decode.
-      const heap = module.HEAPU8;
       if (resultPtr === 0) {
         // C++ returns 0 only when even the result allocation failed — a
         // broken module, same class as a trap. TypeError (not a
         // `HeicConverterError`) so the fault path below takes it.
         throw new TypeError('heic_decode returned a null result');
       }
-      const header = new DataView(heap.buffer, resultPtr, RESULT_HEADER_BYTES);
-      const width = header.getInt32(RESULT_WIDTH, true);
-      if (width === 0) {
-        const errorPtr = header.getUint32(RESULT_ERROR, true);
-        const errorLen = header.getUint32(RESULT_ERROR_LEN, true);
-        const detail =
-          errorPtr !== 0
-            ? new TextDecoder().decode(heap.subarray(errorPtr, errorPtr + errorLen))
-            : '';
-        throw new HeicConverterError(
-          'decode_failed',
-          detail
-            ? Messages.DecodeFailedWithDetail(sanitizeDecoderDetail(detail), data.byteLength)
-            : Messages.DecodeFailed(data.byteLength)
-        );
-      }
-      const height = header.getInt32(RESULT_HEIGHT, true);
-      // C++ enforces the dimension caps before returning a success header;
-      // only the EXIF orientation range is re-validated before exposure.
-      // Outside 1-8 is identity, and only a genuinely pending rotation sets
-      // the field (backwards-compatible result shape).
-      const rawOrientation = header.getInt32(RESULT_ORIENTATION, true);
-      const orientation =
-        rawOrientation >= 1 && rawOrientation <= 8 ? rawOrientation : 1;
-      const plane = header.getUint32(RESULT_PLANE, true);
-      const stride = header.getUint32(RESULT_STRIDE, true);
-
-      // The plane dies with `heic_result_free`, so `DecodedImage.data` is
-      // always an owned copy — one bulk copy for tightly packed rows,
-      // stride-aware row copies otherwise (the copy budget the old C++ side
-      // paid before handing JS an array).
-      const rowBytes = width * 4;
-      const pixels = new Uint8ClampedArray(rowBytes * height);
-      if (stride === rowBytes) {
-        pixels.set(heap.subarray(plane, plane + rowBytes * height));
-      } else {
-        for (let y = 0; y < height; y++) {
-          pixels.set(heap.subarray(plane + y * stride, plane + y * stride + rowBytes), y * rowBytes);
-        }
-      }
-      decoded = { width, height, data: pixels };
-      if (orientation > 1) {
-        decoded.orientation = orientation;
-      }
-      // Same ownership rule as `data`: copy out before releasing the
-      // result. Require the 6-byte "Exif\0\0" marker plus a minimal TIFF
-      // header to be useful.
-      const exifPtr = header.getUint32(RESULT_EXIF, true);
-      const exifLen = header.getUint32(RESULT_EXIF_LEN, true);
-      if (exifPtr !== 0 && exifLen >= 14) {
-        decoded.exif = heap.slice(exifPtr, exifPtr + exifLen);
-      }
+      decoded = this.readResult(module, resultPtr, data.byteLength);
     } catch (error) {
-      // A decoder fault (bad heap write, OOM, unreachable) traps as a raw
-      // WebAssembly.RuntimeError and leaves emmalloc's arena unusable; the
-      // documented contract is a typed error, and the instance must never be
-      // leased to the next caller.
-      if (error instanceof HeicConverterError) {
-        throw error;
-      }
-      markFaulted(this);
-      throw new HeicConverterError('decode_failed', Messages.DecodeFaulted(data.byteLength), {
-        cause: error
-      });
+      throw this.typedDecodeFailure(error, data.byteLength);
     } finally {
       module.__progressCb = null;
       // Release the library's resources. On a faulted module these calls can
@@ -300,12 +264,330 @@ export class LibheifDecoder implements IHeicDecoder {
       }
     }
 
-    if (progressError !== undefined) {
+    if (progressErrorSeen) {
       // Decode succeeded but the host callback threw — report it with cause.
       throw progressCallbackError(progressError);
     }
 
     return decoded;
+  }
+
+  // Reads one DecodeResult header + payload into an owned `DecodedImage`.
+  // Shared by `decode()` and `decodeAll()` so the header contract, the
+  // sanitize rule, and the error mapping exist once. The caller has verified
+  // `resultPtr !== 0` and owns the release lifecycle; re-reading `HEAPU8`
+  // here is deliberate — `ALLOW_MEMORY_GROWTH` may have replaced the heap
+  // during the decode that produced the result.
+  private readResult(
+    module: HeicDecoderModule,
+    resultPtr: number,
+    dataByteLength: number
+  ): DecodedImage {
+    const heap = module.HEAPU8;
+    const header = new DataView(heap.buffer, resultPtr, RESULT_HEADER_BYTES);
+    const width = header.getInt32(RESULT_WIDTH, true);
+    if (width === 0) {
+      const errorPtr = header.getUint32(RESULT_ERROR, true);
+      const errorLen = header.getUint32(RESULT_ERROR_LEN, true);
+      const detail =
+        errorPtr !== 0
+          ? new TextDecoder().decode(heap.subarray(errorPtr, errorPtr + errorLen))
+          : '';
+      throw new HeicConverterError(
+        'decode_failed',
+        detail
+          ? Messages.DecodeFailedWithDetail(sanitizeDecoderDetail(detail), dataByteLength)
+          : Messages.DecodeFailed(dataByteLength)
+      );
+    }
+    const height = header.getInt32(RESULT_HEIGHT, true);
+    // C++ enforces the dimension caps before returning a success header;
+    // only the EXIF orientation range is re-validated before exposure.
+    // Outside 1-8 is identity, and only a genuinely pending rotation sets
+    // the field (backwards-compatible result shape).
+    const rawOrientation = header.getInt32(RESULT_ORIENTATION, true);
+    const orientation = rawOrientation >= 1 && rawOrientation <= 8 ? rawOrientation : 1;
+    const plane = header.getUint32(RESULT_PLANE, true);
+    const stride = header.getUint32(RESULT_STRIDE, true);
+
+    // The plane dies with `heic_result_free`, so `DecodedImage.data` is
+    // always an owned copy — one bulk copy for tightly packed rows,
+    // stride-aware row copies otherwise (the copy budget the old C++ side
+    // paid before handing JS an array).
+    const rowBytes = width * 4;
+    const pixels = new Uint8ClampedArray(rowBytes * height);
+    if (stride === rowBytes) {
+      pixels.set(heap.subarray(plane, plane + rowBytes * height));
+    } else {
+      for (let y = 0; y < height; y++) {
+        pixels.set(heap.subarray(plane + y * stride, plane + y * stride + rowBytes), y * rowBytes);
+      }
+    }
+    const decoded: DecodedImage = { width, height, data: pixels };
+    if (orientation > 1) {
+      decoded.orientation = orientation;
+    }
+    // Same ownership rule as `data`: copy out before releasing the
+    // result. Require the 6-byte "Exif\0\0" marker plus a minimal TIFF
+    // header to be useful.
+    const exifPtr = header.getUint32(RESULT_EXIF, true);
+    const exifLen = header.getUint32(RESULT_EXIF_LEN, true);
+    if (exifPtr !== 0 && exifLen >= 14) {
+      decoded.exif = heap.slice(exifPtr, exifPtr + exifLen);
+    }
+    return decoded;
+  }
+
+  /**
+   * Decodes every top-level image of one container, primary first.
+   * Thumbnails, grid tiles, and aux sources are excluded (libheif's
+   * enumeration). That matches `getHeicInfo`'s `imageCount` on standard
+   * containers, but exotic ones can diverge: libheif additionally enumerates
+   * item types this build cannot decode (`jpeg`, `j2k1`, `vvc1`, error items
+   * such as `unci`) and omits hidden items, while the JS walker counts only
+   * its format whitelist and ignores the hidden flag. The multi-image surface
+   * lives here and only here: the public `IHeicDecoder` contract stays
+   * single-image, so injected decoders are unaffected.
+   *
+   * Progress: each image's 0–100 events are mapped into the global
+   * `[i, i+1)/count` band before reaching `onProgress` — one callback, one
+   * monotonic percentage across the container. A host throw is contained
+   * exactly as in `decode()` (recorded, never rethrown into the C++
+   * boundary) — and once thrown, the remaining images install no callback at
+   * all, so "the remaining events stop" holds container-wide (a boolean
+   * sentinel, not a value test: `throw undefined` is still a throw).
+   *
+   * Cancellation: `signal` is honored at IMAGE BOUNDARIES — checked before
+   * the first image and after each inter-image yield — so an aborted call
+   * stops launching further images instead of burning the whole container
+   * and discarding it. A single image's WASM decode still cannot be
+   * preempted mid-call.
+   *
+   * Memory: each image's WASM-side result is released before the next decode
+   * begins, but the returned array retains every image's pixels. The
+   * cumulative payload (pixels + EXIF bytes) is capped at
+   * {@link MAX_DECODE_ALL_PAYLOAD_BYTES}; exceeding it rejects the whole call
+   * with `decode_failed` before the next copy is paid for.
+   *
+   * Scheduling: each image's WASM decode is synchronous, but between images
+   * the loop yields a macrotask ({@link yieldToEventLoop}) so progress
+   * events can paint and input can drain.
+   */
+  async decodeAll(
+    data: Uint8Array,
+    onProgress?: (percent: number) => void,
+    signal?: AbortSignal
+  ): Promise<DecodedImage[]> {
+    // Cancellation first: a guaranteed-aborted call must not pay for the
+    // WASM module load — every other entry point lets `aborted` win over
+    // init-stage errors. The post-load check below is NOT a duplicate: it
+    // covers the abort that lands DURING the load (the slow window — glue
+    // fetch + instantiate — where users actually cancel).
+    if (signal?.aborted) {
+      throw new HeicConverterError('aborted', Messages.Aborted);
+    }
+    if (!this.module) {
+      await this.initialize();
+    }
+    const module = this.module;
+    if (!module) {
+      // A concurrent `free()` (or a raced initialization) dropped the module.
+      throw new HeicConverterError('decode_failed', Messages.DecoderFreedDuringDecode);
+    }
+    if (signal?.aborted) {
+      throw new HeicConverterError('aborted', Messages.Aborted);
+    }
+
+    let inputPtr = 0;
+    try {
+      const uploaded = this.uploadInput(module, data);
+      inputPtr = uploaded.inputPtr;
+
+      // One uploaded input serves the whole loop; the enumeration bound is
+      // libheif's max_items security limit (1000 by default in 1.23.7).
+      const count = module._heic_image_count(inputPtr, uploaded.input.byteLength);
+      if (count < 0) {
+        // The int32 ABI carries no detail channel: route the same bytes
+        // through the single-image decode purely to surface libheif's own
+        // (sanitized) parse detail — the failure path pays one extra parse,
+        // success paths are unaffected. An unexpected success falls through to
+        // the generic enumeration message.
+        const detailPtr = module._heic_decode(inputPtr, uploaded.input.byteLength);
+        if (detailPtr !== 0) {
+          try {
+            // Throws DecodeFailedWithDetail on a failure result — exactly the
+            // message `decode()` would produce for these bytes.
+            this.readResult(module, detailPtr, data.byteLength);
+          } finally {
+            try {
+              module._heic_result_free(detailPtr);
+            } catch {
+              // The module faulted; the generic throw below still retypes it.
+            }
+          }
+        }
+        throw new HeicConverterError(
+          'decode_failed',
+          Messages.DecodeCountFailed(uploaded.input.byteLength)
+        );
+      }
+
+      // A boolean sentinel, not a value test: a host callback that throws
+      // `undefined` must still trip the contract (recorded once, reported
+      // after the loop, and never re-armed).
+      let progressErrorSeen = false;
+      let progressError: unknown;
+      const results: DecodedImage[] = [];
+      let payloadBytes = 0;
+      for (let index = 0; index < count; index++) {
+        // Breathe between images: a macrotask yield lets progress paint and
+        // input drain without background-tab timer throttling. The boundary
+        // is also where cancellation lands — an aborted call stops launching
+        // further images instead of burning the whole container.
+        if (index > 0) {
+          await yieldToEventLoop();
+          if (signal?.aborted) {
+            throw new HeicConverterError('aborted', Messages.Aborted);
+          }
+        }
+        // The progress slot is installed and consumed within ONE synchronous
+        // task per image (same reasoning as `decode()`): save/restore keeps a
+        // host callback that re-enters the wrapper wired to its own events.
+        // After a host throw the slot stays uninstalled for the remaining
+        // images, so the callback is never re-armed container-wide.
+        const previousProgressCb = module.__progressCb ?? null;
+        module.__progressCb =
+          onProgress && !progressErrorSeen
+            ? (percent: number): void => {
+                try {
+                  // Image i's 0-100 maps into the global [i, i+1)/count band.
+                  onProgress((index * 100 + clampPercent(percent)) / count);
+                } catch (error) {
+                  // The slot dies on the first throw, so exactly one error is
+                  // ever recorded here — and later images install no callback
+                  // at all (the gate above), container-wide.
+                  progressErrorSeen = true;
+                  progressError = error;
+                  module.__progressCb = null;
+                }
+              }
+            : null;
+        let resultPtr = 0;
+        try {
+          resultPtr = module._heic_decode_at(inputPtr, uploaded.input.byteLength, index);
+        } finally {
+          module.__progressCb = previousProgressCb;
+        }
+        if (resultPtr === 0) {
+          // C++ returns 0 only when even the result allocation failed — a
+          // broken module, same class as a trap. TypeError (not a
+          // `HeicConverterError`) so the fault path below takes it.
+          throw new TypeError('heic_decode_at returned a null result');
+        }
+        // The budget peek and the payload copy share one try: an unexpected
+        // JS-level failure (e.g. a DataView RangeError on a short heap) is
+        // wrapped with the position like a typed decode error, never leaks
+        // raw, and the guarded release still runs.
+        try {
+          // Peek the declared dimensions BEFORE paying for the pixel copy:
+          // the aggregate payload budget must reject a container before
+          // allocating the next image, not after. Re-read the heap view —
+          // the decode may have grown it.
+          const heap = module.HEAPU8;
+          const header = new DataView(heap.buffer, resultPtr, RESULT_HEADER_BYTES);
+          const declaredWidth = header.getInt32(RESULT_WIDTH, true);
+          const declaredHeight = header.getInt32(RESULT_HEIGHT, true);
+          if (declaredWidth > 0 && declaredHeight > 0) {
+            const declaredExif = header.getUint32(RESULT_EXIF_LEN, true);
+            payloadBytes += declaredWidth * declaredHeight * 4 + declaredExif;
+            if (payloadBytes > MAX_DECODE_ALL_PAYLOAD_BYTES) {
+              throw new HeicConverterError(
+                'decode_failed',
+                Messages.DecodeAllPayloadExceeded(
+                  payloadBytes,
+                  MAX_DECODE_ALL_PAYLOAD_BYTES,
+                  index + 1
+                )
+              );
+            }
+          }
+          // Name the position: a bare per-image failure on a collection of up
+          // to 1000 items is undiagnosable without it.
+          results.push(this.readResult(module, resultPtr, data.byteLength));
+        } catch (error) {
+          throw new HeicConverterError(
+            'decode_failed',
+            Messages.DecodeImageFailed(
+              index + 1,
+              count,
+              error instanceof HeicConverterError ? error.message : String(error)
+            ),
+            { cause: error }
+          );
+        } finally {
+          // Each image's result is released before the next decode begins, so
+          // the WASM-side peak stays one image's worth. On a faulted module
+          // these calls can trap again — cleanup failure must never replace
+          // the typed error in flight.
+          try {
+            module._heic_result_free(resultPtr);
+          } catch {
+            // The module faulted; the loop's catch retypes it.
+          }
+        }
+      }
+
+      if (progressErrorSeen) {
+        // Every image decoded but the host callback threw — report it with cause.
+        throw progressCallbackError(progressError);
+      }
+      return results;
+    } catch (error) {
+      throw this.typedDecodeFailure(error, data.byteLength);
+    } finally {
+      if (inputPtr !== 0) {
+        try {
+          module._free(inputPtr);
+        } catch {
+          // The module faulted; typedDecodeFailure above already retired it.
+        }
+      }
+    }
+  }
+
+  // Uploads the input to the WASM heap and returns the pointer plus the view
+  // that was uploaded. Heap-backed input would overlap the `_malloc` slot
+  // `HEAPU8.set` writes into — copy it out first. (Caller-reachable via a
+  // leaked module ref.) Shared by `decode()` and `decodeAll()` so the guard
+  // and the zero-check exist once.
+  private uploadInput(
+    module: HeicDecoderModule,
+    data: Uint8Array
+  ): { input: Uint8Array; inputPtr: number } {
+    const input = data.buffer === module.HEAPU8.buffer ? new Uint8Array(data) : data;
+    const inputPtr = module._malloc(input.byteLength);
+    if (inputPtr === 0) {
+      throw new HeicConverterError(
+        'decode_failed',
+        Messages.DecodeInputAllocFailed(input.byteLength)
+      );
+    }
+    module.HEAPU8.set(input, inputPtr);
+    return { input, inputPtr };
+  }
+
+  // The typed-error contract both decode surfaces share: a decoder fault (bad
+  // heap write, OOM, unreachable) traps as a raw WebAssembly.RuntimeError and
+  // leaves emmalloc's arena unusable; the documented contract is a typed
+  // error, and the instance must never be leased to the next caller.
+  private typedDecodeFailure(error: unknown, bytes: number): HeicConverterError {
+    if (error instanceof HeicConverterError) {
+      return error;
+    }
+    markFaulted(this);
+    return new HeicConverterError('decode_failed', Messages.DecodeFaulted(bytes), {
+      cause: error
+    });
   }
 
   /**

@@ -1,10 +1,15 @@
 import { LibheifDecoder } from './wasm';
-import { isDecoderPoisoned } from './wasm/fault';
+import { DecoderPool } from './wasm/pool';
+import { batchPoolEligible, pickDecodeStrategy } from './strategy';
+import { initializeDecoder } from './decode';
 import {
   renderAndEncode,
   assertEncodeEnvironment,
   assertEncodeCapability,
+  assertBackgroundColor,
   blobToBase64,
+  notifyExifChunkLoadFailure,
+  notifyExifStripWithheld,
 } from './render/canvas';
 import { Messages } from './messages/core';
 import { progressCallbackFor, progressGateFor } from './progress';
@@ -13,6 +18,7 @@ import { resolveInputBytes } from './input';
 import { runBoundedBatch } from './batch';
 import {
   throwIfAborted,
+  formatCarriesExif,
   validateBatchOptions,
   validateConcurrency,
   validateConvertOptions,
@@ -191,7 +197,9 @@ export function convertManyInWorker<S extends OutputShape = 'blob'>(
 export { HeicConverterError } from './errors';
 export type { HeicConverterErrorCode } from './errors';
 export { isHeic, getHeicInfo } from './inspect';
-export type { HeicInfo } from './inspect';
+export type { HeicInfo, HeicExifSummary } from './inspect';
+export { isLivp, heicFromLivp } from './livp';
+export { decodeHeic, decodeHeicAll } from './decode';
 
 /**
  * Releases any cached decoder resources.
@@ -216,36 +224,6 @@ async function shapeOutput<S extends OutputShape>(blob: Blob, output: S): Promis
 }
 
 /**
- * The `nativeDecode` selection policy — the single source consulted by both
- * `convertHeic`'s strategy pick and `convertMany`'s pool gate, so they cannot
- * drift. The native path yields no Exif item and cannot report stored
- * geometry, so those options pin the libheif path.
- */
-function nativeDecodeEligible(
-  options: Pick<ConvertOptions, 'nativeDecode' | 'preserveExif' | 'applyOrientation'> | undefined
-): boolean {
-  return (
-    options?.nativeDecode === true &&
-    options?.preserveExif !== true &&
-    options?.applyOrientation !== false
-  );
-}
-
-let nativeChunkWarned = false;
-
-/**
- * A failed fetch of the native chunk is a deployment problem, not a platform
- * verdict: warn once and keep using libheif without caching a refusal.
- */
-function warnNativeChunkLoad(reason: string): void {
-  if (nativeChunkWarned) {
-    return;
-  }
-  nativeChunkWarned = true;
-  console.warn(Messages.NativeChunkLoadWarning(reason));
-}
-
-/**
  * Converts HEIC image data to a standard web format (JPEG, PNG, WebP, AVIF,
  * or SVG).
  *
@@ -257,7 +235,9 @@ function warnNativeChunkLoad(reason: string): void {
  * @throws HeicConverterError with a machine-readable `code`:
  *   `invalid_input` (unsupported input type or option value),
  *   `invalid_quality`, `invalid_resize`, `invalid_crop`,
- *   `invalid_format` (unknown `to` value), `decoder_init_failed` (WASM
+ *   `invalid_format` (unknown `to` value, `exif` with a non-EXIF target, or
+ *   `maxBytes` with a `png`/`svg` target),
+ *   `decoder_init_failed` (WASM
  *   module could not load), `decode_failed` (invalid/corrupt HEIC),
  *   `unsupported_environment` (no canvas APIs — e.g. Node.js, where raw RGBA
  *   decoding via `LibheifDecoder` is the supported path),
@@ -278,6 +258,9 @@ export async function convertHeic<S extends OutputShape = 'blob'>(
   // re-check for worker realms).
   assertEncodeEnvironment();
   await assertEncodeCapability(format);
+  // The background color's SEMANTIC parse is a pre-decode gate too: an
+  // unparsable CSS color rejects before any decoder work.
+  assertBackgroundColor(options?.background);
   const signal = options?.signal;
   throwIfAborted(signal);
 
@@ -290,35 +273,14 @@ export async function convertHeic<S extends OutputShape = 'blob'>(
   const buffer = await resolveInputBytes(input);
   throwIfAborted(signal);
 
-  // 3. Select the decode strategy: an injected instance (incl. the pooled
-  // lease) wins; else nativeDecode when the policy below allows. Owned
-  // instances stay exclusive here.
-  let decoder: IHeicDecoder;
-  let ownsDecoder: boolean;
-  let usingNative = false;
-  let nativeModule: typeof import('./wasm/native') | undefined;
-  if (options?.decoder) {
-    decoder = options.decoder;
-    ownsDecoder = false;
-  } else if (nativeDecodeEligible(options)) {
-    // Capability lives in the lazy chunk; importing it is the opt-in cost.
-    try {
-      nativeModule = await import('./wasm/native');
-    } catch (cause) {
-      /* v8 ignore next 1 -- hosts reject with Errors; the String(cause) arm is unreproducible */
-      warnNativeChunkLoad(cause instanceof Error ? cause.message : String(cause));
-    }
-    if (nativeModule !== undefined && !nativeModule.isNativeHeicRefused()) {
-      decoder = new nativeModule.NativeHeicDecoder();
-      usingNative = true;
-    } else {
-      decoder = new LibheifDecoder(); // a previous attempt refused, or the chunk is unavailable
-    }
-    ownsDecoder = true;
-  } else {
-    decoder = new LibheifDecoder();
-    ownsDecoder = true;
-  }
+  // 3. Select the decode strategy (policy lives in src/strategy.ts): an
+  // injected instance (incl. the pooled lease) wins; else nativeDecode when
+  // the policy allows. Owned instances stay exclusive here.
+  const strategy = await pickDecodeStrategy(options);
+  let decoder: IHeicDecoder = strategy.decoder;
+  const ownsDecoder = strategy.ownsDecoder;
+  let usingNative = strategy.usingNative;
+  const nativeModule = strategy.nativeModule;
 
   // Release the owned decoder right after decode() (before the memory-hungry
   // render/encode stage) and again in finally; never free a user-injected one.
@@ -340,18 +302,10 @@ export async function convertHeic<S extends OutputShape = 'blob'>(
     // 4. Initialize and decode. A failed native attempt degrades
     // transparently: retry once with libheif, the reference decoder.
     const progress = progressGateFor(options?.onProgress);
-    const initAndDecode = async (strategy: IHeicDecoder): Promise<DecodedImage> => {
-      try {
-        await strategy.initialize();
-      } catch (error) {
-        throw new HeicConverterError(
-          'decoder_init_failed',
-          Messages.DecoderInitFailed(error instanceof Error ? error.message : String(error)),
-          { cause: error }
-        );
-      }
+    const initAndDecode = async (candidate: IHeicDecoder): Promise<DecodedImage> => {
+      await initializeDecoder(candidate);
       throwIfAborted(signal);
-      return strategy.decode(buffer, progress ? progress.report : undefined);
+      return candidate.decode(buffer, progress ? progress.report : undefined);
     };
 
     let decoded: DecodedImage;
@@ -384,8 +338,61 @@ export async function convertHeic<S extends OutputShape = 'blob'>(
     freeDecoder();
     throwIfAborted(signal);
 
+    // `preserveExif` is a `boolean | 'safe'` union; the render stage and the
+    // injection stage expect a boolean, so coerce once here.
+    const preserveExif = options?.preserveExif === true || options?.preserveExif === 'safe';
+
+    // 4b. Apply EXIF rewrites/strips before render+inject. `'safe'` rides the
+    // same pre-pass with the `{ strip: ['gps', 'serial'] }` preset (merged in
+    // `resolveExifEdits`); a plain `preserveExif: true` without `exif` hits
+    // the same path with an empty spec and keeps the original block. The gate
+    // skips formats whose output never carries the block (`formatCarriesExif`
+    // — webp/svg/avif ignore EXIF), so they never pay the chunk fetch nor
+    // warn about it. STRIP requests fail CLOSED: when the machinery could not
+    // run (chunk fetch failed) or the strip could not be verified (malformed
+    // structure, hostile overlap, incomplete scan), injection is withheld —
+    // shipping no metadata beats shipping unstripped metadata. Set-only
+    // requests keep the documented degrade-to-unedited behavior.
+    let withholdExif = false;
+    if ((preserveExif || options?.exif !== undefined) && decoded.exif && formatCarriesExif(format)) {
+      const exifModule = await import('./render/exif').catch(() => null);
+      if (!exifModule) {
+        notifyExifChunkLoadFailure();
+        if (options?.preserveExif === 'safe' || (options?.exif?.strip?.length ?? 0) > 0) {
+          withholdExif = true;
+        }
+      } else {
+        const spec = exifModule.resolveExifEdits(options);
+        const result = exifModule.editExifBlock(decoded.exif, spec);
+        if (result.block !== decoded.exif) {
+          decoded = { ...decoded, exif: result.block };
+        }
+        if (!result.stripVerified) {
+          withholdExif = true;
+          // The chunk warning's principle applies to the structural path
+          // too: a withheld injection must not look like a file with no Exif
+          // item. stripVerified is false only for a requested strip (set-only
+          // requests are vacuously verified), so the warn never fires for a
+          // caller who asked to keep their metadata.
+          notifyExifStripWithheld();
+        }
+      }
+    }
+    throwIfAborted(signal);
+
     // 5. Render to canvas and encode to target format.
     const quality = options?.quality !== undefined ? options.quality : DEFAULT_QUALITY;
+
+    // The render-options bag rides ONLY when a render-stage option is set:
+    // conversions that never touch `colorSpace`/`background` keep the frozen
+    // nine-positional call shape (their tests pin it), and the bag's named
+    // fields give future render options a churn-free home.
+    const renderOptions =
+      options?.colorSpace !== undefined || options?.background !== undefined
+        ? { colorSpace: options?.colorSpace, background: options?.background }
+        : undefined;
+    const renderTail =
+      renderOptions !== undefined ? ([renderOptions] as const) : ([] as const);
 
     let blob: Blob;
     try {
@@ -396,9 +403,10 @@ export async function convertHeic<S extends OutputShape = 'blob'>(
         resizeOptions,
         options?.applyOrientation ?? true,
         options?.crop,
-        options?.preserveExif ?? false,
+        preserveExif && !withholdExif,
         options?.maxBytes,
-        signal
+        signal,
+        ...renderTail
       );
     } catch (error) {
       // Pass library errors through unchanged so their specific code
@@ -422,53 +430,6 @@ export async function convertHeic<S extends OutputShape = 'blob'>(
     return shapeOutput(blob, (options?.output ?? 'blob') as S);
   } finally {
     freeDecoder();
-  }
-}
-
-/**
- * Pool of library-owned decoder instances shared across the runners of one
- * `convertMany` batch (`reuseDecoders: true`). An in-use instance belongs to
- * exactly one item at a time — the per-conversion path's exclusive-use
- * invariant, with only the WASM init/free cost amortized. No capacity
- * accounting: the pool exists per batch and every runner holds at most one
- * lease, so `acquire()` cannot starve; an over-subscribed runner count (a
- * broken invariant elsewhere) creates an extra instance instead of
- * deadlocking. `dispose()` is safe mid-batch: leased instances are freed when
- * they come back.
- */
-class DecoderPool {
-  private readonly idle: LibheifDecoder[] = [];
-  private disposed = false;
-
-  acquire(): LibheifDecoder {
-    return this.idle.pop() ?? new LibheifDecoder();
-  }
-
-  release(decoder: LibheifDecoder): void {
-    // A faulted instance's heap is unusable: free it instead of parking, so
-    // the next item gets a fresh module rather than corrupted memory.
-    if (this.disposed || isDecoderPoisoned(decoder)) {
-      try {
-        decoder.free();
-      } catch {
-        // Best-effort cleanup.
-      }
-      return;
-    }
-    this.idle.push(decoder);
-  }
-
-  dispose(): void {
-    this.disposed = true;
-    for (const decoder of this.idle) {
-      try {
-        decoder.free();
-      } catch {
-        // Best-effort cleanup.
-      }
-    }
-    this.idle.length = 0;
-    // Handed-out instances are freed by release() on the disposed branch.
   }
 }
 
@@ -521,6 +482,7 @@ export async function convertMany<S extends OutputShape = 'blob'>(
   validateBatchOptions(options);
   assertEncodeEnvironment();
   await assertEncodeCapability(options?.to ?? 'jpeg');
+  assertBackgroundColor(options?.background);
 
   // Keep batch-only knobs out of the per-item options spread.
   const {
@@ -533,9 +495,11 @@ export async function convertMany<S extends OutputShape = 'blob'>(
   const hostProgress = progressCallbackFor(onProgress);
 
   // The pool leases LibheifDecoder instances — leasing one into a batch that
-  // takes the native path would silently defeat nativeDecode. Batches
-  // policy-pinned to libheif still pool (see nativeDecodeEligible).
-  const usePool = reuseDecoders === true && options?.decoder === undefined && !nativeDecodeEligible(options);
+  // takes the native path would silently defeat nativeDecode. The decision is
+  // `batchPoolEligible`'s single source: default options pool (the native
+  // strategy is not explicitly selected), explicit native on an eligible
+  // policy goes native, pinning options pool regardless.
+  const usePool = batchPoolEligible(options, reuseDecoders);
   const pool = usePool ? new DecoderPool() : null;
 
   try {

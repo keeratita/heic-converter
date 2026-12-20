@@ -4,7 +4,8 @@
 // src/render/canvas.ts and the wrapper contract in src/wasm/wrapper.ts.
 //
 // Raw C ABI — no embind (the build links without --bind): the exported
-// surface is heic_decode / heic_result_free below plus _malloc/_free from the
+// surface is heic_decode / heic_image_count / heic_decode_at /
+// heic_result_free below plus _malloc/_free from the
 // allocator. embind's typeinfo/marshalling tables in the module and its
 // runtime in the glue measured 13.7 KB gz combined at the pinned flags, so
 // the JS side reads the fixed-layout DecodeResult header through a DataView
@@ -19,6 +20,7 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -303,14 +305,14 @@ DecodeResult* make_error(const std::string& message) {
     return r;
 }
 
-DecodeResult* decode_raw(const uint8_t* bytes, size_t len) {
-    if (bytes == nullptr || len == 0) {
-        return make_error("Empty decode input");
-    }
-
+// Parses the container with the decode caps applied — the shared front of
+// all three decode exports. Returns the context on success; on failure
+// `err` holds the detail and the context is already freed (nothing to leak).
+heif_context* parse_context(const uint8_t* bytes, size_t len, std::string* err) {
     heif_context* ctx = heif_context_alloc();
     if (!ctx) {
-        return make_error("Failed to allocate heif context");
+        *err = "Failed to allocate heif context";
+        return nullptr;
     }
 
     // Cap memory libheif itself allocates for one (possibly adversarial)
@@ -320,19 +322,52 @@ DecodeResult* decode_raw(const uint8_t* bytes, size_t len) {
         limits->max_image_size_pixels = kMaxDecodePixels;
     }
 
-    heif_error err = heif_context_read_from_memory_without_copy(ctx, bytes, len, nullptr);
-    if (err.code != heif_error_Ok) {
+    heif_error read_err = heif_context_read_from_memory_without_copy(ctx, bytes, len, nullptr);
+    if (read_err.code != heif_error_Ok) {
+        *err = heif_error_to_string(read_err);
         heif_context_free(ctx);
-        return make_error(heif_error_to_string(err));
+        return nullptr;
     }
+    return ctx;
+}
 
-    heif_image_handle* handle = nullptr;
-    err = heif_context_get_primary_image_handle(ctx, &handle);
-    if (err.code != heif_error_Ok) {
-        heif_context_free(ctx);
-        return make_error(heif_error_to_string(err));
+// Top-level image IDs with the primary (pitm) first: the order
+// heic_decode_at addresses and heic_image_count counts, so index i of the
+// enumeration is image i of the decode loop. Files without a usable pitm
+// keep libheif's own order. "Top-level" excludes thumbnails, grid tiles,
+// and aux sources — libheif removes them from the list while parsing
+// derived relationships (the same semantics the JS container walker mirrors
+// for its imageCount). The enumeration is bounded by libheif's max_items
+// security limit (1000 by default in 1.23.7), so a crafted file cannot
+// inflate the loop.
+std::vector<heif_item_id> top_level_ids_with_primary_first(heif_context* ctx) {
+    const int count = heif_context_get_number_of_top_level_images(ctx);
+    std::vector<heif_item_id> ids;
+    if (count <= 0) {
+        return ids;
     }
+    ids.resize((size_t)count);
+    const int got = heif_context_get_list_of_top_level_image_IDs(ctx, ids.data(), count);
+    ids.resize(got > 0 ? (size_t)got : 0);
+    heif_item_id primary = 0;
+    if (heif_context_get_primary_image_ID(ctx, &primary).code == heif_error_Ok) {
+        for (size_t i = 1; i < ids.size(); ++i) {
+            if (ids[i] == primary) {
+                std::swap(ids[0], ids[i]);
+                break;
+            }
+        }
+    }
+    return ids;
+}
 
+// Decodes one image handle to completion: progress plumbing, the
+// orientation/EXIF policy, the dimension caps, and the owned-copy result.
+// Shared by heic_decode (primary) and heic_decode_at (indexed) so the
+// per-image contract exists once. On failure the context is freed here; on
+// success the context rides inside the result and heic_result_free ends it.
+DecodeResult* decode_image_from_handle(heif_context* ctx, heif_image_handle* handle,
+                                       const uint8_t* bytes, size_t len) {
     g_max_progress = 0;
     heif_decoding_options* options = heif_decoding_options_alloc();
     options->start_progress = [](enum heif_progress_step, int max_progress, void*) {
@@ -347,7 +382,7 @@ DecodeResult* decode_raw(const uint8_t* bytes, size_t len) {
     call_js_progress(0.0);
 
     heif_image* img = nullptr;
-    err = heif_decode_image(handle, &img, heif_colorspace_RGB, heif_chroma_interleaved_RGBA, options);
+    heif_error err = heif_decode_image(handle, &img, heif_colorspace_RGB, heif_chroma_interleaved_RGBA, options);
 
     // Orientation policy:
     // - `irot`/`imir` display transforms are applied by libheif during
@@ -466,6 +501,24 @@ DecodeResult* decode_raw(const uint8_t* bytes, size_t len) {
     return r;
 }
 
+DecodeResult* decode_raw(const uint8_t* bytes, size_t len) {
+    if (bytes == nullptr || len == 0) {
+        return make_error("Empty decode input");
+    }
+    std::string err;
+    heif_context* ctx = parse_context(bytes, len, &err);
+    if (ctx == nullptr) {
+        return make_error(err);
+    }
+    heif_image_handle* handle = nullptr;
+    heif_error err_handle = heif_context_get_primary_image_handle(ctx, &handle);
+    if (err_handle.code != heif_error_Ok) {
+        heif_context_free(ctx);
+        return make_error(heif_error_to_string(err_handle));
+    }
+    return decode_image_from_handle(ctx, handle, bytes, len);
+}
+
 } // namespace
 
 extern "C" {
@@ -479,6 +532,62 @@ DecodeResult* heic_decode(uintptr_t heap_ptr, uint32_t len) {
         return make_error("Empty decode input");
     }
     return decode_raw(ptr, static_cast<size_t>(len));
+}
+
+// Number of top-level images in the file (thumbnails, grid tiles, and aux
+// sources excluded — libheif's semantics; this matches the JS container
+// walker's imageCount on standard containers, but libheif additionally
+// enumerates item types this build cannot decode and omits hidden items, so
+// exotic containers can diverge). -1 when the container cannot be parsed;
+// JS maps that to decode_failed. The int32 ABI carries no detail channel:
+// the parse detail is discarded here deliberately — JS routes the failure
+// through heic_decode to surface it (see src/wasm/wrapper.ts decodeAll).
+// Bounded by libheif's max_items security limit, so a crafted file cannot
+// inflate the enumeration.
+int32_t heic_image_count(uintptr_t heap_ptr, uint32_t len) {
+    if (heap_ptr == 0 || len == 0) {
+        return -1;
+    }
+    const uint8_t* ptr = reinterpret_cast<const uint8_t*>(heap_ptr);
+    std::string err;
+    heif_context* ctx = parse_context(ptr, static_cast<size_t>(len), &err);
+    if (ctx == nullptr) {
+        return -1;
+    }
+    const int count = heif_context_get_number_of_top_level_images(ctx);
+    heif_context_free(ctx);
+    return (int32_t)count;
+}
+
+// Decodes the image at `index` of the primary-first top-level order
+// heic_image_count counts. Same result protocol as heic_decode: a heap
+// pointer to DecodeResult (width 0 => error detail in error/error_len), or
+// 0 when even the allocation failed — a module fault. The caller MUST call
+// heic_result_free exactly once after copying. An out-of-range index is an
+// error result, not a crash.
+DecodeResult* heic_decode_at(uintptr_t heap_ptr, uint32_t len, int32_t index) {
+    if (heap_ptr == 0 || len == 0) {
+        return make_error("Empty decode input");
+    }
+    const uint8_t* ptr = reinterpret_cast<const uint8_t*>(heap_ptr);
+    std::string err;
+    heif_context* ctx = parse_context(ptr, static_cast<size_t>(len), &err);
+    if (ctx == nullptr) {
+        return make_error(err);
+    }
+    const std::vector<heif_item_id> ids = top_level_ids_with_primary_first(ctx);
+    if (index < 0 || (size_t)index >= ids.size()) {
+        heif_context_free(ctx);
+        return make_error("Image index " + std::to_string(index) + " out of range (" +
+                          std::to_string(ids.size()) + " top-level images)");
+    }
+    heif_image_handle* handle = nullptr;
+    heif_error err_handle = heif_context_get_image_handle(ctx, ids[(size_t)index], &handle);
+    if (err_handle.code != heif_error_Ok) {
+        heif_context_free(ctx);
+        return make_error(heif_error_to_string(err_handle));
+    }
+    return decode_image_from_handle(ctx, handle, ptr, static_cast<size_t>(len));
 }
 
 void heic_result_free(DecodeResult* r) {

@@ -19,7 +19,65 @@ const isBuilt = existsSync(`${DIST}/index.mjs`);
 // publicDir would silently delete every guard in this file.
 const isCI = !!process.env.CI;
 
-// 24_500 (from 23_500): maxBytes' eager surface — main-thread option
+// 33_500 (from 33_000): the review round's observable fail-closed withhold —
+// `ExifStripWithheldWarning` + `notifyExifStripWithheld` + its one-shot flag +
+// the `__resetExifStripWithheldWarning` test hook + the pre-pass call site.
+// All irreducibly eager by contract: the warn fires from the main-thread edit
+// pre-pass (the withhold decision must not wait on a lazy chunk), and a
+// withheld injection that looked like "the file had no Exif item" is the exact
+// indistinguishability the chunk warning exists to break — a `'safe'` caller
+// silently losing the camera parameters it was promised needs the breadcrumb.
+// Measured 2026-12-20: CJS 33,250 B, ESM 31,220 B raw / 11,471 gz. ~250 B of
+// headroom keeps the tripwire sensitive.
+// Earlier: 33_000 (from 32_000): the N6 render options' irreducible eager surface —
+// `assertBackgroundColor`'s canary gate (a pre-decode contract: it must reject
+// an unparsable color before any decoder work in all four entry points), the
+// `colorSpace`/`background` union+type validators, two message builders, and
+// the conditional render-options tail in `convertHeic` — plus the review
+// round's fail-closed strip verification (`formatCarriesExif` gate + the
+// withhold logic in the pre-pass, both main-thread by contract). Measured
+// 2026-12-19: CJS 32,851 B, ESM 30,709 B raw / 11,316 gz. Audited: the bag
+// rides ONLY when an option is set (nine-positional call shape preserved),
+// and nothing here is deferrable — validation-before-decode and the privacy
+// withhold are pre-decode by contract. ~149 B of headroom keeps the tripwire
+// maximally sensitive.
+// Earlier: 32_000 (from 31_500): the Live Photo wrappers (`src/livp.ts`) — the thin
+// eager side of `isLivp`/`heicFromLivp` (input-type resolution, the lazy
+// `livp-walker` fetch, and the `LivpLoadFailed` builder). Measured 2026-12-19:
+// CJS 31,415 B, ESM 29,356 B raw / 10,887 gz. Audited: the ZIP/EOCD/CD parser,
+// extraction, and MOV metadata reader all stayed in the lazy `livp-walker-*.mjs`
+// chunk (5,183 B raw / 2,254 gz) — the eager growth is the irreducible
+// chunk-fetch mapping both wrappers share. ~585 B of headroom keeps the
+// tripwire sensitive.
+// Earlier: 31_500 (from 28_500): EXIF editing's eager surface — `validateExifEdits` and
+// its helpers (rational/exposure/ASCII/strip checks) plus three message
+// builders in the shared validation/messages chunk, and the ~190 B pre-render
+// edit pre-pass in `src/index.ts`. Measured 2026-12-19: CJS 30,749 B, ESM
+// 28,734 B raw / 10,747 gz. Audited because growth exceeded the ~1.5 KB
+// estimate: the editing machinery itself stayed in the lazy `exif-*.mjs`
+// chunk (9,195 B raw / 3,310 gz) — none of `EXIF_TAGS`, the TIFF scan or the
+// writers appear in the eager graph; the remaining growth is irreducible
+// up-front validation (it must reject bad options before decode in all four
+// entry points) already Terser-minified. The move leaves ~750 B of headroom
+// over CJS, matching the previous ~2% tripwire sensitivity. The follow-up
+// `preserveExif: 'safe'` union (+~200 B CJS) fit inside the ceiling without a
+// second raise.
+// Earlier: 28_500 (from 27_500): the review-cycle hardening of decodeAll —
+// guarded cleanup (a finally trap must never replace the in-flight typed
+// error), the aggregate payload budget with its pre-copy header peek,
+// per-image position diagnostics, macrotask yields, the shared upload/fault
+// helpers, and two message builders — grew the eager graph by ~670 B CJS.
+// Measured 2026-12-19: CJS 27,873 B, ESM 26,010 B raw / 9,788 gz. Third raise
+// this cycle, each recorded per this test's own instruction for deliberate
+// growth; ~620 B of headroom keeps the tripwire sensitive.
+// Earlier: 27_500 (from 25_500): decodeHeicAll's irreducible eager surface —
+// the multi-image entry point validates, resolves, gates progress, and
+// orchestrates the owned-decoder lifecycle on the main thread by contract,
+// like every other entry point; measured CJS 27,204 B, ESM 25,257 B.
+// Earlier: 25_500 (from 24_500): decodeHeic's irreducible eager surface —
+// main-thread validation, input resolution, the shared progress gate, and
+// decoder-lifecycle orchestration; CJS landed at 25,017 B (ESM 23,370).
+// Earlier: 24_500 (from 23_500): maxBytes' eager surface — main-thread option
 // validation (it runs before any worker boot, by contract), its messages,
 // and the render-stage branch that fetches the lazy encode-budget chunk —
 // cannot be deferred, and the CJS pass amplifies it through interop helpers.
@@ -28,7 +86,7 @@ const isCI = !!process.env.CI;
 // Earlier history: 23_500 (from 23_000)
 // covered the native-chunk breadcrumb and fallback error-class
 // discrimination, which are entry-thread logic for the same reason.
-const EAGER_BUDGET_BYTES = 24_500;
+const EAGER_BUDGET_BYTES = 33_500;
 // A hoisted implementation leaves a re-export stub on the dynamic edge, so the
 // `import()` check alone passes.
 const DEFERRED_CHUNK_MIN_BYTES = 1_000;
@@ -40,6 +98,9 @@ const DEFERRED_MODULES: Array<{ prefix: string; min: number }> = [
   { prefix: 'native', min: 600 },
   // The container walker is ~3.9 KB raw; the floor still catches a hoist stub.
   { prefix: 'inspect-walker', min: DEFERRED_CHUNK_MIN_BYTES },
+  // The Live Photo walker is a ZIP+MOV parser (~4 KB raw); the floor catches
+  // a hoist stub.
+  { prefix: 'livp-walker', min: DEFERRED_CHUNK_MIN_BYTES },
   // The budget search is tiny (~270 B raw) — a floor above the sub-200 B
   // hoist-stub size, below the real chunk, with room for the ±30 B build jitter.
   { prefix: 'encode-budget', min: 220 },
@@ -52,7 +113,31 @@ const DEFERRED_MODULES: Array<{ prefix: string; min: number }> = [
 // 2026-12-16 (`emsdk` 7.0.5, archives at `-Oz -DNDEBUG`): glue
 // 7,720 raw / 3,205 gz; wasm 233,864 gz; first-decode 246,011 gz (eager grew
 // with the inspect verdict and the maxBytes validation surface; glue/wasm
-// unchanged). Dropping
+// unchanged). Re-measured 2026-12-19 (node 26.12.1): post-link `--flatten
+// --rereloop` — glue 7,720 raw / 3,202 gz; wasm 622,887 raw / 231,230 gz /
+// 188,036 br; first-decode 243,409 gz / 198,950 br; eager 8,977 gz. Then the
+// multi-image exports (563d047): wasm 624,243 raw / 232,231 gz / 188,818 br;
+// the review-hardening batch: glue 7,766 raw / 3,221 gz; eager 26,010 B
+// raw / 9,788 gz (ESM; CJS 27,873); first-decode 245,240 gz / 200,498 br.
+// EXIF editing: eager 28,734 B raw / 10,747 gz ESM (CJS 30,749);
+// first-decode 246,199 gz / 201,340 br; glue and wasm unchanged. `preserveExif:
+// 'safe'` then added ~200 B CJS (dedicated union validator + message builder +
+// eligibility arm): eager 28,930 B raw / 10,778 gz ESM (CJS 30,964),
+// first-decode 246,230 gz / 201,380 br — still inside the 31,500 ceiling with
+// ~536 B CJS headroom, so no second raise was needed. The Live Photo wrappers
+// (`isLivp`/`heicFromLivp` + `LivpLoadFailed`) then grew the eager graph to
+// 29,356 B raw / 10,887 gz ESM (CJS 31,415 — budget raised to 32,000; the ZIP
+// parser stayed in the lazy `livp-walker-*.mjs`, 5,183 raw / 2,254 gz) and
+// first-decode to 246,339 gz (glue/wasm unchanged). The N6 render options
+// (`assertBackgroundColor` canary gate + union/type validators + conditional
+// bag tail) then grew the eager graph to 30,407 B raw / 11,202 gz ESM
+// (CJS 32,581 — budget raised to 33,000) and first-decode to 246,654 gz. The
+// N7 flip added ~71 B CJS (`batchPoolEligible` + the eligibility arm) →
+// 30,482 B raw / 11,219 gz ESM (CJS 32,652), first-decode 246,671 gz. The
+// review round's fail-closed strip verification (`formatCarriesExif` + the
+// pre-pass withhold) then grew it to 30,709 B raw / 11,316 gz ESM (CJS 32,851
+// — inside 33,000, ~149 B headroom), first-decode 246,768 gz.
+// Dropping
 // `-DNDEBUG` costs 5,877 B gz — below these ceilings' resolution, so that flag
 // is pinned by build-wasm-script.test.ts instead. Ceilings sit well under the
 // embind shapes (glue 28,657 raw / 10,215 gz; first-decode 265,693), so a
@@ -61,6 +146,13 @@ const GLUE_MAX_BYTES = 14_000;
 const GLUE_MAX_GZ = 6_000;
 const WASM_MAX_GZ = 300_000;
 const FIRST_DECODE_MAX_GZ = 300_000;
+// IIFE/CDN artifact ceilings. Measured 2026-12-19: 69,657 raw / 23,551 gz —
+// every lazy module INLINED (esbuild IIFE cannot emit chunk files). The
+// headroom (~7.7% raw / ~10% gz) catches a module addition or a lost
+// minification; the artifact is a single-file CDN drop, so its ceilings are
+// deliberately looser than the per-chunk ones.
+const IIFE_MAX_BYTES = 75_000;
+const IIFE_MAX_GZ = 26_000;
 
 function chunkFile(prefix: string, ext = '.mjs'): string {
   const file = readdirSync(DIST).find((name) => name.startsWith(`${prefix}-`) && name.endsWith(ext));
@@ -90,20 +182,29 @@ const CJS_DEP = new RegExp(`require\\(\\s*${DEP}\\s*\\)`, 'g');
 const DYN_DEP = new RegExp(`import\\(\\s*${DEP}\\s*\\)`, 'g');
 
 /**
- * Static text in `src/messages/worker.ts`, extracted from source so the guard
- * covers entries added later. `Messages` is one object literal esbuild cannot
- * tree-shake per property, so worker-only text reaching the eager graph is a
+ * Static text in a chunk-local message file (`src/messages/worker.ts`,
+ * `src/messages/livp.ts`, …), extracted from source so the guard covers
+ * entries added later. `Messages` is one object literal esbuild cannot
+ * tree-shake per property, so chunk-local text reaching the eager graph is a
  * silent size regression — and `messages.test.ts` compares key names, blind to
- * where the text lands.
+ * where the text lands. The which-chunk-throws rule makes every non-core
+ * message file chunk-local; the leak guard enumerates them all.
  */
-function workerOnlyMessageFragments(): string[] {
-  const source = readFileSync(fileURLToPath(new URL('../../src/messages/worker.ts', import.meta.url)), 'utf8');
+function chunkLocalMessageFragments(messageFile: string): string[] {
+  const source = readFileSync(fileURLToPath(new URL(`../../src/messages/${messageFile}`, import.meta.url)), 'utf8');
   const literals = [
     ...[...source.matchAll(/'((?:[^'\\\n]|\\.){20,})'/g)].map(([, text]) => text),
     // Template literals: keep only the static pieces around `${...}` holes.
     ...[...source.matchAll(/`([^`\n]{20,})`/g)].flatMap(([, text]) => text.split(/\$\{[^}]*\}/))
   ];
-  return literals.map((text) => text.replace(/\\'/g, "'")).filter((text) => text.length >= 20 && !text.includes('\\'));
+  // The pure-identifier filter excludes backtick-quoted code words inside
+  // doc comments (e.g. `unsupported_environment` in livp.ts's JSDoc) — those
+  // are not message text, and the error-code string itself lives everywhere
+  // in the eager graph by design, so without the filter the guard false-
+  // positives on its own documentation.
+  return literals
+    .map((text) => text.replace(/\\'/g, "'"))
+    .filter((text) => text.length >= 20 && !text.includes('\\') && !/^[a-z_]+$/.test(text));
 }
 
 /** Files statically reachable from an entry — its chunk graph, dynamic edges excluded. */
@@ -127,11 +228,9 @@ function staticGraph(entry: string, depPattern: RegExp): Map<string, string> {
 const eagerGraph = (): Map<string, string> => staticGraph('index.mjs', ESM_DEP);
 
 describe.skipIf(!isBuilt && !isCI)('bundle boundaries (requires npm run build)', () => {
-  // Read inside the tests: vitest runs describe callbacks even when the suite
-  // is skipped, so a top-level read would fail a fresh checkout instead of
-  // skipping.
-  const entrySource = (): string => readFileSync(`${DIST}/index.mjs`, 'utf8');
-
+  // Reads happen inside the tests: vitest runs describe callbacks even when
+  // the suite is skipped, so a top-level read would fail a fresh checkout
+  // instead of skipping.
   // ESM and CJS are separate tsup passes — check each so one cannot regress
   // while the other stays deferred.
   it.each(DEFERRED_MODULES)('defers $prefix behind a dynamic import', ({ prefix, min }) => {
@@ -139,20 +238,64 @@ describe.skipIf(!isBuilt && !isCI)('bundle boundaries (requires npm run build)',
     for (const [file, source] of eagerGraph()) {
       expect(new RegExp(`(?:from|import)\\s*["']\\./${chunk}["']`).test(source), `${file} statically imports ${chunk}`).toBe(false);
     }
-    expect(entrySource(), `${chunk} is not reachable from the entry`).toContain(`./${chunk}`);
+    // Reachability = a dynamic reference from SOME file of the eager graph,
+    // not necessarily index.mjs itself: esbuild hoists a module into a shared
+    // chunk once a lazy module imports it too (the worker wrapper's canvas
+    // import did exactly that), which moves the dynamic reference out of the
+    // entry. The static-import check above is the invariant; this proves the
+    // chunk is still wired to the eager graph at all.
+    const referencing = [...eagerGraph()]
+      .filter(([, source]) => source.includes(`./${chunk}`))
+      .map(([file]) => file);
+    expect(referencing, `${chunk} is not reachable from the eager graph`).not.toHaveLength(0);
     const bytes = bytesOf(chunk);
     expect(bytes, `${chunk} is ${bytes} bytes — its code was hoisted into the eager chunk`).toBeGreaterThan(min);
   });
 
-  it('keeps worker-only error text out of the eagerly loaded graph', () => {
-    const fragments = workerOnlyMessageFragments();
-    expect(fragments.length, 'no worker message text found to guard').toBeGreaterThan(4);
+  it('keeps chunk-local error text out of the eagerly loaded graph', () => {
+    // Every non-core file under src/messages/ is chunk-local by the
+    // which-chunk-throws rule (worker.ts → the worker chunk, livp.ts → the
+    // livp-walker chunk). A static import from an eager module would silently
+    // ship chunk-local text to every consumer; the leak (~250-300 B for
+    // livp.ts) fits inside the remaining eager headroom, so no budget guard
+    // trips — this one does. New message files are covered without edits.
+    const messagesDir = fileURLToPath(new URL('../../src/messages/', import.meta.url));
+    const messageFiles = readdirSync(messagesDir).filter(
+      (name) => name.endsWith('.ts') && name !== 'core.ts'
+    );
+    // Anti-vacuity tripwires calibrated to their purpose: the enumeration
+    // must find something, and each file must contribute guardable text —
+    // but a legitimate consolidation to one message file must not fail an
+    // unrelated guard.
+    expect(messageFiles.length, 'no chunk-local message files found to guard').toBeGreaterThan(0);
     const eager = [...eagerGraph().values(), ...staticGraph('index.js', CJS_DEP).values()].join('\n');
-    const leaked = fragments.filter((fragment) => eager.includes(fragment));
-    expect(
-      leaked.map((fragment) => `"${fragment.slice(0, 48)}…"`),
-      'worker-only message text reached the eager chunks — move the throwing validator into src/worker.ts'
-    ).toEqual([]);
+    // Charset-independent matching: Terser re-emits non-ASCII raw, but
+    // esbuild's minifier escapes it to \uXXXX — comparing source literals
+    // verbatim would silently lose detection for every non-ASCII message
+    // under an esbuild-minified build (the same vacuous-pass family the DEP
+    // regexes were hardened against). Stripping non-ASCII from both sides
+    // keeps every message's ASCII prose detectable under either minifier.
+    // The eager side ALSO sheds its \uXXXX escapes first — those escapes are
+    // ASCII and would survive the strip, splitting the ASCII run (a
+    // mid-fragment em-dash: the fragment side drops the character, the eager
+    // side keeps the escape). Stripping escapes only widens detection — the
+    // safe direction for a leak guard.
+    const asciiOnly = (text: string): string => text.replace(/[^\x20-\x7e]/g, '');
+    const eagerAscii = asciiOnly(eager.replace(/\\u[0-9a-fA-F]{4}/g, ''));
+    for (const file of messageFiles) {
+      const fragments = chunkLocalMessageFragments(file);
+      expect(fragments.length, `no ${file} message text found to guard`).toBeGreaterThan(0);
+      const leaked = fragments.filter((fragment) => {
+        const stripped = asciiOnly(fragment);
+        // A fragment that is (nearly) all non-ASCII cannot be matched
+        // charset-independently — skipped rather than matched vacuously.
+        return stripped.length >= 12 && eagerAscii.includes(stripped);
+      });
+      expect(
+        leaked.map((fragment) => `"${fragment.slice(0, 48)}…"`),
+        `${file} text reached the eager chunks — the throwing module must stay lazy`
+      ).toEqual([]);
+    }
   });
 
   it('keeps the eagerly loaded JS within budget', () => {
@@ -173,10 +316,14 @@ describe.skipIf(!isBuilt && !isCI)('bundle boundaries (requires npm run build)',
         `${file} statically requires ${chunk}`
       ).toBe(false);
     }
-    const cjsEntry = readFileSync(`${DIST}/index.js`, 'utf8');
     // Presence, not exact syntax: esbuild's CJS `import()` helper form is an
     // implementation detail; the require-walk above already proved deferral.
-    expect(cjsEntry, `${chunk} is not reachable from the CJS entry`).toContain(`./${chunk}`);
+    // Reachability scans the whole CJS eager graph (shared-chunk hoisting can
+    // move the dynamic reference out of index.js — see the ESM test's note).
+    const cjsReferencing = [...staticGraph('index.js', CJS_DEP)]
+      .filter(([, source]) => source.includes(`./${chunk}`))
+      .map(([file]) => file);
+    expect(cjsReferencing, `${chunk} is not reachable from the CJS eager graph`).not.toHaveLength(0);
     const bytes = bytesOf(chunk);
     expect(bytes, `${chunk} is ${bytes} bytes — its code was hoisted into the eager CJS chunk`).toBeGreaterThan(min);
   });
@@ -237,6 +384,35 @@ describe.skipIf(!isBuilt && !isCI)('bundle boundaries (requires npm run build)',
       }
     }
     expect(missing, 'dangling chunk references').toEqual([]);
+  });
+
+  it('publishes the IIFE/CDN artifact under the pinned guards', () => {
+    const file = 'index.iife.js';
+    expect(existsSync(`${DIST}/${file}`), `missing ${DIST}/${file} — was the IIFE pass run?`).toBe(true);
+    const source = readFileSync(`${DIST}/${file}`, 'utf8');
+    // The global name classic <script> consumers bind to.
+    expect(source, 'IIFE global missing').toContain('var HeicConverter=');
+    // esbuild's IIFE shims `import.meta.url` with a load-time
+    // `document.currentScript` capture — no unresolved `import.meta` may
+    // survive, or the glue's sibling wasm resolution breaks.
+    expect(source.match(/import\.meta/g)).toEqual(null);
+    // The CSP story holds for the inlined artifact too: the WASM build's
+    // DYNAMIC_EXECUTION=0 guarantee means no eval/new Function anywhere.
+    expect(source.match(/[^.\w]eval\s*\(/g)).toEqual(null);
+    expect(source.match(/new Function\s*\(/g)).toEqual(null);
+    // IIFE cannot split: every lazy module must be INLINED (a `./chunk-*`
+    // reference would dangle — no chunk files exist next to the artifact).
+    expect(source.match(/["']\.\/chunk-/g)).toEqual(null);
+    // Size stamps with headroom (see the constants' comment).
+    expect(bytesOf(file), 'IIFE raw').toBeLessThan(IIFE_MAX_BYTES);
+    expect(gzOf(file), 'IIFE gz').toBeLessThan(IIFE_MAX_GZ);
+    // The package exports stay the module entries — CDN consumers load the
+    // raw file, which `files: ["dist"]` ships; the exports map never names it.
+    const pkg = JSON.parse(
+      readFileSync(fileURLToPath(new URL('../../package.json', import.meta.url)), 'utf8')
+    );
+    expect(JSON.stringify(pkg.exports['.'])).not.toContain('iife');
+    expect(pkg.files).toContain('dist');
   });
 
   it('ships the WASM that src/wasm/public currently holds', () => {

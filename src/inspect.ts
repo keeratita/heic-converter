@@ -72,8 +72,54 @@ export interface HeicInfo {
    * items.
    */
   imageCount: number;
+  /**
+   * True when the container declares an Apple gain-map item (`iinf` type
+   * `tmap` — the UDR marker on iPhone 17 Pro Max and later). Informational
+   * only: libheif 1.23.7's C API exposes no gain-map surface, so
+   * `convertHeic` renders the base layer — a valid SDR image whose HDR
+   * highlights are not tone-mapped.
+   */
+  hasGainMap: boolean;
+  /**
+   * Shooting-metadata summary read from the Exif item during the same
+   * whole-buffer signature scan that produces {@link HeicInfo.orientation} —
+   * O(n) over the input like the transform scan, not a header-only parse.
+   * Absent when the container carries no Exif item or the TIFF is unparsable:
+   * the peek never throws for content, it just reports less.
+   */
+  exif?: HeicExifSummary;
   /** The `ftyp` major brand four-character string (e.g. `heic`). */
   brand: string;
+}
+
+/**
+ * The fields {@link HeicInfo.exif} reports, read from IFD0 (Make/Model, the
+ * GPSInfo pointer) and the Exif sub-IFD (shooting parameters). Every field
+ * except {@link HeicExifSummary.hasGps} is optional: an absent tag, an
+ * unreadable value, or a zero-denominator RATIONAL simply omits it.
+ */
+export interface HeicExifSummary {
+  /** FNumber (33437) as a float, e.g. 2.8. */
+  fNumber?: number;
+  /** ISOSpeedRatings (34855), SHORT or LONG. */
+  iso?: number;
+  /** FocalLength (37386) in millimetres, as a float. */
+  focalLength?: number;
+  /** DateTimeOriginal (36867), NUL-trimmed. */
+  dateTimeOriginal?: string;
+  /** LensModel (42036), NUL-trimmed. */
+  lensModel?: string;
+  /** Make (271) from IFD0, NUL-trimmed. */
+  make?: string;
+  /** Model (272) from IFD0, NUL-trimmed. */
+  model?: string;
+  /**
+   * True when IFD0 carries a GPSInfo pointer (tag 34853) that is non-zero,
+   * ≥ 8, in bounds, and points at a readable IFD table. False when the tag
+   * is absent or the pointer was zeroed by a `preserveExif: 'safe'` /
+   * `strip: ['gps']` conversion — a stripped file peeks `hasGps: false`.
+   */
+  hasGps: boolean;
 }
 
 interface Ftyp {
@@ -127,14 +173,17 @@ export async function isHeic(input: HeicInput): Promise<boolean> {
 }
 
 /**
- * Header-only peek: coded dimensions, orientation policy, transform presence,
- * top-level image count, and brand — read from the container without
- * booting the WASM decoder. The first call lazy-loads the small
- * `dist/inspect-walker-*.mjs` chunk (deploy `dist/` as a whole); every later
- * call is pure JavaScript over the bytes already in memory. This is the
- * recommended pre-decode gate for large uploads: admit or refuse before
- * paying decoder-boot cost, and compare against the decoder's own caps
- * before allocating.
+ * Container peek: coded dimensions, orientation policy, transform presence,
+ * top-level image count, gain-map presence, the Exif metadata summary
+ * ({@link HeicInfo.exif}), and brand — read from the container without
+ * booting the WASM decoder. The orientation/transform/summary facts come
+ * from one whole-buffer `Exif\0\0` + fourcc signature scan (O(n) over the
+ * input, like the transform scan — not a header-only parse). The first call
+ * lazy-loads the small `dist/inspect-walker-*.mjs` chunk (deploy `dist/` as
+ * a whole); every later call is pure JavaScript over the bytes already in
+ * memory. This is the recommended pre-decode gate for large uploads: admit
+ * or refuse before paying decoder-boot cost, and compare against the
+ * decoder's own caps before allocating.
  *
  * Throws `invalid_input` when the input is definitively not HEIC (the
  * {@link isHeic} brand verdict, or an unsupported input type); throws

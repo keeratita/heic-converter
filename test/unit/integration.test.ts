@@ -2,7 +2,7 @@ import { describe, it, expect, beforeAll, vi } from 'vitest';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { convertHeic, LibheifDecoder } from '../../src/index';
+import { convertHeic, LibheifDecoder, decodeHeic, getHeicInfo } from '../../src/index';
 import { normalizeOrientationTag } from '../../src/render/exif';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -13,13 +13,15 @@ const FIXTURE_PATH = path.resolve(__dirname, '../fixtures/example.heic');
 const ALPHA_FIXTURE_PATH = path.resolve(__dirname, '../fixtures/colors-with-alpha.heic');
 const ORIENTED_FIXTURE_PATH = path.resolve(__dirname, '../fixtures/exif-orientation-6.heic');
 const IROT_FIXTURE_PATH = path.resolve(__dirname, '../fixtures/irot-orientation-6.heic');
+const MULTI_IMAGE_FIXTURE_PATH = path.resolve(__dirname, '../fixtures/multi-image.heic');
 
 const hasWasm = fs.existsSync(WASM_PATH);
 const hasFixture =
   fs.existsSync(FIXTURE_PATH) &&
   fs.existsSync(ALPHA_FIXTURE_PATH) &&
   fs.existsSync(ORIENTED_FIXTURE_PATH) &&
-  fs.existsSync(IROT_FIXTURE_PATH);
+  fs.existsSync(IROT_FIXTURE_PATH) &&
+  fs.existsSync(MULTI_IMAGE_FIXTURE_PATH);
 const isCI = typeof process !== 'undefined' && !!process.env.CI;
 
 if (!hasWasm || !hasFixture) {
@@ -317,6 +319,185 @@ describe.skipIf((!hasWasm || !hasFixture) && !isCI)('Integration Tests - Real WA
       decoder.free();
     });
   });
+
+  it('should decode a fixture through decodeHeic and leave the injected decoder alive', async () => {
+    // The entry point's caller owns an injected decoder: decodeHeic must
+    // decode, return owned pixels, and never free it.
+    const decoder = new LibheifDecoder({ wasmBinary });
+    const freeSpy = vi.spyOn(decoder, 'free');
+
+    const decoded = await decodeHeic(heicBytes, { decoder });
+
+    expect(decoded.width).toBeGreaterThan(0);
+    expect(decoded.height).toBeGreaterThan(0);
+    expect(decoded.data).toBeInstanceOf(Uint8ClampedArray);
+    expect(decoded.data.length).toBe(decoded.width * decoded.height * 4);
+    expect(freeSpy).not.toHaveBeenCalled();
+
+    // Pixels are owned copies: they outlive the decoder the caller frees now.
+    decoder.free();
+    expect(decoded.data.length).toBe(decoded.width * decoded.height * 4);
+    freeSpy.mockRestore();
+  });
+
+  it('should report the pending orientation and raw EXIF block through decodeHeic', async () => {
+    const decoder = new LibheifDecoder({ wasmBinary });
+    try {
+      const orientedBytes = new Uint8Array(fs.readFileSync(ORIENTED_FIXTURE_PATH));
+      const decoded = await decodeHeic(orientedBytes, { decoder });
+      // Stored pixels + reported orientation (the caller applies it), and the
+      // raw EXIF block rides along for the caller's own encoder.
+      expect(decoded.orientation).toBe(6);
+      expect(decoded.exif).toBeInstanceOf(Uint8Array);
+      expect(decoded.exif!.length).toBeGreaterThan(6);
+    } finally {
+      decoder.free();
+    }
+  });
+
+  it('should decode every top-level image of the multi-image fixture via the real C ABI', async () => {
+    // The real container the multi-image exports were built for: two
+    // independent items. The primary comes first (byte-identical to the
+    // single-image decode's golden path) and the second image is genuinely
+    // different pixels — not a duplicate of the primary.
+    const bytes = new Uint8Array(fs.readFileSync(MULTI_IMAGE_FIXTURE_PATH));
+    const decoder = new LibheifDecoder({ wasmBinary });
+    try {
+      const images = await decoder.decodeAll(bytes);
+
+      expect(images).toHaveLength(2);
+      for (const image of images) {
+        expect([image.width, image.height]).toEqual([64, 64]);
+        expect(image.data.length).toBe(64 * 64 * 4);
+      }
+
+      const { createHash } = await import('crypto');
+      const sha = (d: Uint8ClampedArray): string =>
+        createHash('sha256')
+          .update(Buffer.from(d.buffer, d.byteOffset, d.length))
+          .digest('hex');
+
+      // The primary-first order matches the single-image API exactly.
+      const single = await decoder.decode(bytes);
+      expect(sha(images[0].data)).toBe(sha(single.data));
+      expect(sha(images[1].data)).not.toBe(sha(single.data));
+    } finally {
+      decoder.free();
+    }
+  });
+
+  it('should count the example fixture\'s two photos through decodeAll', async () => {
+    // getHeicInfo reports imageCount 2 for this fixture; the C ABI must
+    // agree — the enumeration semantics are libheif's top-level images,
+    // the same ones the JS walker mirrors.
+    const decoder = new LibheifDecoder({ wasmBinary });
+    try {
+      const images = await decoder.decodeAll(heicBytes);
+      expect(images).toHaveLength(2);
+      for (const image of images) {
+        expect(image.width).toBeGreaterThan(0);
+        expect(image.data.length).toBe(image.width * image.height * 4);
+      }
+    } finally {
+      decoder.free();
+    }
+  });
+
+  it('should map per-image progress into one monotonic 0-100 band through the real hooks', async () => {
+    // The mocked suite pins the band math at the wrapper seam; this proves
+    // the per-image __progressCb install/restore loop across consecutive
+    // _heic_decode_at calls against libheif's actual hooks — the one joint
+    // the mocks cannot represent.
+    const bytes = new Uint8Array(fs.readFileSync(MULTI_IMAGE_FIXTURE_PATH));
+    const decoder = new LibheifDecoder({ wasmBinary });
+    try {
+      const seen: number[] = [];
+      const images = await decoder.decodeAll(bytes, (percent) => seen.push(percent));
+      expect(images).toHaveLength(2);
+      expect(seen.length).toBeGreaterThan(0);
+      for (const percent of seen) {
+        expect(percent).toBeGreaterThanOrEqual(0);
+        expect(percent).toBeLessThanOrEqual(100);
+      }
+      // libheif's start hook fires 0 for the first image; the last image's
+      // end hook maps to exactly 100.
+      expect(seen[0]).toBe(0);
+      expect(seen[seen.length - 1]).toBe(100);
+    } finally {
+      decoder.free();
+    }
+  });
+
+  it('should put the primary first even when pitm names a non-first item', async () => {
+    // The committed fixtures trivialize the C++ swap (pitm is already at the
+    // top of their top-level order). Byte-edit a COPY of the fixture's pitm
+    // id 1 → 2 in memory: the reordering must make images[0] the green item,
+    // matching what the single-image decode returns.
+    const edited = new Uint8Array(fs.readFileSync(MULTI_IMAGE_FIXTURE_PATH));
+    // Locate the pitm box: the 'pitm' fourcc is the type field; v0 content is
+    // version+flags (4 bytes) then the u16 big-endian item id.
+    let pitmAt = -1;
+    for (let i = 0; i + 10 <= edited.length; i++) {
+      if (
+        edited[i] === 0x70 /* p */ &&
+        edited[i + 1] === 0x69 /* i */ &&
+        edited[i + 2] === 0x74 /* t */ &&
+        edited[i + 3] === 0x6d /* m */
+      ) {
+        pitmAt = i;
+        break;
+      }
+    }
+    expect(pitmAt, 'fixture has no pitm box').toBeGreaterThan(-1);
+    const idOff = pitmAt + 8; // type(4) + version/flags(4)
+    expect((edited[idOff] << 8) | edited[idOff + 1], 'sanity: pitm reads 1').toBe(1);
+    edited[idOff] = 0;
+    edited[idOff + 1] = 2;
+
+    const decoder = new LibheifDecoder({ wasmBinary });
+    try {
+      const images = await decoder.decodeAll(edited);
+      expect(images).toHaveLength(2);
+      const { createHash } = await import('crypto');
+      const sha = (d: Uint8ClampedArray): string =>
+        createHash('sha256')
+          .update(Buffer.from(d.buffer, d.byteOffset, d.length))
+          .digest('hex');
+      // images[0] is the single-image decode's result (now the green item),
+      // and the remaining image follows.
+      const single = await decoder.decode(edited);
+      expect(sha(images[0].data)).toBe(sha(single.data));
+      expect(sha(images[1].data)).not.toBe(sha(single.data));
+      // Green-dominant first pixel (the edited primary), not red.
+      expect(images[0].data[1]).toBeGreaterThan(images[0].data[0]);
+    } finally {
+      decoder.free();
+    }
+  });
+
+  it('should keep decodeAll and the peek walker in parity on the UDR fixture', async () => {
+    // The two classifiers diverge on exotic containers by design (the docs
+    // say so); this pins the parity on the fixture most likely to move on a
+    // libheif bump: the real iPhone 17 Pro Max UDR capture (grid + gain map +
+    // aux items → 1 top-level image on both sides). The heaviest decode in
+    // this suite (24.5 MP grid, ~624 ms locally) — explicit headroom so CI
+    // contention cannot flake it into being ignored (the golden suite raises
+    // its real-decode timeouts for the same reason).
+    const udr = new Uint8Array(
+      fs.readFileSync(path.resolve(__dirname, '../fixtures/iphone17-pro-max-udr.heic'))
+    );
+    const info = await getHeicInfo(udr);
+    expect(info).not.toBeNull();
+    expect(info!.imageCount).toBe(1);
+    const decoder = new LibheifDecoder({ wasmBinary });
+    try {
+      const images = await decoder.decodeAll(udr);
+      expect(images).toHaveLength(info!.imageCount);
+      expect([images[0].width, images[0].height]).toEqual([5712, 4284]);
+    } finally {
+      decoder.free();
+    }
+  }, 20_000);
 
   it('should reject convertHeic in Node.js environments (no canvas) with a clear error', async () => {
     // Documented behavior: Node decodes raw RGBA and encodes externally, so

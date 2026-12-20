@@ -75,18 +75,77 @@ jobs:
         test -f dist/index.mjs
         test -f dist/index.js
         for f in example.heic colors-no-alpha.heic colors-with-alpha.heic \
-                 exif-orientation-6.heic irot-orientation-6.heic; do
+                 exif-orientation-6.heic irot-orientation-6.heic multi-image.heic; do
           test -f "test/fixtures/$f" || { echo "missing test/fixtures/$f" >&2; exit 1; }
         done
 
     - name: Run Unit Tests (coverage thresholds enforced)
       run: npm run test:coverage
 
+    # The Chromium build (~150-170 MB) is byte-identical per lockfile; the
+    # key namespace is OS-scoped (`runner.os`), so this cannot collide with
+    # the WebKit job's macOS cache entry.
+    - name: Cache Playwright browsers
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/ms-playwright
+        key: ${{ runner.os }}-playwright-${{ hashFiles('package-lock.json') }}
+        restore-keys: |
+          ${{ runner.os }}-playwright-
+
     - name: Install Playwright Chromium
       run: npx playwright install chromium
 
     - name: Run Browser E2E Tests (CSP Sandbox + GitHub Pages Demo)
       run: node test/browser/test-playwright.mjs
+
+  # The native-decode success path needs a realm that can actually decode HEIC
+  # natively — that is WebKit on macOS (system decoder). Linux WebKit fails the
+  # probe and would exercise only the fallback, so this job runs on macOS and
+  # passes --require-native: the run FAILS if the native path is not executed,
+  # making the native success path verified in CI rather than code-reviewed.
+  # The suite is engine-agnostic (it asserts the libheif fallback when the
+  # probe fails), so `npm run test:e2e:webkit` also works on any local platform.
+  e2e-webkit-native:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+
+    steps:
+    - name: Checkout Repository
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false # no job here pushes; don't leave a git credential behind
+
+    - name: Setup Node.js
+      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      with:
+        node-version-file: '.nvmrc' # single source of truth for the dev/CI runtime
+        cache: 'npm'
+
+    - name: Install Dependencies
+      run: npm ci
+
+    - name: Build Library
+      run: npm run build
+
+    # The WebKit build (~60-90 MB) is byte-identical per lockfile; caching the
+    # browser directory keeps the 10×-billed macOS runner off the download
+    # path. `npx playwright install` still runs — it no-ops on a cache hit.
+    - name: Cache Playwright browsers
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/Library/Caches/ms-playwright
+        key: ${{ runner.os }}-playwright-${{ hashFiles('package-lock.json') }}
+        restore-keys: |
+          ${{ runner.os }}-playwright-
+
+    - name: Install Playwright WebKit
+      run: npx playwright install webkit
+
+    - name: Run WebKit native-decode E2E (requires the native path)
+      run: node test/browser/test-playwright-webkit.mjs --require-native
 
   # The committed WASM+glue pair is only as trustworthy as the sources that
   # produced it. `verify:wasm` above compares artifacts against

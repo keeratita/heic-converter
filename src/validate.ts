@@ -1,7 +1,7 @@
 import { Messages } from './messages/core';
 import { HeicConverterError } from './errors';
 import { SUPPORTED_FORMATS } from './types';
-import type { CropOptions, ImageFormat, ResizeOptions } from './types';
+import type { CropOptions, ExifEditOptions, ImageFormat, ResizeOptions } from './types';
 
 /**
  * Option validators shared by `index.ts` (`convertHeic`/`convertMany`) and
@@ -29,9 +29,12 @@ export function validateConvertOptions(options?: {
   output?: unknown;
   signal?: AbortSignal;
   crop?: CropOptions;
-  preserveExif?: boolean;
-  nativeDecode?: boolean;
+  preserveExif?: boolean | 'safe';
+  nativeDecode?: boolean | 'auto';
   maxBytes?: number;
+  colorSpace?: 'srgb' | 'display-p3';
+  background?: string;
+  exif?: ExifEditOptions;
   maxWidth?: number;
   maxHeight?: number;
   scale?: number;
@@ -53,8 +56,11 @@ export function validateConvertOptions(options?: {
   validateOutputShape(options?.output);
   validateSignal(options?.signal);
   validateCrop(options?.crop);
-  validateBooleanFlag('preserveExif', options?.preserveExif);
-  validateBooleanFlag('nativeDecode', options?.nativeDecode);
+  validatePreserveExif(options?.preserveExif);
+  validateExifEdits(options);
+  validateNativeDecode(options?.nativeDecode);
+  validateColorSpace(options?.colorSpace);
+  validateBackground(options?.background);
   // `validateResize` no-ops when no knob is set — a "does any knob exist"
   // pre-check would duplicate that knowledge at every call site.
   validateResize(options);
@@ -72,6 +78,18 @@ export function validateBatchOptions(options?: {
 }): void {
   validateBooleanFlag('continueOnError', options?.continueOnError);
   validateBooleanFlag('reuseDecoders', options?.reuseDecoders);
+}
+
+/**
+ * Raw-decode entry point (`decodeHeic`) option validation. Only `signal`
+ * needs checking — `onProgress` follows the "non-function counts as absent"
+ * policy (`progressCallbackFor`), and an injected `decoder` is structurally
+ * trusted exactly as in `validateConvertOptions`. A named seam so the
+ * up-front-validation rule ("every entry point validates on the main thread")
+ * stays visible and future fields have a home.
+ */
+export function validateDecodeOptions(options?: { signal?: AbortSignal }): void {
+  validateSignal(options?.signal);
 }
 
 /** @throws `invalid_concurrency` for a `concurrency` outside 1..MAX_BATCH_CONCURRENCY. */
@@ -124,6 +142,38 @@ function validateBooleanFlag(name: string, value: unknown): void {
   }
 }
 
+// `nativeDecode` accepts the two booleans plus the probe-first `'auto'`
+// value; the generic boolean message would misdescribe it, so it gets its
+// own validation and message.
+function validateNativeDecode(value: unknown): void {
+  if (value !== undefined && value !== true && value !== false && value !== 'auto') {
+    throw new HeicConverterError('invalid_input', Messages.NativeDecodeInvalid(value));
+  }
+}
+
+// `preserveExif` is a boolean | 'safe' union, so the generic boolean-flag
+// validator would misdescribe a valid `'safe'` value; it gets its own message.
+function validatePreserveExif(value: unknown): void {
+  if (value !== undefined && value !== true && value !== false && value !== 'safe') {
+    throw new HeicConverterError('invalid_input', Messages.PreserveExifInvalid(value));
+  }
+}
+
+function validateColorSpace(value: unknown): void {
+  if (value !== undefined && value !== 'srgb' && value !== 'display-p3') {
+    throw new HeicConverterError('invalid_input', Messages.ColorSpaceInvalid(value));
+  }
+}
+
+// Type-only up front: the SEMANTIC parse (a real CSS color the canvas
+// accepts) is the pre-decode `assertBackgroundColor` gate in render/canvas.ts,
+// which needs a canvas realm.
+function validateBackground(value: unknown): void {
+  if (value !== undefined && (typeof value !== 'string' || value.length === 0)) {
+    throw new HeicConverterError('invalid_input', Messages.BackgroundInvalid(value));
+  }
+}
+
 // Structural signal check so a non-AbortSignal value fails fast with
 // `invalid_input` instead of throwing TypeError deep in the pipeline (or
 // being silently ignored).
@@ -145,12 +195,172 @@ export function throwIfAborted(signal?: AbortSignal): void {
   }
 }
 
+const EXIF_SET_KEYS: readonly string[] = [
+  'fNumber',
+  'exposureTime',
+  'iso',
+  'focalLength',
+  'dateTimeOriginal',
+  'lensModel',
+  'make',
+  'model',
+];
+
+const EXIF_ASCII_KEYS = ['dateTimeOriginal', 'lensModel', 'make', 'model'] as const;
+
+function invalidExif(detail: string): never {
+  throw new HeicConverterError('invalid_input', Messages.ExifInvalid(detail));
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function validateAsciiExifValue(key: string, value: unknown): void {
+  if (typeof value !== 'string') {
+    invalidExif(`${key} must be a string`);
+  }
+  const text = value as string;
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) > 0x7f) {
+      invalidExif(`${key} must contain ASCII characters only`);
+    }
+  }
+}
+
+function validateRationalNumber(key: string, value: unknown): void {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+    invalidExif(`${key} must be a positive finite number`);
+  }
+  const num = Math.round((value as number) * 10000);
+  if (num < 1 || num > 0xffffffff) {
+    invalidExif(`${key} is outside the representable RATIONAL range`);
+  }
+}
+
+function validateExposureTime(value: unknown): void {
+  if (typeof value === 'number') {
+    validateRationalNumber('exposureTime', value);
+    return;
+  }
+  if (typeof value === 'string') {
+    const match = /^([1-9]\d*)\/([1-9]\d*)$/.exec(value);
+    if (!match) {
+      invalidExif('exposureTime string must be a fraction like "1/120"');
+    }
+    const num = Number((match as RegExpExecArray)[1]);
+    const den = Number((match as RegExpExecArray)[2]);
+    if (num > 0xffffffff || den > 0xffffffff) {
+      invalidExif('exposureTime numerator and denominator must fit in 32 bits');
+    }
+    return;
+  }
+  invalidExif('exposureTime must be a positive number or a fraction string');
+}
+
+function validateExifSet(set: unknown): void {
+  if (!isPlainObject(set)) {
+    invalidExif('exif.set must be an object');
+  }
+  const raw = set as Record<string, unknown>;
+  for (const key of Object.keys(raw)) {
+    if (!EXIF_SET_KEYS.includes(key)) {
+      invalidExif(`unknown exif edit "${key}"`);
+    }
+  }
+  if (raw.fNumber !== undefined) {
+    validateRationalNumber('fNumber', raw.fNumber);
+  }
+  if (raw.focalLength !== undefined) {
+    validateRationalNumber('focalLength', raw.focalLength);
+  }
+  if (raw.iso !== undefined) {
+    const iso = raw.iso;
+    if (typeof iso !== 'number' || !Number.isInteger(iso) || iso <= 0 || iso > 0xffffffff) {
+      invalidExif('iso must be a positive integer no larger than 4294967295');
+    }
+  }
+  if (raw.exposureTime !== undefined) {
+    validateExposureTime(raw.exposureTime);
+  }
+  for (const key of EXIF_ASCII_KEYS) {
+    if (raw[key] !== undefined) {
+      validateAsciiExifValue(key, raw[key]);
+    }
+  }
+}
+
+function validateExifStrip(strip: unknown): void {
+  if (!Array.isArray(strip)) {
+    invalidExif("exif.strip must be an array of 'gps' | 'serial'");
+  }
+  for (const item of strip as unknown[]) {
+    if (item !== 'gps' && item !== 'serial') {
+      invalidExif("exif.strip entries must be 'gps' or 'serial'");
+    }
+  }
+}
+
+/**
+ * Validates `ConvertOptions.exif` (shape, editable values, required truthy
+ * `preserveExif` — `true` or `'safe'` — and the JPEG/PNG-only format
+ * contract). Runs on the main thread for all four conversion entry points,
+ * before any decode.
+ */
+export function validateExifEdits(options?: {
+  exif?: ExifEditOptions;
+  preserveExif?: boolean | 'safe';
+  to?: ImageFormat;
+}): void {
+  const exif = options?.exif;
+  if (exif === undefined) {
+    return;
+  }
+  if (!options?.preserveExif) {
+    throw new HeicConverterError('invalid_input', Messages.ExifRequiresPreserveExif);
+  }
+  const format = String(options?.to ?? 'jpeg').toLowerCase();
+  if (!formatCarriesExif(format)) {
+    throw new HeicConverterError('invalid_format', Messages.ExifFormatConflict(format));
+  }
+  if (!isPlainObject(exif)) {
+    invalidExif('exif must be an object');
+  }
+  const raw = exif as unknown as Record<string, unknown>;
+  for (const key of Object.keys(raw)) {
+    if (key !== 'set' && key !== 'strip') {
+      invalidExif(`unknown exif option "${key}"`);
+    }
+  }
+  if (raw.set !== undefined) {
+    validateExifSet(raw.set);
+  }
+  if (raw.strip !== undefined) {
+    validateExifStrip(raw.strip);
+  }
+}
+
 /** Case-insensitive check that the format is one of `SUPPORTED_FORMATS`. */
 export function validateFormat(format: ImageFormat): void {
   const normalized = String(format).toLowerCase();
   if (!(SUPPORTED_FORMATS as readonly string[]).includes(normalized)) {
     throw new HeicConverterError('invalid_format', Messages.UnsupportedFormat(String(format)));
   }
+}
+
+/**
+ * The single source for "which target formats carry an EXIF block": jpeg/jpg
+ * (APP1) and png (`eXIf`) — webp/svg/avif ignore EXIF, which is why `exif`
+ * rejects those targets up front and why the convertHeic edit pre-pass skips
+ * them entirely (a strip request on a format that never injects the block
+ * would otherwise pay a lazy-chunk fetch and could emit a misleading
+ * chunk-warning). The render stage's injection dispatch stays structural
+ * (its per-format branches ARE the dispatch); this predicate governs the
+ * validation and pre-pass gates.
+ */
+export function formatCarriesExif(format: string): boolean {
+  const normalized = String(format).toLowerCase();
+  return normalized === 'jpeg' || normalized === 'jpg' || normalized === 'png';
 }
 
 /** Throws if any resize knob is set to a value that is not a positive finite number. */

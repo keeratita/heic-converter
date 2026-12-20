@@ -154,6 +154,55 @@ export interface ResizeOptions {
   scale?: number;
 }
 
+/**
+ * EXIF tag rewrites for {@link ConvertOptions.exif}. Every field is optional;
+ * an edit applies only when the tag already exists in an editable TIFF type
+ * and the new value fits its fixed-size field — otherwise it is skipped
+ * silently (metadata loss never fails a conversion). Numeric RATIONAL fields
+ * (`fNumber`, `focalLength`, and numeric `exposureTime`) are written with
+ * 1e-4 precision (`num = round(value * 10000)`, `den = 10000`).
+ */
+export interface ExifEdits {
+  /** Aperture f-number (e.g. `2.8`), written to `FNumber` (tag 33437). */
+  fNumber?: number;
+  /**
+   * Shutter time in seconds as a finite positive number (or `'1/120'`-style
+   * fraction string), written to `ExposureTime` (tag 33434).
+   */
+  exposureTime?: number | string;
+  /** ISO speed as a positive integer, written to `ISOSpeedRatings` (tag 34855). */
+  iso?: number;
+  /** Focal length in millimetres, written to `FocalLength` (tag 37386). */
+  focalLength?: number;
+  /** ASCII timestamp written to `DateTimeOriginal` (tag 36867). */
+  dateTimeOriginal?: string;
+  /** ASCII lens description written to `LensModel` (tag 42036). */
+  lensModel?: string;
+  /** ASCII camera make written to `Make` in IFD0 (tag 271). */
+  make?: string;
+  /** ASCII camera model written to `Model` in IFD0 (tag 272). */
+  model?: string;
+}
+
+/** EXIF rewrite/strip request for {@link ConvertOptions.exif}. */
+export interface ExifEditOptions {
+  /**
+   * Rewrite existing tags. Best-effort: an edit applies only when the tag
+   * exists with an editable type and the value fits; otherwise it is skipped
+   * (never an error). ASCII values must fit the tag's declared field size
+   * (`count - 1` bytes, NUL-terminated); tags are never created or resized.
+   */
+  set?: ExifEdits;
+  /**
+   * Privacy strip targets. `'gps'` zeroes the GPS IFD, the external data it
+   * references, and the IFD0 GPSInfo pointer; `'serial'` zeroes the standard
+   * EXIF 2.3 ASCII identifier tags (CameraOwnerName, BodySerialNumber,
+   * LensSerialNumber, ImageUniqueID) while keeping their entries. A
+   * malformed or overlapping structure is skipped, never partially zeroed.
+   */
+  strip?: Array<'gps' | 'serial'>;
+}
+
 export interface ConvertOptions extends ResizeOptions {
   /**
    * Target format; must be one of {@link SUPPORTED_FORMATS}. An unknown
@@ -187,6 +236,33 @@ export interface ConvertOptions extends ResizeOptions {
    * encode attempt.
    */
   maxBytes?: number;
+
+  /**
+   * Canvas color space for the render stage: `'srgb'` (default) or
+   * `'display-p3'`. `'display-p3'` requests a P3-tagged 2D context via the
+   * context-creation settings; engines that ignore the request silently
+   * yield an sRGB context (no probe, no error — a JPEG from an sRGB context
+   * is still a valid JPEG, just narrower gamut). The option tags the
+   * canvas/encode path wider; it does NOT color-convert decoded sRGB pixel
+   * values, and whether the encoder embeds a P3 ICC profile is engine-
+   * dependent (a `toBlob` output may be untagged P3 — consumers may need
+   * external tagging). Recommended for P3-tagged sources; verify per engine.
+   * Every canvas of one conversion is created with the same requested space.
+   * Any value outside the union rejects up front with `invalid_input`.
+   * @default 'srgb'
+   */
+  colorSpace?: 'srgb' | 'display-p3';
+
+  /**
+   * CSS color (e.g. `'#000'`, `'white'`, `'rgb(10 20 30)'`) the raster is
+   * composited over before encode — useful for formats that drop alpha
+   * (JPEG/WebP/AVIF) or for intentional matte effects. The color is parsed
+   * on a throwaway canvas BEFORE any decode work: an unparsable value
+   * rejects with `invalid_input` without booting the decoder. Works for
+   * every target format; with `applyOrientation`/`crop`/`resize` the fill
+   * covers the post-transform target geometry.
+   */
+  background?: string;
 
   /**
    * Custom decoder to inject; a default `LibheifDecoder` is used otherwise.
@@ -238,23 +314,48 @@ export interface ConvertOptions extends ResizeOptions {
   /**
    * Copy the source HEIC's EXIF block into JPEG (APP1) and PNG (`eXIf`
    * chunk) output so converted files keep camera metadata (orientation, GPS,
-   * timestamps). This **preserves private data** like GPS — set
-   * deliberately. Ignored for `webp`/`svg` output.
+   * timestamps). `'safe'` additionally strips GPS coordinates and the
+   * standard EXIF owner/serial/unique-id identifiers before injection —
+   * privacy-first preservation. Plain `true` **preserves private data** like
+   * GPS — set it deliberately. Ignored for `webp`/`svg` output.
    * @default false
    */
-  preserveExif?: boolean;
+  preserveExif?: boolean | 'safe';
+
+  /**
+   * Rewrite or strip EXIF tags in the preserved block before it is injected
+   * into JPEG/PNG output. Requires a truthy `preserveExif` (`true` or
+   * `'safe'`; otherwise `invalid_input`) and an EXIF-carrying target format —
+   * `jpeg`/`jpg` or `png` (otherwise `invalid_format`), both checked up
+   * front before decode. Edits are best-effort at runtime: inapplicable tags
+   * are skipped silently. `'safe'` composes with `strip` as the union of the
+   * preset (`['gps', 'serial']`) and the explicit list. See
+   * {@link ExifEditOptions} for the strip contract.
+   */
+  exif?: ExifEditOptions;
 
   /**
    * Decode with the platform's native HEIC stack (`createImageBitmap` on
    * Safari/iOS, Edge, Windows) instead of the bundled libheif WASM decoder,
    * skipping its ~300 KB payload. Hosts without native HEIC support fall
    * back to libheif on the same conversion; the refusal is cached per realm.
-   * Ignored (libheif used) with an injected `decoder`, `preserveExif: true`
-   * or `applyOrientation: false`. Native output is upright and progress
-   * fires only at completion (tile progress is a libheif feature).
-   * @default false
+   * Ignored (libheif used) with an injected `decoder`, any truthy
+   * `preserveExif` (incl. `'safe'`), or `applyOrientation: false`. Native
+   * output is upright and progress fires only at completion (tile progress
+   * is a libheif feature).
+   *
+   * Native-first is the DEFAULT posture: an absent value behaves as
+   * `'auto'` — try the platform decoder, fall back to libheif on any
+   * failure. On Safari/iOS (the HEIC-originating segment) that skips the
+   * entire WASM payload and decodes ~4× faster; on engines without a native
+   * HEIC decoder every conversion pays one failed `createImageBitmap`
+   * attempt before the libheif fallback — a decode-class refusal never marks
+   * the realm, so one bad upload cannot cost the page native speed. An
+   * explicit `false` pins libheif (no native attempt at all). Any value
+   * outside `true`/`false`/`'auto'` rejects with `invalid_input`.
+   * @default 'auto' (absent behaves as `'auto'`)
    */
-  nativeDecode?: boolean;
+  nativeDecode?: boolean | 'auto';
 }
 
 export interface ConvertManyOptions extends Omit<ConvertOptions, 'onProgress'> {
@@ -293,7 +394,102 @@ export interface ConvertManyOptions extends Omit<ConvertOptions, 'onProgress'> {
    * item — amortizes the module load in large batches while preserving the
    * exclusive-use invariant (an instance is only ever held by one runner,
    * never decodes concurrently). Ignored when `decoder` is injected.
+   *
+   * Precedence with `nativeDecode` (single source: `batchPoolEligible`):
+   * the batch pools whenever the native strategy is NOT explicitly selected
+   * and eligible — default options (absent `nativeDecode`) plus
+   * `reuseDecoders: true` use the pooled libheif path (no failed native
+   * attempt per item); an explicit `nativeDecode: true | 'auto'` on an
+   * eligible policy goes native and skips the pool; pinning options
+   * (truthy `preserveExif`, `applyOrientation: false`) pool regardless.
    * @default false
    */
   reuseDecoders?: boolean;
+}
+
+/**
+ * Options for `decodeHeic` — the raw-decode entry point. Deliberately
+ * minimal: it produces pixels, not encoded images, so there is no
+ * format/quality/resize surface. libheif-only in v1 — the platform-native
+ * strategy is a `convertHeic` concern (native-first by default there) and
+ * does not apply to raw decode.
+ */
+export interface DecodeOptions {
+  /**
+   * Custom decoder to use instead of a fresh `LibheifDecoder`. The library
+   * never calls `free()` on an injected decoder — same lifecycle contract as
+   * `ConvertOptions.decoder`.
+   */
+  decoder?: IHeicDecoder;
+
+  /**
+   * Progress callback; same contract as `ConvertOptions.onProgress`:
+   * percentages clamped to 0–100, the final 100% emitted only when the
+   * decode succeeds, a throwing callback surfaced as
+   * `progress_callback_failed`.
+   */
+  onProgress?: (percent: number) => void;
+
+  /**
+   * Cooperative cancellation at stage boundaries (input read, decoder init,
+   * before/after decode); the synchronous WASM decode itself cannot be
+   * preempted mid-call. An aborted signal rejects with code `aborted`.
+   */
+  signal?: AbortSignal;
+}
+
+/**
+ * Options for `decodeHeicAll` — the multi-image raw-decode entry point.
+ * Deliberately minimal, like {@link DecodeOptions}, and with one structural
+ * difference: no `decoder` injection. The multi-image surface belongs to
+ * `LibheifDecoder` (the public `IHeicDecoder` contract stays single-image),
+ * so this entry point always runs the bundled WASM decoder.
+ */
+export interface DecodeAllOptions {
+  /**
+   * Progress callback; one monotonic 0–100 percentage across the whole
+   * container — each image's internal events (0–100 within image i) are
+   * mapped into its `[i, i+1)/count` band before reaching the callback.
+   * Otherwise the same contract as `ConvertOptions.onProgress`: clamped,
+   * the final 100% withheld until success, a throwing callback surfaced as
+   * `progress_callback_failed`.
+   */
+  onProgress?: (percent: number) => void;
+
+  /**
+   * Cooperative cancellation, honored at IMAGE BOUNDARIES: checked before
+   * the first image and after each inter-image yield, so an aborted call
+   * stops launching further images instead of burning the whole container.
+   * A single image's WASM decode still cannot be preempted mid-call. An
+   * aborted signal rejects with code `aborted`.
+   */
+  signal?: AbortSignal;
+}
+
+/**
+ * The unpacked contents of a `.livp` Live Photo archive, returned by
+ * `heicFromLivp`. In-memory only — no filesystem, no zip-slip surface.
+ */
+export interface LivePhotoParts {
+  /**
+   * The still image: the first `.heic`/`.heif` entry in central-directory
+   * order. Required — an archive without one rejects with `invalid_livp`.
+   * Validate the bytes with `isHeic` (or decode them); entry names alone are
+   * not a content guarantee.
+   */
+  heic: Uint8Array;
+  /**
+   * The video: the first `.mov`/`.mp4` entry in central-directory order, or
+   * `null` when the archive carries none.
+   */
+  mov: Uint8Array | null;
+  /**
+   * Apple ContentIdentifier, read ONLY from the extracted `.mov`'s
+   * QuickTime metadata key `com.apple.quicktime.content.identifier` (the
+   * still-image MakerNote ContentIdentifier is deliberately not read —
+   * maker-note parsing is out of scope). Absent when the MOV lacks the key,
+   * its metadata is malformed, or no MOV was extracted. Pairs a still with
+   * its video across AirDrop/email re-exports that rename the files.
+   */
+  contentIdentifier?: string;
 }

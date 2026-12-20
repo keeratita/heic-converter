@@ -26,7 +26,7 @@
     "node": ">=20.0.0"
   },
   "scripts": {
-    "build": "tsup && node build-scripts/compress-wasm.mjs",
+    "build": "tsup && tsup --config tsup.iife.config.ts && node build-scripts/compress-wasm.mjs",
     "build:wasm": "bash build-scripts/build-wasm.sh",
     "verify:wasm": "node build-scripts/verify-wasm-artifacts.mjs",
     "wasm:hashes": "node build-scripts/verify-wasm-artifacts.mjs --write",
@@ -36,6 +36,7 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "test:e2e": "node test/browser/test-playwright.mjs",
+    "test:e2e:webkit": "node test/browser/test-playwright-webkit.mjs",
     "test:coverage": "vitest run --coverage",
     "sandbox": "node test/browser/server.mjs",
     "lint": "eslint .",

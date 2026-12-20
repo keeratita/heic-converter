@@ -20,11 +20,11 @@ import {
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const GOLDEN_TEST = path.join(__dirname, 'wasm-golden.test.ts');
 const TABLE_START = 'const MUTATION_GOLDENS: Record<string, string> = {';
-const FIXTURE_NAMES = ['example.heic', 'colors-with-alpha.heic', 'exif-orientation-6.heic'];
+const FIXTURE_NAMES = ['example.heic', 'colors-with-alpha.heic', 'exif-orientation-6.heic', 'multi-image.heic'];
 
 /** Synthetic fixtures: the generator only slices, copies, and flips one bit. */
 function fakeFixtures(): Map<string, Uint8Array> {
-  const sizes: Record<string, number> = { 'example.heic': 200, 'colors-with-alpha.heic': 400, 'exif-orientation-6.heic': 600 };
+  const sizes: Record<string, number> = { 'example.heic': 200, 'colors-with-alpha.heic': 400, 'exif-orientation-6.heic': 600, 'multi-image.heic': 800 };
   const files = new Map<string, Uint8Array>();
   for (const [name, size] of Object.entries(sizes)) {
     files.set(
@@ -45,10 +45,10 @@ describe('buildMutations', () => {
     const first = mutate((name) => files.get(name) as Uint8Array);
     const labels = first.map(([label]) => label);
 
-    // 3 fixtures x (full + 4 truncations + empty + garbage + headeronly + 14
-    // flips) = 66.
-    expect(labels).toHaveLength(66);
-    expect(new Set(labels).size, 'labels must be unique').toBe(66);
+    // 4 fixtures x (full + 4 truncations + empty + garbage + headeronly + 14
+    // flips) = 88.
+    expect(labels).toHaveLength(88);
+    expect(new Set(labels).size, 'labels must be unique').toBe(88);
     for (const name of FIXTURE_NAMES) {
       expect(labels.filter((l) => l.startsWith(`${name}:`))).toHaveLength(22);
       expect(labels).toContain(`${name}:full`);
@@ -186,7 +186,7 @@ describe('the committed MUTATION_GOLDENS block', () => {
     // what `renderTable` emits fails hand-edits (reordered row, stray comment,
     // reformatted entry).
     const body = source.slice(start + TABLE_START.length + 1, end);
-    expect(parseTable(body).size, 'every row must parse as a label/outcome pair').toBe(66);
+    expect(parseTable(body).size, 'every row must parse as a label/outcome pair').toBe(88);
     expect(body).not.toMatch(/\/\/|\/\*/);
     expect(body).toBe(renderTable(parseTable(body)));
   });

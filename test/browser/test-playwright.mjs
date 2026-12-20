@@ -1,34 +1,14 @@
 import { chromium } from 'playwright';
-import { spawn } from 'child_process';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { BASE_URL, startServerIfAbsent } from './server-bootstrap.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '../..');
-const BASE_URL = 'http://localhost:3000';
-const SERVER_PATH = path.join(__dirname, 'server.mjs');
 
 function fail(message) {
   throw new Error(`E2E assertion failed: ${message}`);
-}
-
-async function isServerUp() {
-  try {
-    const res = await fetch(`${BASE_URL}/`);
-    return res.ok;
-  } catch {
-    return false;
-  }
-}
-
-async function waitForServer(timeoutMs = 20000) {
-  const start = Date.now();
-  while (Date.now() - start < timeoutMs) {
-    if (await isServerUp()) return;
-    await new Promise((resolve) => setTimeout(resolve, 250));
-  }
-  throw new Error('CSP sandbox server did not start in time');
 }
 
 // CSP sandbox (`test/browser/index.html`): every conversion must produce a
@@ -319,17 +299,52 @@ async function runApiTests(page) {
   );
 }
 
+// IIFE/CDN artifact: classic-script load under the sandbox CSP, zero-config
+// wasm resolution (sibling of the script URL), the decoder-injection override,
+// and a deterministic wasm-proof leg (`nativeDecode: false` forces the libheif
+// path, so the sibling binary MUST be fetched — tracked here via page requests,
+// which pins sibling resolution on ANY realm, native-capable or not). The
+// page's driver writes the `ok` lines into #out (test/browser/iife-e2e.js).
+async function runIife(page) {
+  console.log('\n--- IIFE/CDN build: classic-script conversions ---');
+  const wasmRequests = [];
+  page.on('request', (request) => {
+    if (request.url().endsWith('heic-decoder.wasm')) wasmRequests.push(request.url());
+  });
+  await page.goto(`${BASE_URL}/iife.html`);
+  await page.waitForFunction(
+    () => {
+      const out = document.getElementById('out');
+      return out && (out.dataset.done === 'true' || out.dataset.error);
+    },
+    { timeout: 90000 }
+  );
+  const error = await page.evaluate(() => document.getElementById('out').dataset.error || null);
+  if (error) fail(`iife page reported an error: ${error}`);
+  const text = (await page.locator('#out').textContent())?.trim() ?? '';
+  console.log(text);
+  if (!text.includes('zero-config ok')) fail('iife: zero-config conversion did not report ok');
+  if (!text.includes('injection ok')) fail('iife: decoder-injection conversion did not report ok');
+  if (!text.includes('wasm-proof ok')) fail('iife: wasm-proof leg did not report ok');
+  // The wasm-proof leg forces the libheif path: the binary must have been
+  // fetched, and every fetch must resolve to the artifact's sibling.
+  if (wasmRequests.length === 0) {
+    fail('iife: no heic-decoder.wasm request observed — the wasm-proof leg did not force the libheif path');
+  }
+  const offSibling = wasmRequests.filter((url) => !url.endsWith('/dist/heic-decoder.wasm'));
+  if (offSibling.length > 0) {
+    fail(`iife: wasm fetched from non-sibling URLs: ${offSibling.join(', ')}`);
+  }
+  console.log(
+    `✅ IIFE checks OK: sibling wasm resolution (${wasmRequests.length} fetch(es), all /dist/heic-decoder.wasm) + injection override`
+  );
+}
+
 async function runTest() {
   let serverProcess = null;
   let browser = null;
   try {
-    if (await isServerUp()) {
-      console.log('Reusing an already-running CSP sandbox server on :3000');
-    } else {
-      console.log('Starting CSP sandbox server...');
-      serverProcess = spawn(process.execPath, [SERVER_PATH], { stdio: 'inherit' });
-      await waitForServer();
-    }
+    serverProcess = await startServerIfAbsent();
 
     browser = await chromium.launch({ headless: true });
     const page = await browser.newPage();
@@ -358,6 +373,7 @@ async function runTest() {
     await runSandboxConversions(page);
     await runDemoConversions(page);
     await runApiTests(page);
+    await runIife(page);
 
     const screenshotPath = path.join(__dirname, 'e2e-success.png');
     await page.screenshot({ path: screenshotPath });

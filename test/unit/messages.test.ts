@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { Messages } from '../../src/messages/core';
 import { WorkerMessages } from '../../src/messages/worker';
+import { LivpMessages } from '../../src/messages/livp';
 
 /**
  * Message builders are the single source of user-facing error text. These
@@ -20,6 +21,26 @@ describe('Messages', () => {
         expect(Messages).not.toHaveProperty(key);
       }
     });
+
+    it('keeps lazy livp-only builders out of the main-thread message object', () => {
+      const livpKeys = Object.keys(LivpMessages);
+      expect(livpKeys.length).toBeGreaterThan(0);
+      for (const key of livpKeys) {
+        expect(Messages).not.toHaveProperty(key);
+      }
+    });
+  });
+
+  describe('livp builders', () => {
+    it('formats the Live Photo message contracts', () => {
+      expect(Messages.LivpLoadFailed('fetch failed')).toBe(
+        'Failed to load the Live Photo walker chunk (dist/livp-walker-*.mjs): fetch failed'
+      );
+      expect(LivpMessages.InvalidLivp('bad central-directory signature')).toBe(
+        'Invalid .livp archive: bad central-directory signature'
+      );
+      expect(LivpMessages.DecompressionUnsupported).toContain('deflate-raw');
+    });
   });
 
   describe('index.ts builders', () => {
@@ -27,6 +48,33 @@ describe('Messages', () => {
       expect(Messages.QualityInvalid(2)).toContain('Quality must be a number between 0.0 and 1.0, got: 2');
       expect(Messages.BooleanOptionInvalid('applyOrientation', 'yes')).toBe(
         'applyOrientation must be a boolean, got: yes'
+      );
+      expect(Messages.NativeDecodeInvalid('yes')).toBe(
+        "nativeDecode must be true, false, or 'auto', got: yes"
+      );
+      expect(Messages.ColorSpaceInvalid('p3')).toBe(
+        "colorSpace must be 'srgb' or 'display-p3', got: p3"
+      );
+      expect(Messages.BackgroundInvalid(42)).toBe(
+        'background must be a non-empty CSS color string, got: 42'
+      );
+      expect(Messages.ExifInvalid('exif.set must be an object')).toBe(
+        'Invalid exif option: exif.set must be an object'
+      );
+      expect(Messages.PreserveExifInvalid('all')).toBe(
+        "preserveExif must be true, false, or 'safe', got: all"
+      );
+      expect(Messages.ExifRequiresPreserveExif).toBe(
+        "exif requires preserveExif: true or 'safe' so edited metadata is actually injected"
+      );
+      expect(Messages.ExifFormatConflict('WEBP')).toBe(
+        'exif requires an EXIF-carrying target format (jpeg or png), got: WEBP'
+      );
+      expect(Messages.DecodeImageFailed(2, 3, 'boom')).toBe(
+        'HEIC decoding failed at image 2 of 3: boom'
+      );
+      expect(Messages.DecodeAllPayloadExceeded(1024, 2048, 1)).toBe(
+        'HEIC decoding failed: the multi-image payload budget was exceeded — 1 image(s) decoded, 1024 of 2048 bytes (the container is adversarial or the collection is unusually large)'
       );
       expect(Messages.UnsupportedInputType('[object Object]')).toContain('Got: [object Object]');
       expect(Messages.DecoderInitFailed('boom')).toContain('Failed to initialize HEIC decoder: boom');
@@ -64,6 +112,8 @@ describe('Messages', () => {
       expect(Messages.UnsupportedFormat('gif')).toContain('gif');
       expect(Messages.ExifChunkLoadWarning).toContain('dist/exif-');
       expect(Messages.ExifChunkLoadWarning).toContain('EXIF injector chunk could not be loaded');
+      expect(Messages.ExifStripWithheldWarning).toContain('EXIF strip could not be verified');
+      expect(Messages.ExifStripWithheldWarning).toContain('injection is withheld');
     });
   });
 

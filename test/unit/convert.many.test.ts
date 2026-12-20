@@ -13,6 +13,7 @@ vi.mock('../../src/render/canvas', async (importOriginal) => {
     renderAndEncode: mockState.renderAndEncodeMock,
     assertEncodeEnvironment: mockState.assertEncodeEnvironmentMock,
     assertEncodeCapability: mockState.assertEncodeCapabilityMock,
+    assertBackgroundColor: mockState.assertBackgroundColorMock,
   };
 });
 

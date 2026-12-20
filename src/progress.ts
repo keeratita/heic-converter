@@ -56,6 +56,11 @@ export interface ProgressGate {
 
 export function createProgressGate(onProgress: (percent: number) => void): ProgressGate {
   let done = false;
+  // A boolean sentinel, not a value test: a host callback that throws
+  // `undefined` is still a throw (the wrapper surfaces hardened the same
+  // way). First throw wins — the gate keeps receiving live events, and the
+  // first failure is the contract's error.
+  let hostErrorSeen = false;
   let hostError: unknown;
   return {
     report: (percent: number): void => {
@@ -69,7 +74,10 @@ export function createProgressGate(onProgress: (percent: number) => void): Progr
       try {
         onProgress(value);
       } catch (error) {
-        hostError = hostError ?? error;
+        if (!hostErrorSeen) {
+          hostErrorSeen = true;
+          hostError = error;
+        }
       }
     },
     complete: (): void => {
@@ -78,7 +86,7 @@ export function createProgressGate(onProgress: (percent: number) => void): Progr
         return;
       }
       done = true;
-      if (hostError !== undefined) {
+      if (hostErrorSeen) {
         throw progressCallbackError(hostError);
       }
       try {
@@ -88,6 +96,6 @@ export function createProgressGate(onProgress: (percent: number) => void): Progr
       }
     },
     pendingError: (): HeicConverterError | undefined =>
-      hostError === undefined ? undefined : progressCallbackError(hostError),
+      hostErrorSeen ? progressCallbackError(hostError) : undefined,
   };
 }

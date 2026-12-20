@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>IIFE/CDN build E2E</title>
+    <!-- CSP comes from the sandbox server's header (script-src 'self'
+         'wasm-unsafe-eval') — both scripts below are same-origin files,
+         never inline, exactly like the sandbox and demo pages. -->
+  </head>
+  <body>
+    <h1>IIFE/CDN build E2E</h1>
+    <p>
+      Classic-script load of <code>/dist/index.iife.js</code> under the sandbox
+      CSP. The zero-config conversion proves the artifact resolves
+      <code>heic-decoder.wasm</code> as its sibling via the load-time script-URL
+      capture; the wasm-proof leg pins the sibling resolution deterministically
+      (<code>nativeDecode: false</code> forces the libheif path, so the binary
+      MUST be fetched); the injection leg pins the decoder-injection override for
+      custom hosting.
+    </p>
+    <pre id="out" role="status" aria-live="polite">pending</pre>
+    <noscript>
+      <p>
+        This E2E page requires JavaScript: the harness drives the IIFE global
+        <code>HeicConverter</code> through classic <code>&lt;script&gt;</code> loads.
+      </p>
+    </noscript>
+    <script src="/dist/index.iife.js"></script>
+    <script src="/iife-e2e.js"></script>
+  </body>
+</html>

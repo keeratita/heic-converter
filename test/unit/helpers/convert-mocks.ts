@@ -1,4 +1,5 @@
 import { expect, vi } from 'vitest';
+import { HeicConverterError } from '../../../src/errors';
 import type { DecodedImage } from '../../../src/types';
 import type { renderAndEncode } from '../../../src/render/canvas';
 
@@ -22,9 +23,17 @@ export type DecodeImpl = (
   self?: MockDecoderInstance
 ) => Promise<DecodedImage>;
 
+/** The multi-image sibling: `LibheifDecoder.decodeAll`'s shape, typed so a mock that drifts from it fails here. */
+export type DecodeAllImpl = (
+  data: Uint8Array,
+  onProgress?: (percent: number) => void,
+  signal?: AbortSignal
+) => Promise<DecodedImage[]>;
+
 export interface MockDecoderInstance {
   initialize: ReturnType<typeof vi.fn>;
   decode: ReturnType<typeof vi.fn>;
+  decodeAll: ReturnType<typeof vi.fn>;
   free: ReturnType<typeof vi.fn>;
 }
 
@@ -32,9 +41,11 @@ interface ConvertMockState {
   renderAndEncodeMock: ReturnType<typeof vi.fn>;
   assertEncodeEnvironmentMock: ReturnType<typeof vi.fn>;
   assertEncodeCapabilityMock: ReturnType<typeof vi.fn>;
+  assertBackgroundColorMock: ReturnType<typeof vi.fn>;
   defaultDecodedImage: DecodedImage;
   decoderInstances: MockDecoderInstance[];
   decodeImpl: DecodeImpl | null;
+  decodeAllImpl: DecodeAllImpl | null;
   initializeShouldThrow: boolean;
   initializeThrowValue: unknown;
 }
@@ -49,6 +60,7 @@ export const mockState: ConvertMockState = {
   renderAndEncodeMock: vi.fn(async () => defaultBlob()),
   assertEncodeEnvironmentMock: vi.fn(),
   assertEncodeCapabilityMock: vi.fn(),
+  assertBackgroundColorMock: vi.fn(),
   defaultDecodedImage: {
     width: 1,
     height: 1,
@@ -56,6 +68,7 @@ export const mockState: ConvertMockState = {
   },
   decoderInstances: [],
   decodeImpl: null,
+  decodeAllImpl: null,
   initializeShouldThrow: false,
   initializeThrowValue: null,
 };
@@ -80,6 +93,31 @@ export class MockLibheifDecoder {
       data: new Uint8ClampedArray(mockState.defaultDecodedImage.data),
     } satisfies DecodedImage;
   });
+  // The multi-image surface: default resolves two copies of the default
+  // image; suites override via `mockState.decodeAllImpl` (abort/failure/
+  // progress scenarios).
+  decodeAll = vi.fn(
+    async (
+      data: Uint8Array,
+      onProgress?: (percent: number) => void,
+      signal?: AbortSignal
+    ) => {
+      if (mockState.decodeAllImpl) {
+        return mockState.decodeAllImpl(data, onProgress, signal);
+      }
+      onProgress?.(100);
+      return [
+        {
+          ...mockState.defaultDecodedImage,
+          data: new Uint8ClampedArray(mockState.defaultDecodedImage.data),
+        },
+        {
+          ...mockState.defaultDecodedImage,
+          data: new Uint8ClampedArray(mockState.defaultDecodedImage.data),
+        },
+      ] satisfies DecodedImage[];
+    }
+  );
   free = vi.fn(() => undefined);
 
   constructor() {
@@ -152,14 +190,17 @@ export function resetConvertMocks(overrides?: {
   // Typed as the real signature so a mock that drifts from it fails here.
   renderAndEncode?: (...args: Parameters<typeof renderAndEncode>) => Promise<Blob>;
   decodeImpl?: DecodeImpl;
+  decodeAllImpl?: DecodeAllImpl;
   decodedImage?: DecodedImage;
 }): void {
   mockState.renderAndEncodeMock.mockReset();
   mockState.renderAndEncodeMock.mockImplementation(overrides?.renderAndEncode ?? (async () => defaultBlob()));
   mockState.assertEncodeEnvironmentMock.mockReset();
   mockState.assertEncodeCapabilityMock.mockReset();
+  mockState.assertBackgroundColorMock.mockReset();
   mockState.decoderInstances.length = 0;
   mockState.decodeImpl = overrides?.decodeImpl ?? null;
+  mockState.decodeAllImpl = overrides?.decodeAllImpl ?? null;
   mockState.initializeShouldThrow = false;
   mockState.initializeThrowValue = null;
   nativeMockState.refused = false;
@@ -188,4 +229,25 @@ export function expectNoEffectiveResize(carrier: unknown): void {
   for (const knob of ['maxWidth', 'maxHeight', 'scale'] as const) {
     expect(carrierObject[knob], `resize carrier must not carry an effective ${knob}`).toBeUndefined();
   }
+}
+
+/**
+ * The shared "rejected before decode" assertion for the convert suites: a
+ * typed error with the expected code (plus an optional message pattern), zero
+ * decoder instances, and zero render calls. Extracted from two copies that had
+ * already drifted in assertion style.
+ */
+export async function expectRejectedUpFront(
+  promise: Promise<unknown>,
+  code: string,
+  messagePart?: RegExp
+): Promise<void> {
+  const error = await promise.catch((e) => e);
+  expect(error).toBeInstanceOf(HeicConverterError);
+  expect((error as HeicConverterError).code).toBe(code);
+  if (messagePart) {
+    expect((error as Error).message).toMatch(messagePart);
+  }
+  expect(mockState.decoderInstances).toHaveLength(0);
+  expect(mockState.renderAndEncodeMock).not.toHaveBeenCalled();
 }

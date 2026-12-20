@@ -17,12 +17,27 @@ export const Messages = {
     `Quality must be a number between 0.0 and 1.0, got: ${value}`,
   BooleanOptionInvalid: (name: string, value: unknown): string =>
     `${name} must be a boolean, got: ${value}`,
+  NativeDecodeInvalid: (value: unknown): string =>
+    `nativeDecode must be true, false, or 'auto', got: ${value}`,
+  ColorSpaceInvalid: (value: unknown): string =>
+    `colorSpace must be 'srgb' or 'display-p3', got: ${value}`,
+  BackgroundInvalid: (value: unknown): string =>
+    `background must be a non-empty CSS color string, got: ${value}`,
+  ExifInvalid: (detail: string): string => `Invalid exif option: ${detail}`,
+  PreserveExifInvalid: (value: unknown): string =>
+    `preserveExif must be true, false, or 'safe', got: ${value}`,
+  ExifRequiresPreserveExif:
+    "exif requires preserveExif: true or 'safe' so edited metadata is actually injected",
+  ExifFormatConflict: (format: string): string =>
+    `exif requires an EXIF-carrying target format (jpeg or png), got: ${format}`,
   UnsupportedInputType: (type: string): string =>
     `Unsupported input type. Expected Blob (incl. File), ArrayBuffer, or ArrayBufferView. Got: ${type}`,
   NotHeicInput: (brand: string): string =>
     `getHeicInfo requires a HEIC/HEIF container; detected ftyp major brand: ${brand}`,
   InspectLoadFailed: (message: string): string =>
     `Failed to load the container-inspection chunk (dist/inspect-walker-*.mjs): ${message}`,
+  LivpLoadFailed: (message: string): string =>
+    `Failed to load the Live Photo walker chunk (dist/livp-walker-*.mjs): ${message}`,
   MaxBytesInvalid: (value: unknown): string =>
     `maxBytes must be a positive integer, got: ${value}`,
   MaxBytesFormatConflict: (format: string): string =>
@@ -65,6 +80,9 @@ export const Messages = {
   ExifChunkLoadWarning:
     '@keeratita/heic-converter: the EXIF injector chunk could not be loaded — converted without ' +
     'metadata; serve every file in dist/ together, with dist/exif-*.mjs as JavaScript.',
+  ExifStripWithheldWarning:
+    '@keeratita/heic-converter: the requested EXIF strip could not be verified on this input — ' +
+    'EXIF injection is withheld, so the output carries no EXIF metadata.',
   ScaleInvalid: (value: unknown): string =>
     `Scale must be a positive finite number, got: ${value}`,
   MaxWidthInvalid: (value: unknown): string =>
@@ -116,6 +134,13 @@ export const Messages = {
     `HEIC decoding failed (no result returned; input: ${bytes} bytes — is the file truncated or empty?)`,
   DecodeFailedWithDetail: (detail: string, bytes: number): string =>
     `HEIC decoding failed: ${detail} (input: ${bytes} bytes)`,
+  DecodeCountFailed: (bytes: number): string =>
+    `Failed to enumerate the images in the HEIC data (${bytes} bytes — is the container truncated or malformed?)`,
+  DecodeImageFailed: (index: number, total: number, message: string): string =>
+    `HEIC decoding failed at image ${index} of ${total}: ${message}`,
+  DecodeAllPayloadExceeded: (bytes: number, budget: number, images: number): string =>
+    `HEIC decoding failed: the multi-image payload budget was exceeded — ${images} image(s) decoded, ` +
+    `${bytes} of ${budget} bytes (the container is adversarial or the collection is unusually large)`,
   DecodeFaulted: (bytes: number): string =>
     `Decoder faulted on a ${bytes}-byte image (out of memory, or a corrupted WebAssembly instance); retry — a faulted pooled decoder is discarded, not reused`,
   ProgressCallbackThrew: (message: string): string =>

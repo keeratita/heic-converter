@@ -11,6 +11,7 @@ vi.mock('../../src/render/canvas', async (importOriginal) => {
     renderAndEncode: mockState.renderAndEncodeMock,
     assertEncodeEnvironment: mockState.assertEncodeEnvironmentMock,
     assertEncodeCapability: mockState.assertEncodeCapabilityMock,
+    assertBackgroundColor: mockState.assertBackgroundColorMock,
   };
 });
 
@@ -46,6 +47,30 @@ describe('convertHeic - native decode strategy', () => {
     expect(nativeMockState.instances[0].free).toHaveBeenCalledOnce();
     // libheif was never paid for.
     expect(mockState.decoderInstances).toHaveLength(0);
+  });
+
+  it('treats the probe-first "auto" value like an opt-in true', async () => {
+    await expect(convertHeic(INPUT, { nativeDecode: 'auto' })).resolves.toBeInstanceOf(Blob);
+    expect(nativeMockState.instances).toHaveLength(1);
+    expect(mockState.decoderInstances).toHaveLength(0);
+  });
+
+  it('falls back for "auto" on a decode-class failure without marking the realm', async () => {
+    nativeMockState.decodeShouldThrow = true;
+    await expect(convertHeic(INPUT, { nativeDecode: 'auto' })).resolves.toBeInstanceOf(Blob);
+    expect(nativeMockState.markRefused).not.toHaveBeenCalled();
+    expect(mockState.decoderInstances).toHaveLength(1);
+  });
+
+  it('pins the libheif path for "auto" + preserveExif', async () => {
+    await expect(
+      convertHeic(INPUT, { nativeDecode: 'auto', preserveExif: true })
+    ).resolves.toBeInstanceOf(Blob);
+    await expect(
+      convertHeic(INPUT, { nativeDecode: 'auto', preserveExif: 'safe' })
+    ).resolves.toBeInstanceOf(Blob);
+    expect(nativeMockState.instances).toHaveLength(0);
+    expect(mockState.decoderInstances).toHaveLength(2);
   });
 
   it('falls back to libheif when the native decode fails, without poisoning the refusal cache', async () => {
@@ -166,6 +191,7 @@ describe('convertHeic - native decode strategy', () => {
 
   it.each([
     ['preserveExif (native yields no Exif item)', { preserveExif: true }],
+    ['preserveExif "safe" (the preset needs the Exif item to strip)', { preserveExif: 'safe' as const }],
     ['applyOrientation: false (native cannot report stored geometry)', { applyOrientation: false }],
   ])('pins the libheif path for %s even when opted in', async (_label, options) => {
     await expect(convertHeic(INPUT, { nativeDecode: true, ...options })).resolves.toBeInstanceOf(Blob);
@@ -189,19 +215,35 @@ describe('convertHeic - native decode strategy', () => {
     expect(injected.free).not.toHaveBeenCalled(); // never free an injected decoder
   });
 
-  it('never touches the native chunk when the flag is off', async () => {
-    await convertHeic(INPUT);
+  it('never touches the native chunk when the flag is explicitly off', async () => {
+    // After the native-first default flip an ABSENT flag is the native
+    // posture — only an explicit `false` pins libheif without a native
+    // attempt.
+    await convertHeic(INPUT, { nativeDecode: false });
     await convertHeic(INPUT, { nativeDecode: false });
     expect(nativeMockState.isRefused).not.toHaveBeenCalled();
     expect(nativeMockState.instances).toHaveLength(0);
     expect(mockState.decoderInstances).toHaveLength(2);
   });
 
-  it('rejects a non-boolean nativeDecode with invalid_input', async () => {
-    const error = await convertHeic(INPUT, { nativeDecode: 'yes' as unknown as boolean }).catch((e) => e);
+  it('defaults to the native-first posture when the flag is absent', async () => {
+    await expect(convertHeic(INPUT)).resolves.toBeInstanceOf(Blob);
+    expect(nativeMockState.instances).toHaveLength(1);
+    expect(mockState.decoderInstances).toHaveLength(0); // native won; libheif never paid
+  });
+
+  it.each([
+    ['a string', 'yes'],
+    ['a number', 1],
+    ['null', null],
+    ['an object', {}],
+  ])('rejects nativeDecode: %s with invalid_input', async (_label, value) => {
+    const error = await convertHeic(INPUT, {
+      nativeDecode: value as unknown as boolean,
+    }).catch((e) => e);
     expect(error).toBeInstanceOf(HeicConverterError);
     expect((error as HeicConverterError).code).toBe('invalid_input');
-    expect((error as Error).message).toContain('nativeDecode must be a boolean');
+    expect((error as Error).message).toContain("nativeDecode must be true, false, or 'auto'");
   });
 
   it('bypasses the reuseDecoders pool so nativeDecode is not silently defeated', async () => {
@@ -220,6 +262,18 @@ describe('convertHeic - native decode strategy', () => {
     expect(mockState.decoderInstances).toHaveLength(0); // pool never leased
   });
 
+  it('bypasses the reuseDecoders pool for "auto" batches too', async () => {
+    await expect(
+      convertMany([new Uint8Array([1]), new Uint8Array([2])], {
+        reuseDecoders: true,
+        nativeDecode: 'auto',
+        concurrency: 1,
+      })
+    ).resolves.toHaveLength(2);
+    expect(nativeMockState.instances).toHaveLength(2);
+    expect(mockState.decoderInstances).toHaveLength(0);
+  });
+
   it('pools libheif for reuseDecoders batches whose nativeDecode is policy-pinned to libheif', async () => {
     // `preserveExif` pins every item to the libheif path, so leasing is safe —
     // the pool only stands down when the native path is actually eligible.
@@ -233,6 +287,80 @@ describe('convertHeic - native decode strategy', () => {
     ).resolves.toHaveLength(2);
     expect(nativeMockState.instances).toHaveLength(0);
     expect(mockState.decoderInstances).toHaveLength(1); // one leased instance, reused
+  });
+
+  it('pools libheif for reuseDecoders batches pinned by preserveExif "safe"', async () => {
+    // The `'safe'` preset strips GPS/serial from the Exif item, which only
+    // the libheif path produces — the eligibility guard must treat it as
+    // pinned, not native-eligible.
+    await expect(
+      convertMany([new Uint8Array([1]), new Uint8Array([2])], {
+        reuseDecoders: true,
+        nativeDecode: true,
+        preserveExif: 'safe',
+        concurrency: 1,
+      })
+    ).resolves.toHaveLength(2);
+    expect(nativeMockState.instances).toHaveLength(0);
+    expect(mockState.decoderInstances).toHaveLength(1); // one leased instance, reused
+  });
+
+  it('pools libheif for reuseDecoders batches with DEFAULT options (native not explicitly selected)', async () => {
+    // The flip makes absent `nativeDecode` native-eligible for single
+    // conversions, but a reuseDecoders batch must NOT pay a failed native
+    // attempt per item: the pool decision consults `batchPoolEligible`,
+    // which pools unless native is EXPLICITLY selected and eligible.
+    await expect(
+      convertMany([new Uint8Array([1]), new Uint8Array([2])], {
+        reuseDecoders: true,
+        concurrency: 1,
+      })
+    ).resolves.toHaveLength(2);
+    expect(nativeMockState.instances).toHaveLength(0);
+    expect(mockState.decoderInstances).toHaveLength(1); // one leased instance, reused
+  });
+
+  it('pools libheif for reuseDecoders batches with an explicit false flag', async () => {
+    await expect(
+      convertMany([new Uint8Array([1]), new Uint8Array([2])], {
+        reuseDecoders: true,
+        nativeDecode: false,
+        concurrency: 1,
+      })
+    ).resolves.toHaveLength(2);
+    expect(nativeMockState.instances).toHaveLength(0);
+    expect(mockState.decoderInstances).toHaveLength(1);
+  });
+
+  it('pools libheif for reuseDecoders batches pinned by applyOrientation: false even with explicit native', async () => {
+    await expect(
+      convertMany([new Uint8Array([1]), new Uint8Array([2])], {
+        reuseDecoders: true,
+        nativeDecode: 'auto',
+        applyOrientation: false,
+        concurrency: 1,
+      })
+    ).resolves.toHaveLength(2);
+    expect(nativeMockState.instances).toHaveLength(0);
+    expect(mockState.decoderInstances).toHaveLength(1);
+  });
+
+  it('never pools when an injected decoder is present', async () => {
+    const injected = {
+      initialize: vi.fn(async () => undefined),
+      decode: vi.fn(async () => ({ width: 1, height: 1, data: new Uint8ClampedArray([0, 0, 0, 255]) })),
+      free: vi.fn(),
+    };
+    await expect(
+      convertMany([new Uint8Array([1]), new Uint8Array([2])], {
+        reuseDecoders: true,
+        decoder: injected,
+        concurrency: 1,
+      })
+    ).resolves.toHaveLength(2);
+    expect(nativeMockState.instances).toHaveLength(0);
+    expect(mockState.decoderInstances).toHaveLength(0); // the caller owns it
+    expect(injected.free).not.toHaveBeenCalled();
   });
 
   it('frees the native decoder after decode and again on failure paths', async () => {

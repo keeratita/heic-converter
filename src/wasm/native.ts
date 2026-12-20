@@ -2,10 +2,12 @@ import { HeicConverterError } from '../errors';
 import type { DecodedImage, IHeicDecoder } from '../types';
 
 /**
- * Platform-native HEIC decoding — the Strategy behind `nativeDecode: true`.
- * On HEIC-capable hosts (Safari/iOS, Edge, Windows) ImageIO decodes in
- * hardware and the bundled libheif payload is never fetched. Dynamic-import
- * only, so hosts that never opt in never download this chunk.
+ * Platform-native HEIC decoding — the Strategy behind the native-first
+ * default (`nativeDecode: true | 'auto'`, and the default itself). On
+ * HEIC-capable hosts (Safari/iOS, Edge, Windows) ImageIO decodes in hardware
+ * and the bundled libheif payload is never fetched. Dynamic-import only, so
+ * hosts that pin libheif (`nativeDecode: false`, or a `preserveExif`/
+ * `applyOrientation` pinning option) never download this chunk.
  */
 
 /**
@@ -42,15 +44,16 @@ export function isNativeHeicRefused(): boolean {
 /**
  * @internal Record an environment-class native failure so later calls skip
  * the attempt. The once-only warn is the breadcrumb: without it the page
- * silently loses the opt-in with nothing naming the cause.
+ * silently loses the native-first default with nothing naming the cause.
  */
 export function markNativeHeicRefused(): void {
   nativeHeicRefused = true;
   if (!refusedWarned) {
     refusedWarned = true;
     console.warn(
-      '@keeratita/heic-converter: native HEIC decoding is unavailable in this environment — ' +
-        'nativeDecode conversions will use the bundled decoder on this page.'
+      '@keeratita/heic-converter: native HEIC decoding is unavailable in this environment ' +
+        '(missing createImageBitmap or OffscreenCanvas) — conversions will use the bundled ' +
+        'decoder on this page.'
     );
   }
 }
