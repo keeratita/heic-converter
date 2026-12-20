@@ -9,6 +9,7 @@ import {
   handCraftedMov,
   patchU16,
   patchU32,
+  patchU32be,
   findEocdOffset,
   findCdOffset,
 } from './helpers/livp-zip';
@@ -438,9 +439,11 @@ describe('heicFromLivp — contentIdentifier', () => {
   });
 
   it('omits the field on malformed MOV metadata without failing extraction', async () => {
-    // keys count past the cap → parseQKeys bails.
+    // keys count past the cap → parseQKeys bails. NB: the count field is a
+    // QuickTime integer — patch it with the BE writer (the LE patcher would
+    // land the value byteswapped and the cap would not fire).
     const badCount = buildMov(UUID);
-    patchU32(badCount, indexOfFourcc(badCount, 'keys') + 8, 0x10000);
+    patchU32be(badCount, indexOfFourcc(badCount, 'keys') + 8, 0x10000);
     expect((await heicFromLivp(zipWithMov(badCount))).contentIdentifier).toBeUndefined();
 
     // data atom with a foreign type → findDataAtom bails, item skipped.
@@ -467,7 +470,9 @@ describe('heicFromLivp — contentIdentifier', () => {
   it('covers the QuickTime reader internals with hand-crafted atoms', async () => {
     const KEY = 'com.apple.quicktime.content.identifier';
     const u32b = (v: number): Uint8Array =>
-      new Uint8Array([v & 0xff, (v >>> 8) & 0xff, (v >>> 16) & 0xff, (v >>> 24) & 0xff]);
+      // Big-endian, as every QuickTime integer is — the "b" is real here
+      // (the pre-fix copy wrote little-endian, pinning the wrong shape).
+      new Uint8Array([(v >>> 24) & 0xff, (v >>> 16) & 0xff, (v >>> 8) & 0xff, v & 0xff]);
     const asciiB = (str: string): Uint8Array => Uint8Array.from(str, (c) => c.charCodeAt(0));
     const concatB = (...parts: Uint8Array[]): Uint8Array => {
       const out = new Uint8Array(parts.reduce((n, part) => n + part.length, 0));
@@ -561,7 +566,10 @@ describe('heicFromLivp — contentIdentifier', () => {
     ]);
     expect((await heicFromLivp(zipWithMov(keyedWithoutData))).contentIdentifier).toBeUndefined();
 
-    // Keyed item too small for even the 8-byte header: the walk bails.
+    // Keyed item whose content is shorter than the minimum data atom: the
+    // key index matches, then findDataAtom bails on its 16-byte extent and
+    // the item is skipped. (The `size < 8` walk bail is pinned separately by
+    // the badItem patch above — this row is 10 bytes, over that threshold.)
     const stubItem = handCraftedMov([
       keysAtom([keyEntry(KEY)]),
       qtAtom('ilst', concatB(u32b(10), u32b(1), new Uint8Array(2))),
@@ -588,6 +596,44 @@ describe('heicFromLivp — contentIdentifier', () => {
       qtAtom('ilst', ilstItem(1, dataAtom(UUID, 1000))),
     ]);
     expect((await heicFromLivp(zipWithMov(overrunData))).contentIdentifier).toBeUndefined();
+  });
+
+  it('resolves only big-endian MOVs — the LE-negative control', async () => {
+    // The pre-fix reader reused the ZIP parser's little-endian readers for
+    // every QuickTime integer, so the fixtures shared the wrong endianness
+    // and contentIdentifier was silently undefined on every real (big-endian)
+    // Apple MOV — the exact symptom the layout fix was meant to cure, just
+    // with endianness instead of atom layout as the cause. This row pins the
+    // boundary: an LE-constructed MOV (the pre-fix shape) resolves to
+    // nothing, while the BE builders (buildMov/qtAtom, the hand-crafted rows
+    // above, and the regenerated committed fixture) resolve.
+    const le16 = (v: number): Uint8Array => new Uint8Array([v & 0xff, (v >> 8) & 0xff]);
+    const le32 = (v: number): Uint8Array =>
+      new Uint8Array([v & 0xff, (v >>> 8) & 0xff, (v >>> 16) & 0xff, (v >>> 24) & 0xff]);
+    const leAscii = (s: string): Uint8Array => Uint8Array.from(s, (c) => c.charCodeAt(0));
+    const leConcat = (...parts: Uint8Array[]): Uint8Array => {
+      const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+      let o = 0;
+      for (const p of parts) {
+        out.set(p, o);
+        o += p.length;
+      }
+      return out;
+    };
+    const leAtom = (type: string, payload: Uint8Array): Uint8Array =>
+      leConcat(le32(8 + payload.length), leAscii(type), payload);
+    const nameBytes = leAscii('com.apple.quicktime.content.identifier');
+    const keys = leAtom(
+      'keys',
+      leConcat(le32(0), le32(1), le32(8 + nameBytes.length), leAscii('mdta'), nameBytes)
+    );
+    const data = leAtom('data', leConcat(le32(1), le16(0), le16(0), leAscii(UUID)));
+    const item = leConcat(le32(8 + data.length), le32(1), data);
+    const leMov = leConcat(
+      leAtom('ftyp', leConcat(leAscii('qt  '), le32(0), leAscii('qt  '))),
+      leAtom('moov', leAtom('meta', leConcat(le32(0), keys, leAtom('ilst', item))))
+    );
+    expect((await heicFromLivp(zipWithMov(leMov))).contentIdentifier).toBeUndefined();
   });
 });
 

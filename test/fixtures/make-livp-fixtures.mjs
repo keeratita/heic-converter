@@ -23,6 +23,13 @@ const still = new Uint8Array(readFileSync(join(here, 'example.heic')));
 
 const u16 = (v) => new Uint8Array([v & 0xff, (v >>> 8) & 0xff]);
 const u32 = (v) => new Uint8Array([v & 0xff, (v >>> 8) & 0xff, (v >>> 16) & 0xff, (v >>> 24) & 0xff]);
+// QuickTime/ISO-BMFF atom fields are big-endian (network byte order); the ZIP
+// writers above are little-endian. The walker reads every QT integer
+// big-endian (u32be in src/livp-walker.ts) — the MOV writers below must
+// match or the fixture would pin the wrong shape again.
+const u16be = (v) => new Uint8Array([(v >>> 8) & 0xff, v & 0xff]);
+const u32be = (v) =>
+  new Uint8Array([(v >>> 24) & 0xff, (v >>> 16) & 0xff, (v >>> 8) & 0xff, v & 0xff]);
 const ascii = (s) => Uint8Array.from(s, (c) => c.charCodeAt(0));
 const concat = (...parts) => {
   const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
@@ -33,7 +40,7 @@ const concat = (...parts) => {
   }
   return out;
 };
-const atom = (type, payload) => concat(u32(8 + payload.length), ascii(type), payload);
+const atom = (type, payload) => concat(u32be(8 + payload.length), ascii(type), payload);
 
 /**
  * Minimal well-formed ZIP: local headers + central directory + EOCD.
@@ -105,15 +112,15 @@ function buildZip(entries) {
 /** Minimal MOV carrying the ContentIdentifier key — the real Apple shape:
  *  `meta` nested inside `moov`, keyed ilst items with the index as type. */
 function buildMov(contentIdentifier) {
-  const ftyp = atom('ftyp', concat(ascii('qt  '), u32(0), ascii('qt  ')));
+  const ftyp = atom('ftyp', concat(ascii('qt  '), u32be(0), ascii('qt  ')));
   const nameBytes = ascii('com.apple.quicktime.content.identifier');
-  const keys = atom('keys', concat(u32(0), u32(1), u32(8 + nameBytes.length), ascii('mdta'), nameBytes));
+  const keys = atom('keys', concat(u32be(0), u32be(1), u32be(8 + nameBytes.length), ascii('mdta'), nameBytes));
   const valueBytes = ascii(contentIdentifier);
-  const data = atom('data', concat(u32(1), u16(0), u16(0), valueBytes));
-  const item = concat(u32(8 + data.length), u32(1), data);
+  const data = atom('data', concat(u32be(1), u16be(0), u16be(0), valueBytes));
+  const item = concat(u32be(8 + data.length), u32be(1), data);
   const ilst = atom('ilst', item);
-  const hdlr = atom('hdlr', concat(u32(0), ascii('mdta'), new Uint8Array(8)));
-  const meta = atom('meta', concat(u32(0), hdlr, keys, ilst));
+  const hdlr = atom('hdlr', concat(u32be(0), ascii('mdta'), new Uint8Array(8)));
+  const meta = atom('meta', concat(u32be(0), hdlr, keys, ilst));
   return concat(ftyp, atom('moov', meta));
 }
 

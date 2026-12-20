@@ -32,6 +32,13 @@ export interface LivpZipEntry {
 const u16 = (v: number): Uint8Array => new Uint8Array([v & 0xff, (v >> 8) & 0xff]);
 const u32 = (v: number): Uint8Array =>
   new Uint8Array([v & 0xff, (v >>> 8) & 0xff, (v >>> 16) & 0xff, (v >>> 24) & 0xff]);
+// QuickTime/ISO-BMFF atom fields are big-endian (network byte order); the ZIP
+// writers above are little-endian. The two formats must not share writers —
+// the walker reads every QT integer big-endian (u32be in src/livp-walker.ts),
+// and the LE-negative control test in livp.test.ts pins the boundary.
+const u16be = (v: number): Uint8Array => new Uint8Array([(v >> 8) & 0xff, v & 0xff]);
+const u32be = (v: number): Uint8Array =>
+  new Uint8Array([(v >>> 24) & 0xff, (v >>> 16) & 0xff, (v >>> 8) & 0xff, v & 0xff]);
 const ascii = (s: string): Uint8Array => Uint8Array.from(s, (c) => c.charCodeAt(0));
 const concat = (...parts: Uint8Array[]): Uint8Array => {
   const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
@@ -130,6 +137,15 @@ export const patchU32 = (bytes: Uint8Array, at: number, value: number): void => 
   bytes[at + 2] = (value >>> 16) & 0xff;
   bytes[at + 3] = (value >>> 24) & 0xff;
 };
+// QuickTime atom fields are big-endian — patching one needs a BE writer (the
+// LE patcher above is for ZIP fields; sharing the writers would pin the wrong
+// endianness, which is exactly the failure the LE-negative control pins).
+export const patchU32be = (bytes: Uint8Array, at: number, value: number): void => {
+  bytes[at] = (value >>> 24) & 0xff;
+  bytes[at + 1] = (value >>> 16) & 0xff;
+  bytes[at + 2] = (value >>> 8) & 0xff;
+  bytes[at + 3] = value & 0xff;
+};
 
 /** Offset of the EOCD signature (or -1). */
 export function findEocdOffset(bytes: Uint8Array): number {
@@ -156,7 +172,7 @@ export function findCdOffset(bytes: Uint8Array): number {
 const CONTENT_IDENTIFIER_KEY = 'com.apple.quicktime.content.identifier';
 
 function atom(type: string, payload: Uint8Array): Uint8Array {
-  return concat(u32(8 + payload.length), ascii(type), payload);
+  return concat(u32be(8 + payload.length), ascii(type), payload);
 }
 
 /**
@@ -169,31 +185,33 @@ function atom(type: string, payload: Uint8Array): Uint8Array {
  * the real Apple Live Photo shape — `meta` nested inside `moov` (ExifTool's
  * Movie table + the forum14874 real-sample dump); the default is the
  * top-level ISO-BMFF placement (ExifTool's Main table). The walker accepts
- * both.
+ * both. All atom integers are written big-endian (network byte order), as in
+ * real QuickTime files — the ZIP writers in this module stay little-endian;
+ * the two formats must not share writers (see the boundary comment above).
  */
 export function buildMov(
   contentIdentifier?: string,
   options?: { nestMetaInMoov?: boolean }
 ): Uint8Array {
-  const ftyp = atom('ftyp', concat(ascii('qt  '), u32(0), ascii('qt  ')));
-  const metaChildren: Uint8Array[] = [atom('hdlr', concat(u32(0), ascii('mdta'), new Uint8Array(8)))];
+  const ftyp = atom('ftyp', concat(ascii('qt  '), u32be(0), ascii('qt  ')));
+  const metaChildren: Uint8Array[] = [atom('hdlr', concat(u32be(0), ascii('mdta'), new Uint8Array(8)))];
   if (contentIdentifier !== undefined) {
     const nameBytes = ascii(CONTENT_IDENTIFIER_KEY);
     const keys = atom(
       'keys',
-      concat(u32(0), u32(1), u32(8 + nameBytes.length), ascii('mdta'), nameBytes)
+      concat(u32be(0), u32be(1), u32be(8 + nameBytes.length), ascii('mdta'), nameBytes)
     );
     const valueBytes = ascii(contentIdentifier);
     // data atom payload: [format u32][locale u16][region u16][value]; the
     // atom wrapper adds the 16-byte header (size+type+those 8 bytes).
-    const data = atom('data', concat(u32(1), u16(0), u16(0), valueBytes));
+    const data = atom('data', concat(u32be(1), u16be(0), u16be(0), valueBytes));
     // Keyed item: the 1-based key index occupies the TYPE field; the
     // content begins directly with the data atom.
-    const item = concat(u32(8 + data.length), u32(1), data);
+    const item = concat(u32be(8 + data.length), u32be(1), data);
     const ilst = atom('ilst', item);
     metaChildren.push(keys, ilst);
   }
-  const meta = atom('meta', concat(u32(0), ...metaChildren));
+  const meta = atom('meta', concat(u32be(0), ...metaChildren));
   if (options?.nestMetaInMoov === true) {
     return concat(ftyp, atom('moov', meta));
   }
@@ -209,6 +227,6 @@ export function buildMov(
 export const qtAtom = atom;
 export const handCraftedMov = (children: Uint8Array[]): Uint8Array =>
   concat(
-    qtAtom('ftyp', concat(ascii('qt  '), u32(0), ascii('qt  '))),
-    qtAtom('meta', concat(u32(0), ...children))
+    qtAtom('ftyp', concat(ascii('qt  '), u32be(0), ascii('qt  '))),
+    qtAtom('meta', concat(u32be(0), ...children))
   );

@@ -71,6 +71,16 @@ function u32(b: Uint8Array, o: number): number {
   return (b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24)) >>> 0;
 }
 
+// QuickTime/ISO-BMFF atom fields are big-endian (network byte order) — the
+// ZIP parser above is little-endian, and the two formats must not share
+// readers. The QuickTime section below reads every integer through this one;
+// the LE-negative control test in livp.test.ts pins the boundary (an
+// LE-constructed MOV resolves to nothing — the pre-fix state shipped a DOA
+// contentIdentifier because the QT section reused the ZIP's LE readers).
+function u32be(b: Uint8Array, o: number): number {
+  return ((b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]) >>> 0;
+}
+
 function fourcc(b: Uint8Array, o: number): string {
   return String.fromCharCode(b[o], b[o + 1], b[o + 2], b[o + 3]);
 }
@@ -410,7 +420,7 @@ interface AtomRef {
 function findAtom(b: Uint8Array, start: number, end: number, type: string): AtomRef | null {
   let pos = start;
   while (pos + 8 <= end) {
-    const size = u32(b, pos);
+    const size = u32be(b, pos);
     if (size < 8 || pos + size > end) return null;
     if (fourcc(b, pos + 4) === type) {
       return { content: pos + 8, end: pos + size };
@@ -428,13 +438,13 @@ function findAtom(b: Uint8Array, start: number, end: number, type: string): Atom
  */
 function parseQKeys(b: Uint8Array, atom: AtomRef): string[] | null {
   if (atom.content + 8 > atom.end) return null;
-  const count = u32(b, atom.content + 4);
+  const count = u32be(b, atom.content + 4);
   if (count > MAX_QT_KEYS) return null;
   const names: string[] = [];
   let pos = atom.content + 8;
   for (let i = 0; i < count; i++) {
     if (pos + 8 > atom.end) return null;
-    const len = u32(b, pos);
+    const len = u32be(b, pos);
     if (len < 8 || pos + len > atom.end) return null;
     let name = '';
     for (let o = pos + 8; o < pos + len; o++) {
@@ -487,9 +497,9 @@ function readContentIdentifier(mov: Uint8Array): string | undefined {
   // advances `pos` by ≥ 8 bytes).
   let pos = ilst.content;
   while (pos + 8 <= ilst.end) {
-    const size = u32(mov, pos);
+    const size = u32be(mov, pos);
     if (size < 8 || pos + size > ilst.end) return undefined;
-    const keyIndex = u32(mov, pos + 4);
+    const keyIndex = u32be(mov, pos + 4);
     if (keyIndex === targetIndex + 1) {
       const data = findDataAtom(mov, pos + 8, pos + size);
       if (data !== undefined) return data;
@@ -507,7 +517,7 @@ function readContentIdentifier(mov: Uint8Array): string | undefined {
  */
 function findDataAtom(b: Uint8Array, start: number, limit: number): string | undefined {
   if (start + 16 > limit) return undefined;
-  const size = u32(b, start);
+  const size = u32be(b, start);
   // The extent check subsumes the payload-end check below (payloadEnd is
   // exactly start + size), so one guard covers both.
   if (size < 16 || start + size > limit) return undefined;
