@@ -29,6 +29,7 @@ import type {
   ConvertOptions,
   ConvertResult,
   DecodedImage,
+  DepthPlane,
   HeicInput,
   IHeicDecoder,
   OutputShape,
@@ -335,6 +336,28 @@ export async function convertHeic<S extends OutputShape = 'blob'>(
 
     // Pixel data is heap-independent (see LibheifDecoder), so freeing the
     // decoder here is safe.
+    // Depth probe before the free: the probe needs a live decoder, and only
+    // when the user asked for depth adjustment without forcing the matte.
+    // Probe failure or absence degrades to the matte/uniform paths — a
+    // conversion never dies on a missing depth source.
+    let depthPlane: DepthPlane | null = null;
+    if (options?.adjustments !== undefined && options.adjustments.depthSource !== 'mask') {
+      try {
+        if (typeof decoder.decodeDepth === 'function') {
+          depthPlane = await decoder.decodeDepth(buffer);
+        } else {
+          const probe = new LibheifDecoder();
+          try {
+            await probe.initialize();
+            depthPlane = await probe.decodeDepth(buffer);
+          } finally {
+            probe.free();
+          }
+        }
+      } catch {
+        depthPlane = null;
+      }
+    }
     freeDecoder();
     throwIfAborted(signal);
 
@@ -395,6 +418,7 @@ export async function convertHeic<S extends OutputShape = 'blob'>(
             colorSpace: options?.colorSpace,
             background: options?.background,
             adjustments: options?.adjustments,
+            ...(depthPlane !== null ? { depthPlane } : {}),
           }
         : undefined;
     const renderTail =

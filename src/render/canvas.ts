@@ -1,4 +1,4 @@
-import type { CropOptions, DecodedImage, ImageAdjustments, ImageFormat, ResizeOptions } from '../types';
+import type { CropOptions, DecodedImage, DepthPlane, ImageAdjustments, ImageFormat, ResizeOptions } from '../types';
 import { Messages } from '../messages/core';
 import { HeicConverterError } from '../errors';
 import { throwIfAborted, validateCrop, validateFormat, validateResize } from '../validate';
@@ -297,6 +297,13 @@ export interface RenderOptions {
   colorSpace?: 'srgb' | 'display-p3';
   background?: string;
   adjustments?: ImageAdjustments;
+  /**
+   * The container's decoded depth plane when the caller probed one (see
+   * `IHeicDecoder.decodeDepth`); the depth-weighted blur grades per pixel
+   * from it. Null/absent falls back to the painted matte, then the uniform
+   * sweep.
+   */
+  depthPlane?: DepthPlane | null;
 }
 
 /**
@@ -690,7 +697,7 @@ export async function renderAndEncode(
     // conversion that simply never asked for one.
     const depthModule = await import('./depth-blur').catch(() => null);
     if (depthModule) {
-      depthModule.applyDepthBlur(ctx, canvas, adjustments);
+      depthModule.applyDepthBlur(ctx, canvas, adjustments, renderOptions?.depthPlane ?? null);
     } else {
       notifyDepthBlurChunkLoadFailure();
     }

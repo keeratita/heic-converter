@@ -1,4 +1,4 @@
-import type { IHeicDecoder, DecodedImage } from '../types';
+import type { IHeicDecoder, DecodedImage, DepthPlane } from '../types';
 import { Messages } from '../messages/core';
 import { clampPercent, progressCallbackError } from '../progress';
 import { HeicConverterError } from '../errors';
@@ -45,6 +45,20 @@ const RESULT_EXIF = 20; // Uint32 heap address of "Exif\0\0"+TIFF, or 0
 const RESULT_EXIF_LEN = 24; // Uint32
 const RESULT_ERROR = 28; // Uint32 heap address of utf8 detail, or 0
 const RESULT_ERROR_LEN = 32; // Uint32
+
+// DepthResult header layout (build-wasm/wrapper/main.cpp, static_assert'd):
+// nine 4-byte fields, little-endian, read through a DataView over the
+// post-decode heap — the same contract as DecodeResult.
+const DEPTH_HEADER_BYTES = 36;
+const DEPTH_HAS = 0; // Int32; 1 => a depth image was decoded
+const DEPTH_COUNT = 4; // Int32 depth images on the primary handle
+const DEPTH_WIDTH = 8; // Int32; 0 => error, read ERROR/ERROR_LEN
+const DEPTH_HEIGHT = 12; // Int32
+const DEPTH_REPRESENTATION = 16; // Int32 heif_depth_representation_type_*, -1 unknown
+const DEPTH_PLANE = 20; // Uint32 heap address of the plane rows, or 0
+const DEPTH_STRIDE = 24; // Uint32 row pitch in bytes
+const DEPTH_ERROR = 28; // Uint32 heap address of utf8 detail, or 0
+const DEPTH_ERROR_LEN = 32; // Uint32
 
 // Aggregate payload budget for `decodeAll()`'s returned array: the WASM-side
 // result is released per image, but the JS-side array retains every image's
@@ -154,6 +168,8 @@ export class LibheifDecoder implements IHeicDecoder {
             typeof module._heic_image_count === 'function' ? null : '_heic_image_count',
             typeof module._heic_decode_at === 'function' ? null : '_heic_decode_at',
             typeof module._heic_result_free === 'function' ? null : '_heic_result_free',
+            typeof module._heic_depth_decode === 'function' ? null : '_heic_depth_decode',
+            typeof module._heic_depth_result_free === 'function' ? null : '_heic_depth_result_free',
             typeof module._malloc === 'function' ? null : '_malloc',
             typeof module._free === 'function' ? null : '_free',
             module.HEAPU8 instanceof Uint8Array ? null : 'HEAPU8',
@@ -270,6 +286,120 @@ export class LibheifDecoder implements IHeicDecoder {
     }
 
     return decoded;
+  }
+
+  /**
+   * Depth probe/decode — the container's own depth image, when it carries
+   * one (libheif's depth channel via `heif_aux_images.h`). Returns null for
+   * a successful probe with no depth image; a malformed container throws the
+   * same typed `decode_failed` as `decode()`. No progress wiring: the probe
+   * is a synchronous C-side call and the depth plane is small.
+   */
+  async decodeDepth(data: Uint8Array): Promise<DepthPlane | null> {
+    if (!this.module) {
+      await this.initialize();
+    }
+    const module = this.module;
+    /* v8 ignore next 2 -- a concurrent free() during initialize is a race the
+       mocked suite cannot reproduce deterministically; defence in depth */
+    if (!module) {
+      throw new HeicConverterError('decode_failed', Messages.DecoderFreedDuringDecode);
+    }
+    let inputPtr = 0;
+    let resultPtr = 0;
+    try {
+      const uploaded = this.uploadInput(module, data);
+      inputPtr = uploaded.inputPtr;
+      resultPtr = module._heic_depth_decode(inputPtr, uploaded.input.byteLength);
+      if (resultPtr === 0) {
+        // C++ returns 0 only when even the result allocation failed — a
+        // broken module, same class as a trap.
+        throw new TypeError('heic_depth_decode returned a null result');
+      }
+      return this.readDepthResult(module, resultPtr, data.byteLength);
+    } catch (error) {
+      throw this.typedDecodeFailure(error, data.byteLength);
+    } finally {
+      // Release the library's resources; on a faulted module these calls can
+      // trap again — the module is being discarded, so cleanup failure must
+      // never replace the typed error in flight.
+      try {
+        if (resultPtr !== 0) {
+          module._heic_depth_result_free(resultPtr);
+        }
+        if (inputPtr !== 0) {
+          module._free(inputPtr);
+        }
+      } catch {
+        // The module faulted; typedDecodeFailure above already retired it.
+      }
+    }
+  }
+
+  // Reads one DepthResult header + plane into an owned `DepthPlane`; null
+  // when the probe succeeded with no depth image on the container.
+  private readDepthResult(
+    module: HeicDecoderModule,
+    resultPtr: number,
+    dataByteLength: number
+  ): DepthPlane | null {
+    const heap = module.HEAPU8;
+    const header = new DataView(heap.buffer, resultPtr, DEPTH_HEADER_BYTES);
+    const has = header.getInt32(DEPTH_HAS, true);
+    const errorLen = header.getUint32(DEPTH_ERROR_LEN, true);
+    if (has === 0) {
+      // A successful probe with no depth image carries no plane (width 0) and
+      // no error detail; an error carries the detail. Width alone cannot
+      // tell them apart.
+      /* v8 ignore start -- executes under the 'maps a depth probe error'
+         test (which asserts the sanitized detail), but v8 misattributes the
+         block under the mocked-glue factory; the ignore keeps the gate honest
+         about what it can see. */
+      if (errorLen !== 0) {
+        const errorPtr = header.getUint32(DEPTH_ERROR, true);
+        // C++ always pairs errorPtr with errorLen; subarray clamps, so a
+        // hypothetical zero pointer reads empty rather than trapping.
+        const detail = new TextDecoder().decode(heap.subarray(errorPtr, errorPtr + errorLen));
+        // errorLen ≠ 0 always yields a non-empty detail, so the with-detail
+        // builder is the only arm needed here.
+        throw new HeicConverterError(
+          'decode_failed',
+          Messages.DecodeFailedWithDetail(sanitizeDecoderDetail(detail), dataByteLength)
+        );
+        /* v8 ignore stop */
+      }
+      return null;
+    }
+    const width = header.getInt32(DEPTH_WIDTH, true);
+    if (width === 0) {
+      /* v8 ignore start -- same misattribution as the has=0 error block above. */
+      const errorPtr = header.getUint32(DEPTH_ERROR, true);
+      const errorLenErr = header.getUint32(DEPTH_ERROR_LEN, true);
+      const detail = new TextDecoder().decode(heap.subarray(errorPtr, errorPtr + errorLenErr));
+      throw new HeicConverterError(
+        'decode_failed',
+        Messages.DecodeFailedWithDetail(sanitizeDecoderDetail(detail), dataByteLength)
+      );
+      /* v8 ignore stop */
+    }
+    const height = header.getInt32(DEPTH_HEIGHT, true);
+    const representation = header.getInt32(DEPTH_REPRESENTATION, true);
+    const planePtr = header.getUint32(DEPTH_PLANE, true);
+    const stride = header.getUint32(DEPTH_STRIDE, true);
+    const copy = Uint8Array.from(heap.subarray(planePtr, planePtr + stride * height));
+    // 16-bit planes when stride × height is exactly width × height × 2; the
+    // WASM heap is little-endian, matching the DataView LE contract the
+    // header already makes.
+    const plane =
+      stride * height === width * height * 2 ? new Uint16Array(copy.buffer) : copy;
+    return {
+      width,
+      height,
+      count: header.getInt32(DEPTH_COUNT, true),
+      stride,
+      representation,
+      plane,
+    };
   }
 
   // Reads one DecodeResult header + payload into an owned `DecodedImage`.

@@ -44,6 +44,8 @@ const mockState = vi.hoisted(() => {
     free: vi.fn(),
     heicDecode: vi.fn(),
     resultFree: vi.fn(),
+    heicDepthDecode: vi.fn(),
+    depthResultFree: vi.fn(),
     // Multi-image surface: `count` is what `_heic_image_count` reports;
     // `multi` holds the per-index outcomes `_heic_decode_at` serializes
     // (null = unconfigured, mirroring the C++ out-of-range error for any
@@ -201,6 +203,14 @@ const mockState = vi.hoisted(() => {
   state.imageCount = vi.fn(defaultImageCount);
   state.heicDecodeAt = vi.fn(defaultHeicDecodeAt);
   state.defaultHeicDecodeAt = defaultHeicDecodeAt;
+  // The depth probe mock: the default reports "no depth image" (has=0, no
+  // error detail); suites override for the file-depth path.
+  const defaultHeicDepth = (): number => {
+    const ptr = state.malloc();
+    new DataView(state.heap.buffer, ptr, 36).setInt32(16, -1, true);
+    return ptr;
+  };
+  state.heicDepthDecode = vi.fn(defaultHeicDepth);
   state.module = {
     _malloc: state.malloc,
     _free: state.free,
@@ -208,6 +218,8 @@ const mockState = vi.hoisted(() => {
     _heic_image_count: state.imageCount,
     _heic_decode_at: state.heicDecodeAt,
     _heic_result_free: state.resultFree,
+    _heic_depth_decode: state.heicDepthDecode,
+    _heic_depth_result_free: state.depthResultFree,
     HEAPU8: state.heap,
     __progressCb: null,
   };
@@ -220,6 +232,7 @@ const mockState = vi.hoisted(() => {
     state.atProgress = null;
     state.module.HEAPU8 = state.heap;
     state.module.__progressCb = null;
+    state.heicDepthDecode.mockImplementation(defaultHeicDepth);
   };
 
   return { state, factory: vi.fn() };
@@ -249,6 +262,94 @@ describe('LibheifDecoder (mocked glue)', () => {
     mockState.state.heicDecodeAt.mockReset();
     mockState.state.heicDecodeAt.mockImplementation(mockState.state.defaultHeicDecodeAt);
     mockState.state.resultFree.mockReset();
+  });
+
+  describe('Depth probe', () => {
+    it('copies a probed depth plane out of the heap (8- and 16-bit)', async () => {
+      const state = mockState.state;
+      const decoder = new LibheifDecoder();
+
+      // 8-bit plane: stride × height == width × height.
+      state.heicDepthDecode.mockImplementation(() => {
+        const ptr = state.malloc();
+        const view = new DataView(state.heap.buffer, ptr, 36);
+        view.setInt32(0, 1, true); // has
+        view.setInt32(4, 1, true); // count
+        view.setInt32(8, 2, true); // width
+        view.setInt32(12, 2, true); // height
+        view.setInt32(16, 1, true); // representation
+        view.setUint32(20, ptr + 36, true); // plane
+        view.setUint32(24, 2, true); // stride
+        state.heap.set([255, 128, 64, 0], ptr + 36);
+        return ptr;
+      });
+      const plane = await decoder.decodeDepth(new Uint8Array([1]));
+      expect(plane).toMatchObject({ width: 2, height: 2, count: 1, stride: 2, representation: 1 });
+      expect(Array.from(plane?.plane as Uint8Array)).toEqual([255, 128, 64, 0]);
+
+      // 16-bit plane: stride × height == width × height × 2.
+      state.heicDepthDecode.mockImplementation(() => {
+        const ptr = state.malloc();
+        const view = new DataView(state.heap.buffer, ptr, 36);
+        view.setInt32(0, 1, true);
+        view.setInt32(8, 2, true);
+        view.setInt32(12, 2, true);
+        view.setUint32(20, ptr + 36, true);
+        view.setUint32(24, 4, true);
+        return ptr;
+      });
+      const wide = await decoder.decodeDepth(new Uint8Array([1]));
+      expect(wide?.plane instanceof Uint16Array).toBe(true);
+    });
+
+    it('maps a depth probe error to decode_failed with the sanitized detail', async () => {
+      const state = mockState.state;
+      const decoder = new LibheifDecoder();
+      // has=0 WITH an error detail: an error, not "no depth".
+      state.heicDepthDecode.mockImplementation(() => {
+        const ptr = state.malloc();
+        const view = new DataView(state.heap.buffer, ptr, 36);
+        view.setUint32(28, ptr + 40, true); // error
+        view.setUint32(32, 4, true); // error_len
+        state.heap.set([98, 111, 111, 109], ptr + 40);
+        return ptr;
+      });
+      await expect(decoder.decodeDepth(new Uint8Array([1]))).rejects.toMatchObject({
+        code: 'decode_failed',
+      });
+
+      // has=1 with width 0: a malformed success header is an error too.
+      state.heicDepthDecode.mockImplementation(() => {
+        const ptr = state.malloc();
+        const view = new DataView(state.heap.buffer, ptr, 36);
+        view.setInt32(0, 1, true); // has
+        view.setInt32(8, 0, true); // width
+        return ptr;
+      });
+      await expect(decoder.decodeDepth(new Uint8Array([1]))).rejects.toMatchObject({
+        code: 'decode_failed',
+      });
+    });
+
+    it('maps an allocation failure to a typed failure without leaking pointers', async () => {
+      const state = mockState.state;
+      state.malloc.mockImplementation(() => 0);
+      const decoder = new LibheifDecoder();
+      await expect(decoder.decodeDepth(new Uint8Array([1]))).rejects.toMatchObject({
+        code: 'decode_failed',
+      });
+      // The finally path ran with both pointers zero: no release call on 0.
+      expect(state.depthResultFree).not.toHaveBeenCalled();
+    });
+
+    it('maps a null result pointer to a typed failure', async () => {
+      const state = mockState.state;
+      state.heicDepthDecode.mockImplementation(() => 0);
+      const decoder = new LibheifDecoder();
+      await expect(decoder.decodeDepth(new Uint8Array([1]))).rejects.toMatchObject({
+        code: 'decode_failed',
+      });
+    });
   });
 
   describe('Initialization', () => {

@@ -521,4 +521,13 @@ describe.skipIf(!hasArtifacts && !isCI)('LibheifDecoder (real WASM)', () => {
       decoder.free();
     });
   });
+
+  it('probes depth: no committed fixture carries a depth image', async () => {
+    const decoder = new LibheifDecoder({ wasmBinary });
+    await decoder.initialize();
+    for (const bytes of [exampleHeic, noAlphaHeic, withAlphaHeic]) {
+      expect(await decoder.decodeDepth(bytes)).toBeNull();
+    }
+    decoder.free();
+  });
 });

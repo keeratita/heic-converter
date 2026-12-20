@@ -53,6 +53,18 @@ export interface HeicDecoderModule {
    */
   _heic_result_free: (resultPtr: number) => void;
   /**
+   * Depth probe/decode — same heap protocol as `_heic_decode` (width 0 =>
+   * error detail, post-call heap re-read). `has` is 0 for a successful
+   * probe with no depth image on the container; the plane stays valid until
+   * `_heic_depth_result_free`.
+   */
+  _heic_depth_decode: (heapPtr: number, len: number) => number;
+  /**
+   * Releases a DepthResult from `_heic_depth_decode`. Null-safe; call exactly
+   * once per non-zero pointer, after the plane copy is taken.
+   */
+  _heic_depth_result_free: (resultPtr: number) => void;
+  /**
    * Progress slot called by the EM_JS trampoline in `main.cpp` with
    * percentages 0–100 during `_heic_decode`. Assign it and call
    * `_heic_decode` within ONE synchronous task (never across an await): the

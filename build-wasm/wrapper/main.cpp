@@ -521,6 +521,123 @@ DecodeResult* decode_raw(const uint8_t* bytes, size_t len) {
 
 } // namespace
 
+// --- Depth image probe/decode ---------------------------------------------
+//
+// The portrait-editor algorithm needs per-pixel depth; libheif exposes the
+// depth channel through heif_aux_images.h (number_of_depth_images / depth
+// image IDs / representation info). This pair mirrors DecodeResult's
+// ownership contract: the returned struct owns what it references (the
+// decoded depth plane lives in libheif's image until heic_depth_result_free
+// ends it), and JS reads the fixed-layout header through a DataView over the
+// post-decode heap. `has` is 0 for a successful probe with nothing to read —
+// errors carry error/error_len like DecodeResult.
+struct DepthResult {
+    int32_t has;             // 1 => a depth image was decoded; 0 => none or error
+    int32_t count;           // depth images on the primary handle
+    int32_t width;            // 0 => error; read error/error_len for the detail
+    int32_t height;
+    int32_t representation;  // heif_depth_representation_type_* (0..3), -1 unknown
+    uint32_t plane;           // heap pointer: `height` rows of `stride` bytes, or 0
+    uint32_t stride;
+    int32_t error;            // utf8 detail bytes, or 0
+    int32_t error_len;
+    // Private state — released by heic_depth_result_free, never read by JS:
+    heif_image* img;
+    heif_context* ctx;
+    std::vector<char>* error_store;
+};
+static_assert(offsetof(DepthResult, width) == 8, "layout");
+static_assert(offsetof(DepthResult, error_len) == 32, "layout");
+static_assert(sizeof(DepthResult) == 48, "layout");
+
+DepthResult* make_depth_error(const std::string& message) {
+    DepthResult* r = new DepthResult();
+    memset(r, 0, sizeof(*r));
+    r->representation = -1;
+    r->error_store = new std::vector<char>(message.begin(), message.end());
+    r->error = (int32_t)(uintptr_t)r->error_store->data();
+    r->error_len = (int32_t)r->error_store->size();
+    return r;
+}
+
+DepthResult* decode_depth(const uint8_t* bytes, size_t len) {
+    heif_context* ctx = heif_context_alloc();
+    heif_error err = heif_context_read_from_memory_without_copy(ctx, bytes, len, nullptr);
+    if (err.code != heif_error_Ok) {
+        heif_context_free(ctx);
+        return make_depth_error(err.message);
+    }
+    heif_image_handle* handle = nullptr;
+    err = heif_context_get_primary_image_handle(ctx, &handle);
+    if (err.code != heif_error_Ok) {
+        heif_context_free(ctx);
+        return make_depth_error(err.message);
+    }
+    DepthResult* r = new DepthResult();
+    memset(r, 0, sizeof(*r));
+    r->representation = -1;
+    r->ctx = ctx;
+    const int count = heif_image_handle_get_number_of_depth_images(handle);
+    r->count = count;
+    if (count <= 0) {
+        return r; // a successful probe with nothing to read
+    }
+    heif_item_id ids[4] = {0, 0, 0, 0};
+    const int listed = heif_image_handle_get_list_of_depth_image_IDs(handle, ids, 4);
+    if (listed <= 0) {
+        heif_context_free(ctx);
+        return make_depth_error("depth image IDs unreadable");
+    }
+    const heif_depth_representation_info* info = nullptr;
+    if (heif_image_handle_get_depth_image_representation_info(handle, ids[0], &info) == heif_error_Ok &&
+        info != nullptr) {
+        r->representation = (int32_t)info->depth_representation_type;
+    }
+    heif_image_handle* dhandle = nullptr;
+    err = heif_image_handle_get_depth_image_handle(handle, ids[0], &dhandle);
+    if (err.code != heif_error_Ok) {
+        heif_context_free(ctx);
+        return make_depth_error(err.message);
+    }
+    heif_image* img = nullptr;
+    // undefined colorspace/chroma => libheif picks the depth image's native
+    // representation (monochrome at its native bit depth).
+    err = heif_decode_image(dhandle, &img, heif_colorspace_undefined, heif_chroma_undefined, nullptr);
+    if (err.code != heif_error_Ok) {
+        heif_context_free(ctx);
+        return make_depth_error(err.message);
+    }
+    int stride = 0;
+    heif_channel channel = heif_channel_interleaved;
+    const uint8_t* p = heif_image_get_plane_readonly(img, heif_channel_interleaved, &stride);
+    if (p == nullptr) {
+        p = heif_image_get_plane_readonly(img, heif_channel_Y, &stride);
+        channel = heif_channel_Y;
+    }
+    const int width = p == nullptr ? 0 : heif_image_get_width(img, channel);
+    const int height = p == nullptr ? 0 : heif_image_get_height(img, channel);
+    if (p == nullptr || width <= 0 || height <= 0 || stride < width) {
+        heif_image_release(img);
+        heif_context_free(ctx);
+        return make_depth_error("Failed to access decoded depth plane");
+    }
+    // Same decode caps as the RGB path: a depth plane is a decode like any
+    // other, and an uncapped container-declared size would OOM the heap.
+    if (width > kMaxDecodeDimension || height > kMaxDecodeDimension ||
+        (uint64_t)width * height > kMaxDecodePixels) {
+        heif_image_release(img);
+        heif_context_free(ctx);
+        return make_depth_error("Depth plane exceeds the supported limits");
+    }
+    r->has = 1;
+    r->width = width;
+    r->height = height;
+    r->plane = (uint32_t)(uintptr_t)p;
+    r->stride = (uint32_t)stride;
+    r->img = img;
+    return r;
+}
+
 extern "C" {
 
 // heap_ptr must reference `len` bytes of a file already placed in the WASM
@@ -532,6 +649,32 @@ DecodeResult* heic_decode(uintptr_t heap_ptr, uint32_t len) {
         return make_error("Empty decode input");
     }
     return decode_raw(ptr, static_cast<size_t>(len));
+}
+
+// Depth probe/decode — same heap protocol as heic_decode: heap_ptr must
+// reference `len` bytes already placed in the WASM heap, and the caller MUST
+// call heic_depth_result_free exactly once after copying the plane. `has` is
+// 0 for a successful probe with no depth image; errors carry error/error_len.
+DepthResult* heic_depth_decode(uintptr_t heap_ptr, uint32_t len) {
+    const uint8_t* ptr = reinterpret_cast<const uint8_t*>(heap_ptr);
+    if (heap_ptr == 0 || ptr == nullptr || len == 0) {
+        return make_depth_error("Empty decode input");
+    }
+    return decode_depth(ptr, static_cast<size_t>(len));
+}
+
+void heic_depth_result_free(DepthResult* r) {
+    if (r == nullptr) {
+        return;
+    }
+    if (r->img) {
+        heif_image_release(r->img);
+    }
+    if (r->ctx) {
+        heif_context_free(r->ctx);
+    }
+    delete r->error_store;
+    delete r;
 }
 
 // Number of top-level images in the file (thumbnails, grid tiles, and aux

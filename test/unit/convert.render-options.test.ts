@@ -187,6 +187,31 @@ describe('convertHeic — adjustments validation', () => {
       /depthMask must be an object/
     );
     await expectRejectedUpFront(
+      convertHeic(INPUT, { adjustments: { blur: 4, depthSource: 'file' } as never }),
+      'invalid_input',
+      /depthSource must be 'auto' or 'mask'/
+    );
+    await expectRejectedUpFront(
+      convertHeic(INPUT, { adjustments: { blur: 4, focus: { x: 1.5, y: 0 } } as never }),
+      'invalid_input',
+      /focus\.x must be a finite number/
+    );
+    await expectRejectedUpFront(
+      convertHeic(INPUT, { adjustments: { blur: 4, focus: 'x' } as never }),
+      'invalid_input',
+      /focus must be an object/
+    );
+    await expectRejectedUpFront(
+      convertHeic(INPUT, { adjustments: { blur: 4, focus: { x: Number.NaN, y: 0 } } as never }),
+      'invalid_input',
+      /focus\.x must be a finite number/
+    );
+    await expectRejectedUpFront(
+      convertHeic(INPUT, { adjustments: { blur: 4, focus: { x: 0, y: -0.5 } } as never }),
+      'invalid_input',
+      /focus\.y must be a finite number/
+    );
+    await expectRejectedUpFront(
       convertHeic(INPUT, {
         adjustments: { blur: 4, depthMask: { width: 1, height: 1, data: 'xx' } } as never,
       }),
@@ -198,6 +223,56 @@ describe('convertHeic — adjustments validation', () => {
       'invalid_input',
       /depthFalloff/
     );
+  });
+
+  it('probes through a fresh LibheifDecoder when the decoder lacks decodeDepth', async () => {
+    // An injected decoder without the optional depth method: the probe builds
+    // a LibheifDecoder itself (mocked in this suite) and the conversion
+    // proceeds on the matte/uniform paths when the probe finds no depth.
+    const plainDecoder = {
+      initialize: vi.fn(async () => undefined),
+      decode: vi.fn(async () => mockState.defaultDecodedImage),
+      free: vi.fn(),
+    };
+    resetConvertMocks();
+    await convertHeic(INPUT, {
+      decoder: plainDecoder as never,
+      adjustments: { blur: 4 },
+    });
+    expect(mockState.renderAndEncodeMock).toHaveBeenCalledOnce();
+  });
+
+  it('degrades to the matte path when the depth probe throws', async () => {
+    resetConvertMocks({
+      decodeDepthImpl: async () => {
+        throw new Error('probe failed');
+      },
+    });
+    await convertHeic(INPUT, { adjustments: { blur: 4 } });
+    const args = mockState.renderAndEncodeMock.mock.calls[0] as unknown[];
+    expect((args[9] as { depthPlane?: unknown }).depthPlane).toBeUndefined();
+  });
+
+  it('rides the probed depth plane through the render options bag', async () => {
+    const depthPlane = {
+      width: 1,
+      height: 1,
+      count: 1,
+      stride: 1,
+      representation: 1,
+      plane: new Uint8Array([255]),
+    };
+    resetConvertMocks({ decodeDepthImpl: async () => depthPlane });
+    await convertHeic(INPUT, { adjustments: { blur: 4 } });
+    const withPlane = mockState.renderAndEncodeMock.mock.calls[0] as unknown[];
+    expect((withPlane[9] as { depthPlane?: unknown }).depthPlane).toBe(depthPlane);
+
+    // No depth image on the container: the probe resolves null and the bag
+    // carries no plane — the matte/uniform paths take over.
+    resetConvertMocks();
+    await convertHeic(INPUT, { adjustments: { blur: 4 } });
+    const withoutPlane = mockState.renderAndEncodeMock.mock.calls[0] as unknown[];
+    expect((withoutPlane[9] as { depthPlane?: unknown }).depthPlane).toBeUndefined();
   });
 
   it('accepts a well-formed depth mask and rides it through the bag', async () => {

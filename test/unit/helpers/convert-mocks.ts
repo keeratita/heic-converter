@@ -1,6 +1,6 @@
 import { expect, vi } from 'vitest';
 import { HeicConverterError } from '../../../src/errors';
-import type { DecodedImage } from '../../../src/types';
+import type { DecodedImage, DepthPlane } from '../../../src/types';
 import type { renderAndEncode } from '../../../src/render/canvas';
 
 /**
@@ -46,6 +46,7 @@ interface ConvertMockState {
   decoderInstances: MockDecoderInstance[];
   decodeImpl: DecodeImpl | null;
   decodeAllImpl: DecodeAllImpl | null;
+  decodeDepthImpl: (() => Promise<DepthPlane | null>) | null;
   initializeShouldThrow: boolean;
   initializeThrowValue: unknown;
 }
@@ -69,6 +70,7 @@ export const mockState: ConvertMockState = {
   decoderInstances: [],
   decodeImpl: null,
   decodeAllImpl: null,
+  decodeDepthImpl: null,
   initializeShouldThrow: false,
   initializeThrowValue: null,
 };
@@ -92,6 +94,16 @@ export class MockLibheifDecoder {
       ...mockState.defaultDecodedImage,
       data: new Uint8ClampedArray(mockState.defaultDecodedImage.data),
     } satisfies DecodedImage;
+  });
+  // The depth probe: the mock container carries no depth image by default —
+  // suites override via `mockState.decodeDepthImpl` when testing the file
+  // depth path; without the method the convert-level probe would construct a
+  // real LibheifDecoder and load WASM inside the mocked suite.
+  decodeDepth = vi.fn(async (): Promise<DepthPlane | null> => {
+    if (mockState.decodeDepthImpl) {
+      return mockState.decodeDepthImpl();
+    }
+    return null;
   });
   // The multi-image surface: default resolves two copies of the default
   // image; suites override via `mockState.decodeAllImpl` (abort/failure/
@@ -191,6 +203,7 @@ export function resetConvertMocks(overrides?: {
   renderAndEncode?: (...args: Parameters<typeof renderAndEncode>) => Promise<Blob>;
   decodeImpl?: DecodeImpl;
   decodeAllImpl?: DecodeAllImpl;
+  decodeDepthImpl?: () => Promise<DepthPlane | null>;
   decodedImage?: DecodedImage;
 }): void {
   mockState.renderAndEncodeMock.mockReset();
@@ -201,6 +214,7 @@ export function resetConvertMocks(overrides?: {
   mockState.decoderInstances.length = 0;
   mockState.decodeImpl = overrides?.decodeImpl ?? null;
   mockState.decodeAllImpl = overrides?.decodeAllImpl ?? null;
+  mockState.decodeDepthImpl = overrides?.decodeDepthImpl ?? null;
   mockState.initializeShouldThrow = false;
   mockState.initializeThrowValue = null;
   nativeMockState.refused = false;

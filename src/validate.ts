@@ -264,6 +264,34 @@ function validateAdjustments(adjustments: unknown): void {
       );
     }
   }
+  const source = bag.depthSource;
+  if (source !== undefined && source !== 'auto' && source !== 'mask') {
+    throw new HeicConverterError(
+      'invalid_input',
+      Messages.AdjustmentsInvalid(`depthSource must be 'auto' or 'mask', got: ${source}`)
+    );
+  }
+  const focus = bag.focus;
+  if (focus !== undefined) {
+    if (typeof focus !== 'object' || focus === null || Array.isArray(focus)) {
+      throw new HeicConverterError(
+        'invalid_input',
+        Messages.AdjustmentsInvalid(`focus must be an object, got: ${focus}`)
+      );
+    }
+    const { x, y } = focus as { x?: unknown; y?: unknown };
+    for (const [name, value] of [
+      ['x', x],
+      ['y', y],
+    ] as const) {
+      if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 1) {
+        throw new HeicConverterError(
+          'invalid_input',
+          Messages.AdjustmentsInvalid(`focus.${name} must be a finite number in [0, 1], got: ${value}`)
+        );
+      }
+    }
+  }
 }
 
 // Structural signal check so a non-AbortSignal value fails fast with

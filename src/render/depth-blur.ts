@@ -1,6 +1,6 @@
 import { Messages } from '../messages/core';
 import { HeicConverterError } from '../errors';
-import type { DepthMask, ImageAdjustments } from '../types';
+import type { DepthMask, DepthPlane, ImageAdjustments } from '../types';
 import {
   createCanvas,
   getContext2D,
@@ -31,10 +31,15 @@ const DEFAULT_DEPTH_FALLOFF = 48;
 export function applyDepthBlur(
   ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D,
   canvas: HTMLCanvasElement | OffscreenCanvas,
-  adjustments: ImageAdjustments
+  adjustments: ImageAdjustments,
+  depthPlane: DepthPlane | null = null
 ): void {
-  const mask = adjustments.depthMask as DepthMask;
   const radius = adjustments.blur as number;
+  if (depthPlane !== null && depthPlane.width > 0 && depthPlane.height > 0) {
+    applyDepthBlurFromPlane(ctx, canvas, adjustments, radius, depthPlane);
+    return;
+  }
+  const mask = adjustments.depthMask as DepthMask;
   const falloff = adjustments.depthFalloff ?? DEFAULT_DEPTH_FALLOFF;
 
   // The painted matte, scaled to the target raster…
@@ -88,4 +93,108 @@ export function applyDepthBlur(
   releaseCanvas(maskCanvas);
   releaseCanvas(blurred);
   releaseCanvas(sharp);
+}
+
+/**
+ * Depth grading from the container's own depth plane: the portrait editors'
+ * model, per pixel — blur weight from the depth distance to the focus point,
+ * mixed between two levels (sharp and the full `blur` radius). Polarity
+ * follows `representation`: disparity and inverse-Z read near = high, Z
+ * reads near = low. Two levels keep the transient at three target-size
+ * buffers (raster, blurred layer, output); a true variable-radius pyramid
+ * would need K+1 and is out of scope for a one-shot conversion.
+ */
+function applyDepthBlurFromPlane(
+  ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D,
+  canvas: HTMLCanvasElement | OffscreenCanvas,
+  adjustments: ImageAdjustments,
+  radius: number,
+  depthPlane: DepthPlane
+): void {
+  const w = canvas.width;
+  const h = canvas.height;
+  const { width: pw, height: ph, stride, plane } = depthPlane;
+
+  // Normalize the plane to 0..1. Polarity is deliberately NOT normalized:
+  // the blur weight is |depth − focus| over max(focus, 1−focus), which is
+  // invariant under a global flip, so near-high (disparity) and near-low (Z)
+  // planes grade identically; `representation` stays exposed for callers.
+  let min = Infinity;
+  let max = -Infinity;
+  for (let y = 0; y < ph; y++) {
+    for (let x = 0; x < pw; x++) {
+      const v = plane[y * stride + x];
+      if (v < min) min = v;
+      if (v > max) max = v;
+    }
+  }
+  const span = max - min || 1;
+  const depthAt = (x: number, y: number): number => {
+    const px = Math.min(pw - 1, Math.max(0, Math.floor((x / w) * pw)));
+    const py = Math.min(ph - 1, Math.max(0, Math.floor((y / h) * ph)));
+    return (plane[py * stride + px] - min) / span;
+  };
+
+  const focus = adjustments.focus ?? { x: 0.5, y: 0.5 };
+  const focusDepth = depthAt(
+    Math.round(focus.x * (w - 1)),
+    Math.round(focus.y * (h - 1))
+  );
+  // max(f, 1−f) ≥ 0.5 always, so the fallback is unreachable defence in depth.
+  /* v8 ignore next 1 */
+  const maxDelta = Math.max(focusDepth, 1 - focusDepth) || 1;
+
+  // Raster + full-radius layer.
+  const raster = ctx.getImageData(0, 0, w, h);
+  const blurredCanvas = createCanvas(w, h);
+  const blurredCtx = getContext2D(blurredCanvas);
+  if (!blurredCtx) {
+    throw new HeicConverterError('render_encode_failed', Messages.ContextUnavailable);
+  }
+  blurredCtx.filter = `blur(${radius}px)`;
+  blurredCtx.drawImage(canvas, 0, 0);
+  const blurred = blurredCtx.getImageData(0, 0, w, h);
+
+  // Optional painted matte protects the subject on top of the depth ramp.
+  let matte: Uint8ClampedArray | null = null;
+  if (adjustments.depthMask !== undefined) {
+    const mask = adjustments.depthMask as DepthMask;
+    const maskCanvas = createCanvas(w, h);
+    const maskCtx = getContext2D(maskCanvas);
+    if (!maskCtx) {
+      throw new HeicConverterError('render_encode_failed', Messages.ContextUnavailable);
+    }
+    const maskNative = createCanvas(mask.width, mask.height);
+    const maskNativeCtx = getContext2D(maskNative);
+    if (!maskNativeCtx) {
+      throw new HeicConverterError('render_encode_failed', Messages.ContextUnavailable);
+    }
+    writeImageData(
+      maskNativeCtx,
+      mask.data instanceof Uint8ClampedArray ? mask.data : new Uint8ClampedArray(mask.data),
+      mask.width,
+      mask.height
+    );
+    maskCtx.drawImage(maskNative, 0, 0, w, h);
+    matte = maskCtx.getImageData(0, 0, w, h).data;
+    releaseCanvas(maskNative);
+    releaseCanvas(maskCanvas);
+  }
+
+  const out = new ImageData(w, h);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = (y * w + x) * 4;
+      const t = Math.min(1, Math.max(0, Math.abs(depthAt(x, y) - focusDepth) / maxDelta));
+      let weight = Math.pow(t, 1.3);
+      if (matte !== null) {
+        weight *= 1 - matte[i + 3] / 255;
+      }
+      for (let c = 0; c < 4; c++) {
+        out.data[i + c] = raster.data[i + c] + (blurred.data[i + c] - raster.data[i + c]) * weight;
+      }
+    }
+  }
+  ctx.putImageData(out, 0, 0);
+  releaseCanvas(blurredCanvas);
 }

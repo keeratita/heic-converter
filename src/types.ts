@@ -68,6 +68,14 @@ export interface IHeicDecoder {
     onProgress?: (percent: number) => void
   ): Promise<DecodedImage>;
 
+  /**
+   * Optional depth probe: the container's own depth image when it carries
+   * one (libheif's depth channel via `heif_aux_images.h`). Resolves null
+   * when the container has no depth image. Implementations without a depth
+   * channel omit this method — callers fall back to their next source.
+   */
+  decodeDepth?(data: Uint8Array): Promise<DepthPlane | null>;
+
   /** Cleans up allocated resources. Idempotent: safe to call multiple times. */
   free(): void;
 }
@@ -218,6 +226,25 @@ export interface DepthMask {
 }
 
 /**
+ * A decoded depth plane from the container's depth image (libheif's
+ * `heif_aux_images.h` depth channel, via the wrapper's depth probe).
+ * `representation` is `heif_depth_representation_type_*` (0 = uniform
+ * inverse Z, 1 = uniform disparity, 2 = uniform Z, 3 = nonuniform
+ * disparity); the polarity handling for 1 vs 2 lives in the depth pass.
+ * `plane` is one byte per pixel (8-bit planes) or two (16-bit planes,
+ * little-endian as the WASM heap lays them out).
+ */
+export interface DepthPlane {
+  width: number;
+  height: number;
+  /** Depth images on the primary handle (libheif's enumeration). */
+  count: number;
+  stride: number;
+  representation: number;
+  plane: Uint8Array | Uint16Array;
+}
+
+/**
  * Synthetic post-decode image adjustments (see {@link ConvertOptions.adjustments}
  * for the full contract: monotonic blur in source pixels, CSS-filter
  * multipliers, engine silent-ignore, bounds). Every field is optional; an
@@ -246,6 +273,21 @@ export interface ImageAdjustments {
    * 48): the ramp between subject and full blur spans roughly twice this.
    */
   depthFalloff?: number;
+  /**
+   * Where the depth-weighted blur reads its depth from: `'auto'` (default)
+   * prefers the container's own depth image (libheif's depth channel, via
+   * the wrapper probe) and falls back to the painted `depthMask` when the
+   * container carries none; `'mask'` forces the painted matte even when the
+   * file has depth. With neither source there is nothing to grade, and the
+   * uniform sweep applies.
+   */
+  depthSource?: 'auto' | 'mask';
+  /**
+   * Focus point in normalized `[0, 1]` coordinates (default `0.5, 0.5`):
+   * the depth the focus plane sits at, read from the depth source at this
+   * point. Only meaningful when a depth source is present.
+   */
+  focus?: { x: number; y: number };
 }
 
 export interface ConvertOptions extends ResizeOptions {

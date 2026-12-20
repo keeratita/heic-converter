@@ -19,7 +19,12 @@ const isBuilt = existsSync(`${DIST}/index.mjs`);
 // publicDir would silently delete every guard in this file.
 const isCI = !!process.env.CI;
 
-// 37_000 (from 35_000): the depth-mask surface — `validateAdjustments`'
+// 39_000 (from 37_000): the wrapper's depth probe surface — `decodeDepth()` +
+// `readDepthResult()` + the DepthResult header constants + the two extra
+// export-probe entries, all eager by contract (the probe runs before decode
+// completes and must not wait on a lazy chunk). Measured 2026-12-20: CJS
+// 38,539 B. ~460 B headroom.
+// Earlier: 37_000 (from 35_000): the depth-mask surface — `validateAdjustments`'
 // depthMask/depthFalloff bounds (eager by contract: validation precedes
 // decode), the lazy-import call site + degrade warning machinery in
 // `renderAndEncode`, and the `DepthBlurChunkWarning` message. The depth pass
@@ -101,7 +106,7 @@ const isCI = !!process.env.CI;
 // Earlier history: 23_500 (from 23_000)
 // covered the native-chunk breadcrumb and fallback error-class
 // discrimination, which are entry-thread logic for the same reason.
-const EAGER_BUDGET_BYTES = 37_000;
+const EAGER_BUDGET_BYTES = 39_000;
 // A hoisted implementation leaves a re-export stub on the dynamic edge, so the
 // `import()` check alone passes.
 const DEFERRED_CHUNK_MIN_BYTES = 1_000;
@@ -171,8 +176,10 @@ const FIRST_DECODE_MAX_GZ = 300_000;
 // minification; the artifact is a single-file CDN drop, so its ceilings are
 // deliberately looser than the per-chunk ones. 2026-12-20: raw raised
 // 75,000 → 76,000 — the depth-blur chunk inlines into the single-file
-// artifact (75,016 raw / 24,861 gz measured; gz unchanged in range).
-const IIFE_MAX_BYTES = 76_000;
+// artifact (75,016 raw / 24,861 gz measured; gz unchanged in range). Later
+// the same day: 76,000 → 79,000 — the wrapper's depth probe and the rebuilt
+// glue inline as well (78,625 raw measured; gz unchanged in range).
+const IIFE_MAX_BYTES = 79_000;
 const IIFE_MAX_GZ = 26_000;
 
 function chunkFile(prefix: string, ext = '.mjs'): string {
