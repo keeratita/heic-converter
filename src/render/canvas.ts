@@ -744,51 +744,69 @@ export async function renderAndEncode(
       ctx.fillStyle = background;
       ctx.fillRect(0, 0, target.width, target.height);
     }
+    // Depth-weighted blur grades the FULL-RESOLUTION raster BEFORE the
+    // output crop/resize transform, so `blur` is a source-image-pixel radius
+    // and the look is invariant under the output size (preview and Original
+    // export carry the same depth treatment). A pending EXIF orientation is
+    // baked into a display-space canvas first: the focus point and the depth
+    // plane are display-space quantities, and grading the stored orientation
+    // would rotate the ramp away from where the user tapped.
+    let gradedCanvas = sourceCanvas;
+    let gradedCtx = sourceCtx;
+    if (depthWanted && adjustments !== undefined) {
+      if (depthModule) {
+        if (matrix !== null) {
+          gradedCanvas = createCanvas(displayWidth, displayHeight);
+          const displayCtx = getContext2D(gradedCanvas, colorSpace);
+          if (!displayCtx) {
+            throw new HeicConverterError('render_encode_failed', Messages.ContextUnavailable);
+          }
+          gradedCtx = displayCtx;
+          gradedCtx.setTransform(matrix[0], matrix[1], matrix[2], matrix[3], matrix[4], matrix[5]);
+          gradedCtx.drawImage(sourceCanvas, 0, 0);
+          releaseCanvas(sourceCanvas);
+        }
+        // `applyDepthBlur` re-applies the `depthSource` policy; handing it
+        // the effective plane keeps a forced matte from ever grading the
+        // file's.
+        depthModule.applyDepthBlur(
+          gradedCtx,
+          gradedCanvas,
+          adjustments,
+          effectiveDepthPlane(adjustments, depthPlane)
+        );
+      } else {
+        // A failed fetch already kept the uniform `blur()` in the filtered
+        // draw above; the one-time warning naming the missing file makes
+        // that fallback distinguishable from a conversion that simply never
+        // asked for depth-weighted blur.
+        notifyDepthBlurChunkLoadFailure();
+      }
+    }
     if (needsTransform) {
-      // Compose stored → display (orientation matrix) → crop translate →
-      // resize scale in one canvas transform: `setTransform` maps stored
-      // pixel p=(px,py) to (A·px + C·py + E, B·px + D·py + F).
+      // Compose crop translate → resize scale in one canvas transform:
+      // `setTransform` maps pixel p=(px,py) to (A·px + C·py + E, B·px + D·py
+      // + F). When the depth pass ran in display space the orientation is
+      // already baked into `gradedCanvas`, so its matrix drops out here.
       const sx = target.width / regionWidth;
       const sy = target.height / regionHeight;
-      const a = matrix ? matrix[0] : 1;
-      const b = matrix ? matrix[1] : 0;
-      const c = matrix ? matrix[2] : 0;
-      const d = matrix ? matrix[3] : 1;
-      const e = matrix ? matrix[4] : 0;
-      const f = matrix ? matrix[5] : 0;
+      const srcMatrix = gradedCanvas === sourceCanvas ? matrix : null;
+      const a = srcMatrix ? srcMatrix[0] : 1;
+      const b = srcMatrix ? srcMatrix[1] : 0;
+      const c = srcMatrix ? srcMatrix[2] : 0;
+      const d = srcMatrix ? srcMatrix[3] : 1;
+      const e = srcMatrix ? srcMatrix[4] : 0;
+      const f = srcMatrix ? srcMatrix[5] : 0;
       ctx.setTransform(a * sx, b * sy, c * sx, d * sy, sx * (e - cropX), sy * (f - cropY));
-      ctx.drawImage(sourceCanvas, 0, 0);
+      ctx.drawImage(gradedCanvas, 0, 0);
     } else {
-      ctx.drawImage(sourceCanvas, 0, 0, target.width, target.height);
+      ctx.drawImage(gradedCanvas, 0, 0, target.width, target.height);
     }
     // The full-resolution source canvas is no longer needed; release it
     // before the (potentially slow) encode step to cap peak memory.
-    releaseCanvas(sourceCanvas);
+    releaseCanvas(gradedCanvas);
   } else {
     writeImageData(ctx, data, width, height);
-  }
-
-  // Depth-weighted blur: with a depth source (the container's plane, or a
-  // painted mask), `blur` becomes the ramp's outer radius (target px)
-  // instead of a uniform sweep — the subject stays sharp and the blur ramps
-  // out across the depth gradient or the feathered mask edge.
-  if (depthWanted && adjustments !== undefined) {
-    // The depth pass is a lazy chunk: a failed fetch already kept the
-    // uniform `blur()` in the filtered draw above; the one-time warning
-    // naming the missing file makes that fallback distinguishable from a
-    // conversion that simply never asked for depth-weighted blur.
-    if (depthModule) {
-      // `applyDepthBlur` re-applies the `depthSource` policy; handing it the
-      // effective plane keeps a forced matte from ever grading the file's.
-      depthModule.applyDepthBlur(
-        ctx,
-        canvas,
-        adjustments,
-        effectiveDepthPlane(adjustments, depthPlane)
-      );
-    } else {
-      notifyDepthBlurChunkLoadFailure();
-    }
   }
 
   if (normalizedFormat === 'png') {

@@ -19,6 +19,13 @@ const isBuilt = existsSync(`${DIST}/index.mjs`);
 // publicDir would silently delete every guard in this file.
 const isCI = !!process.env.CI;
 
+// 40_000 (from 39_500): the full-resolution depth grading — the display-space
+// canvas + orientation bake + context guard in `renderAndEncode` (the depth
+// pass now grades the decoded raster BEFORE crop/resize, so the orchestration
+// is eager by contract like the filter string and pass trigger). Measured
+// 2026-12-20: CJS 39,490 B, ESM 37,094 B raw / 13,248 gz — only ~10 B of
+// headroom under the old ceiling, which the ±30 B CJS build noise makes
+// fragile; the raise buys the deliberate growth real room.
 // 39_500 (from 39_000): the depth-source wiring — `effectiveDepthPlane` +
 // `depthPassActive` (shared by the filter string and the depth-pass trigger)
 // and the narrowed probe gate (blur > 0, not depthSource 'mask'), all eager
@@ -112,7 +119,7 @@ const isCI = !!process.env.CI;
 // Earlier history: 23_500 (from 23_000)
 // covered the native-chunk breadcrumb and fallback error-class
 // discrimination, which are entry-thread logic for the same reason.
-const EAGER_BUDGET_BYTES = 39_500;
+const EAGER_BUDGET_BYTES = 40_000;
 // A hoisted implementation leaves a re-export stub on the dynamic edge, so the
 // `import()` check alone passes.
 const DEFERRED_CHUNK_MIN_BYTES = 1_000;

@@ -67,16 +67,25 @@ let focusPoint = null;
 // The focus panel's base preview is a small source conversion so the user can
 // pick a focus point before the live output preview exists.
 let focusBaseUrl = null;
+// The selected file's width in SOURCE pixels, captured from the container peek
+// (no decoder boot) and used to scale the f-stop dial: the depth grading runs
+// at full resolution, so a preview-scale radius must grow with the image or
+// the look would drift between the 480 px preview and the Original export.
+let sourceWidth = 480;
 
 // The depth dial speaks camera stops (the Photos app's f-stop language),
 // mapped monotonically to the library's pixel radius: smaller f = shallower
 // depth of field = more background blur. f16 = no blur (the dial's floor).
 const DEPTH_STOPS = [1.4, 2, 2.8, 4, 5.6, 8, 11, 16];
+// The dial's radii are tuned against the 480 px live preview (the largest
+// radius is ~13% of the preview width); they are scaled by the file's own
+// width so the grading is identical at every output size.
 const DEPTH_BLUR_PX = [64, 48, 36, 24, 16, 8, 3, 0];
 
 function readAdjustments() {
   const adjustments = {};
-  const blur = DEPTH_BLUR_PX[Number(blurEl.value)];
+  const scale = Math.max(1, sourceWidth / 480);
+  const blur = Math.round(DEPTH_BLUR_PX[Number(blurEl.value)] * scale);
   // The depth dial grades from the file's own depth plane (`depthSource` left
   // unset = the library's 'auto'), so there is no matte gate any more: a
   // depth-carrying file works on the first dial move, and a file with no
@@ -171,13 +180,10 @@ function schedulePreview() {
     return;
   }
   const adjustments = readAdjustments();
-  // Back to defaults: with a preview on screen, refresh it to the plain
-  // conversion instead of leaving the last adjusted frame stale (dial at f16
-  // must visibly restore the sharp image). No preview yet → the Convert
-  // button is the plain path's home.
-  if (!adjustments && !previewUrl) {
-    return;
-  }
+  // Every dial move re-renders the live preview — including a move back to
+  // f16, where `adjustments` is undefined: the plain conversion must visibly
+  // replace the last adjusted frame instead of leaving it stale (f16 is the
+  // dial's "sharp" floor and has to look sharp).
   clearTimeout(previewTimer);
   const id = ++previewId;
   previewTimer = setTimeout(async () => {
@@ -383,6 +389,14 @@ async function peekContainer(input, extraRows) {
   if (id !== conversionId) {
     return; // superseded while the inspector chunk was loading
   }
+  // The f-stop dial's radii scale with the file's own width — the depth pass
+  // grades the full-resolution raster, so a preview-scale radius must grow
+  // with the image or the look would drift between the 480 px preview and
+  // the Original export. A pending tag 274 swaps the display width just
+  // like the render stage does.
+  const displayWidth =
+    info.orientation !== undefined && info.orientation >= 5 ? info.height : info.width;
+  sourceWidth = Math.max(480, displayWidth);
   const rows = [...extraRows];
   rows.push(['Dimensions', `${info.width} × ${info.height}`]);
   rows.push(['Brand', info.brand]);
@@ -419,8 +433,10 @@ async function setFile(file) {
   conversionId++;
   const id = conversionId;
   // A new file gets a fresh focus: markers reset to hidden and the depth
-  // pass anchors at its own default (the image center).
+  // pass anchors at its own default (the image center). The radius scale
+  // resets with it — the peek of the NEW file refreshes it.
   resetFocus();
+  sourceWidth = 480;
 
   const reject = (message) => {
     // Clear any previous selection so the UI cannot keep acting on a stale file.
@@ -509,7 +525,9 @@ async function setFile(file) {
   resetOutput();
   setControlsEnabled(true);
   setStatus(`File ready. ${readyNote}Choose output settings and convert.`);
-  peekContainer(input, extraRows);
+  // Awaited so the radius scale is settled before the first dial move can
+  // fire a preview (the peek is fail-safe and never blocks the conversion UI).
+  await peekContainer(input, extraRows);
   loadFocusBase(input);
 }
 

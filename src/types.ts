@@ -253,7 +253,7 @@ export interface DepthPlane {
  * (or `1` for the multipliers, `0` for blur) is a no-op.
  */
 export interface ImageAdjustments {
-  /** Extra blur radius in source-image pixels, `[0, 4096]`. `0` or omitted = no blur. With a usable depth source this becomes the depth ramp's outer radius in target pixels instead. */
+  /** Extra blur radius in source-image pixels, `[0, 4096]`. `0` or omitted = no blur. With a usable depth source this becomes the depth ramp's outer radius in source-image pixels instead. */
   blur?: number;
   /** CSS `brightness()` multiplier, `[0, 10]` (`0` = black). Default `1` (unchanged). */
   brightness?: number;
@@ -265,17 +265,19 @@ export interface ImageAdjustments {
    * Subject mask for depth-weighted blur. When the depth pass runs — a
    * usable container depth plane (unless `depthSource: 'mask'`), or this
    * mask when no plane is used — `blur` stops being a uniform sweep and
-   * becomes the ramp's outer radius IN TARGET PIXELS: the subject stays
-   * sharp, blur ramps across the depth gradient (or the feathered mask edge
-   * outside it), full radius at the far extreme. With a file depth plane
-   * present, the matte additionally protects its painted subject on top of
-   * the depth ramp. Without any depth source, `blur` remains the uniform
-   * source-pixel sweep.
+   * becomes the ramp's outer radius IN SOURCE-IMAGE PIXELS: the subject
+   * stays sharp, blur ramps across the depth gradient (or the feathered
+   * mask edge outside it), full radius at the far extreme. The depth pass
+   * runs on the full-resolution decoded raster (display orientation) before
+   * the crop/resize transform. With a file depth plane present, the matte
+   * additionally protects its painted subject on top of the depth ramp.
+   * Without any depth source, `blur` remains the uniform source-pixel sweep.
    */
   depthMask?: DepthMask;
   /**
-   * Feather radius of the depth mask in target pixels (`[0, 4096]`, default
-   * 48): the ramp between subject and full blur spans roughly twice this.
+   * Feather radius of the depth mask in source-image pixels (`[0, 4096]`,
+   * default 48): the ramp between subject and full blur spans roughly twice
+   * this.
    */
   depthFalloff?: number;
   /**
@@ -288,9 +290,10 @@ export interface ImageAdjustments {
    */
   depthSource?: 'auto' | 'mask';
   /**
-   * Focus point in normalized `[0, 1]` coordinates (default `0.5, 0.5`):
-   * the depth the focus plane sits at, read from the depth source at this
-   * point. Only meaningful when a depth source is present.
+   * Focus point in normalized `[0, 1]` coordinates (default `0.5, 0.5`),
+   * over the display-oriented raster (EXIF orientation applied): the depth
+   * the focus plane sits at, read from the depth source at this point. Only
+   * meaningful when a depth source is present.
    */
   focus?: { x: number; y: number };
 }

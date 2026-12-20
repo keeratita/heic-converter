@@ -478,8 +478,109 @@ describe('renderAndEncode — render options bag', () => {
     // `blur` is its outer radius, not a uniform filter component.
     expect(sourceCtx.filter).toBe('brightness(1.2)');
     expect(blurredCtx.filter).toBe('blur(8px)');
-    expect(targetCtx.getImageData).toHaveBeenCalledWith(0, 0, 2, 2);
-    expect(targetCtx.putImageData).toHaveBeenCalledOnce();
+    // The pass grades the FULL-RESOLUTION raster on the source context —
+    // before any crop/resize transform.
+    expect(sourceCtx.getImageData).toHaveBeenCalledWith(0, 0, 2, 2);
+    expect(sourceCtx.putImageData).toHaveBeenCalledOnce();
+  });
+
+  it('grades the depth pass on the display-space canvas when orientation is pending', async () => {
+    // A pending tag 274: the pass must run on the DISPLAY-oriented raster so
+    // the focus tap and the plane stay display-aligned, and the final draw
+    // drops the (now baked-in) orientation matrix.
+    const targetCtx = makeContext(callOrder);
+    const sourceCtx = makeContext(callOrder);
+    const scratchCtx = makeContext(callOrder);
+    const displayCtx = makeContext(callOrder);
+    const blurredCtx = makeContext(callOrder);
+    contextResults = [targetCtx, sourceCtx, scratchCtx, displayCtx, blurredCtx];
+    const decoded: DecodedImage = { ...decodedImage(4, 2), orientation: 6 };
+
+    await renderAndEncode(decoded, 'jpeg', 0.92, undefined, true, undefined, false, undefined, undefined, {
+      adjustments: { blur: 8 },
+      depthPlane: {
+        width: 2,
+        height: 2,
+        count: 1,
+        stride: 2,
+        representation: 1,
+        plane: new Uint8Array([255, 0, 0, 0]),
+      },
+    });
+
+    // The display canvas carries the orientation matrix, and the depth pass
+    // grades IT (not the stored-orientation source).
+    expect(displayCtx.setTransform).toHaveBeenCalledWith(0, 1, -1, 0, 2, 0);
+    expect(blurredCtx.filter).toBe('blur(8px)');
+    expect(displayCtx.getImageData).toHaveBeenCalledWith(0, 0, 2, 4);
+    expect(displayCtx.putImageData).toHaveBeenCalledOnce();
+    // The final draw composes crop/resize only — orientation identity.
+    expect(targetCtx.setTransform).toHaveBeenCalledWith(1, 0, 0, 1, 0, 0);
+    expect(sourceCtx.putImageData).not.toHaveBeenCalled();
+  });
+
+  it('maps an unavailable display-space context to render_encode_failed', async () => {
+    const targetCtx = makeContext(callOrder);
+    const sourceCtx = makeContext(callOrder);
+    const scratchCtx = makeContext(callOrder);
+    // The fourth getContext (the display-space canvas) yields undefined —
+    // the same typed error the other context-unavailable guards pin.
+    contextResults = [targetCtx, sourceCtx, scratchCtx, undefined];
+    const decoded: DecodedImage = { ...decodedImage(4, 2), orientation: 6 };
+
+    await expect(
+      renderAndEncode(decoded, 'jpeg', 0.92, undefined, true, undefined, false, undefined, undefined, {
+        adjustments: { blur: 8 },
+        depthPlane: {
+          width: 2,
+          height: 2,
+          count: 1,
+          stride: 2,
+          representation: 1,
+          plane: new Uint8Array([255, 0, 0, 0]),
+        },
+      })
+    ).rejects.toMatchObject({ code: 'render_encode_failed' });
+  });
+
+  it('drops the orientation matrix when the depth pass baked it in', async () => {
+    // With crop + resize on top of a pending orientation, the display-space
+    // pass output feeds a crop/resize-only transform (the orientation is
+    // already applied at full resolution).
+    const targetCtx = makeContext(callOrder);
+    const sourceCtx = makeContext(callOrder);
+    const scratchCtx = makeContext(callOrder);
+    const displayCtx = makeContext(callOrder);
+    const blurredCtx = makeContext(callOrder);
+    contextResults = [targetCtx, sourceCtx, scratchCtx, displayCtx, blurredCtx];
+    const decoded: DecodedImage = { ...decodedImage(4, 2), orientation: 6 };
+
+    await renderAndEncode(
+      decoded,
+      'jpeg',
+      0.92,
+      { scale: 0.5 },
+      true,
+      { x: 0, y: 0, width: 2, height: 4 },
+      false,
+      undefined,
+      undefined,
+      {
+        adjustments: { blur: 8 },
+        depthPlane: {
+          width: 2,
+          height: 2,
+          count: 1,
+          stride: 2,
+          representation: 1,
+          plane: new Uint8Array([255, 0, 0, 0]),
+        },
+      }
+    );
+
+    // Display canvas 2×4 → crop 2×4 → scale 0.5 → target 1×2.
+    expect(displayCtx.setTransform).toHaveBeenCalledWith(0, 1, -1, 0, 2, 0);
+    expect(targetCtx.setTransform).toHaveBeenCalledWith(0.5, 0, 0, 0.5, 0, 0);
   });
 
   it('ignores the plane when depthSource is mask — uniform blur stays in the filter', async () => {
@@ -527,7 +628,7 @@ describe('renderAndEncode — render options bag', () => {
     });
 
     expect(sourceCtx.filter).toBe('');
-    expect(targetCtx.putImageData).toHaveBeenCalledOnce();
+    expect(sourceCtx.putImageData).toHaveBeenCalledOnce();
     expect(maskNativeCtx.putImageData).toHaveBeenCalledOnce();
   });
 

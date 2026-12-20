@@ -89,4 +89,33 @@ describe('depth-blur chunk degradation', () => {
     // the source filtered draw must still carry `blur(8px)`.
     expect(contexts.some((ctx) => ctx.filter === 'blur(8px)')).toBe(true);
   });
+
+  it('degrades to the uniform blur with a pending orientation too', async () => {
+    // A pending tag 274 plus a failed chunk fetch: nothing baked a
+    // display-space canvas, so the final draw still composes the orientation
+    // matrix over the uniform-swept source.
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    await renderAndEncode(
+      { ...decodedImage(), orientation: 6 },
+      'jpeg',
+      0.92,
+      undefined,
+      true,
+      undefined,
+      false,
+      undefined,
+      undefined,
+      {
+        adjustments: {
+          blur: 8,
+          depthMask: { width: 1, height: 1, data: new Uint8ClampedArray([255, 255, 255, 255]) },
+        },
+      }
+    );
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect((warn.mock.calls[0] as string[])[0]).toContain('depth-blur chunk could not be loaded');
+    const targetCtx = contexts[0] as { setTransform: ReturnType<typeof vi.fn> };
+    expect(targetCtx.setTransform).toHaveBeenCalledWith(0, 1, -1, 0, 2, 0);
+    expect(contexts.some((ctx) => ctx.filter === 'blur(8px)')).toBe(true);
+  });
 });

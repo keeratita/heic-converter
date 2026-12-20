@@ -18,7 +18,7 @@ import {
  * importing eager modules is the sanctioned edge direction.
  */
 
-/** Default feather radius of the depth mask in target pixels — see `ImageAdjustments.depthFalloff`. */
+/** Default feather radius of the depth mask in source-image pixels — see `ImageAdjustments.depthFalloff`. */
 const DEFAULT_DEPTH_FALLOFF = 48;
 
 /**
@@ -26,10 +26,12 @@ const DEFAULT_DEPTH_FALLOFF = 48;
  * `depthSource: 'mask'`) is graded per pixel; otherwise the painted matte
  * plays the depth map's role — the subject (mask alpha, feathered by
  * `depthFalloff`) stays sharp, blur ramps across the feathered edge and
- * reaches `blur` px outside it. Both paths run at target resolution in
- * DISPLAY orientation, after the orientation/crop/resize transform. The
- * render stage only fetches this chunk when a source exists; the no-source
- * return is defence in depth so a direct caller cannot crash on it.
+ * reaches `blur` px outside it. Both paths run at the full resolution of the
+ * decoded raster in display orientation, BEFORE the output crop/resize
+ * transform, so `blur` is in source-image pixels and the look is invariant
+ * under output size. The render stage only fetches this chunk when a source
+ * exists; the no-source return is defence in depth so a direct caller cannot
+ * crash on it.
  */
 export function applyDepthBlur(
   ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D,
@@ -49,7 +51,7 @@ export function applyDepthBlur(
   }
   const falloff = adjustments.depthFalloff ?? DEFAULT_DEPTH_FALLOFF;
 
-  // The painted matte, scaled to the target raster…
+  // The painted matte, scaled to the full-resolution raster…
   const maskNative = createCanvas(mask.width, mask.height);
   const maskNativeCtx = getContext2D(maskNative);
   if (!maskNativeCtx) {
@@ -109,9 +111,9 @@ export function applyDepthBlur(
  * deliberately ignored: |depth − focus| is invariant under a global flip, so
  * disparity and inverse-Z planes grade identically; `representation` stays
  * exposed to callers but does not change the mix. Two levels keep the
- * transient at three target-size buffers (raster, blurred layer, output); a
- * true variable-radius pyramid would need K+1 and is out of scope for a
- * one-shot conversion.
+ * transient at three full-resolution buffers (raster, blurred layer, output
+ * canvas); a true variable-radius pyramid would need K+1 and is out of
+ * scope for a one-shot conversion.
  */
 function applyDepthBlurFromPlane(
   ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D,
@@ -140,21 +142,26 @@ function applyDepthBlurFromPlane(
       if (v > max) max = v;
     }
   }
-  const span = max - min || 1;
-  const depthAt = (x: number, y: number): number => {
-    const px = Math.min(pw - 1, Math.max(0, Math.floor((x / w) * pw)));
-    const py = Math.min(ph - 1, Math.max(0, Math.floor((y / h) * ph)));
-    return (plane[py * row + px] - min) / span;
-  };
-
+  const range = max - min;
+  const invSpan = range === 0 ? 0 : 1 / range;
+  const xs = new Int32Array(w);
+  for (let x = 0; x < w; x++) {
+    xs[x] = Math.min(pw - 1, Math.max(0, Math.floor((x / w) * pw)));
+  }
   const focus = adjustments.focus ?? { x: 0.5, y: 0.5 };
-  const focusDepth = depthAt(
-    Math.round(focus.x * (w - 1)),
-    Math.round(focus.y * (h - 1))
-  );
+  const focusPx = Math.min(pw - 1, Math.max(0, Math.floor(focus.x * pw)));
+  const focusPy = Math.min(ph - 1, Math.max(0, Math.floor(focus.y * ph)));
+  const focusDepth = (plane[focusPy * row + focusPx] - min) * invSpan;
   // max(f, 1−f) ≥ 0.5 always, so the fallback is unreachable defence in depth.
   /* v8 ignore next 1 */
   const maxDelta = Math.max(focusDepth, 1 - focusDepth) || 1;
+  // Precompute the ramp weight per raw plane value once: the per-pixel loop
+  // runs at full resolution, so the pow belongs in a table.
+  const weights = new Float32Array(range + 1);
+  for (let d = 0; d <= range; d++) {
+    const t = Math.min(1, Math.max(0, Math.abs(d * invSpan - focusDepth) / maxDelta));
+    weights[d] = Math.pow(t, 1.3);
+  }
 
   // Raster + full-radius layer.
   const raster = ctx.getImageData(0, 0, w, h);
@@ -166,6 +173,7 @@ function applyDepthBlurFromPlane(
   blurredCtx.filter = `blur(${radius}px)`;
   blurredCtx.drawImage(canvas, 0, 0);
   const blurred = blurredCtx.getImageData(0, 0, w, h);
+  releaseCanvas(blurredCanvas);
 
   // Optional painted matte protects the subject on top of the depth ramp.
   let matte: Uint8ClampedArray | null = null;
@@ -193,20 +201,21 @@ function applyDepthBlurFromPlane(
     releaseCanvas(maskCanvas);
   }
 
-  const out = new ImageData(w, h);
+  // Reuse the raster ImageData as the output buffer to keep peak memory down
+  // at full resolution.
   for (let y = 0; y < h; y++) {
+    const py = Math.min(ph - 1, Math.max(0, Math.floor((y / h) * ph)));
+    const rowBase = py * row;
     for (let x = 0; x < w; x++) {
       const i = (y * w + x) * 4;
-      const t = Math.min(1, Math.max(0, Math.abs(depthAt(x, y) - focusDepth) / maxDelta));
-      let weight = Math.pow(t, 1.3);
+      let weight = weights[plane[rowBase + xs[x]] - min];
       if (matte !== null) {
         weight *= 1 - matte[i + 3] / 255;
       }
       for (let c = 0; c < 4; c++) {
-        out.data[i + c] = raster.data[i + c] + (blurred.data[i + c] - raster.data[i + c]) * weight;
+        raster.data[i + c] += (blurred.data[i + c] - raster.data[i + c]) * weight;
       }
     }
   }
-  ctx.putImageData(out, 0, 0);
-  releaseCanvas(blurredCanvas);
+  ctx.putImageData(raster, 0, 0);
 }
