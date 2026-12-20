@@ -19,7 +19,15 @@ const isBuilt = existsSync(`${DIST}/index.mjs`);
 // publicDir would silently delete every guard in this file.
 const isCI = !!process.env.CI;
 
-// 33_500 (from 33_000): the review round's observable fail-closed withhold —
+// 35_000 (from 33_500): the image-adjustments surface — `validateAdjustments`
+// (bounds-checked up front in all four entry points + worker APIs), the
+// `AdjustmentsInvalid` message, `buildAdjustmentFilter` (the single source of
+// the filter string), the bag wiring, and the scratch-canvas filtered draw in
+// `renderAndEncode` (putImageData ignores ctx.filter, so the tuning rides a
+// filtered draw at native resolution). All eager by contract: validation
+// before decode, the filter string built before the first draw. Measured
+// 2026-12-20: CJS 34,580 B, ESM 32,462 B raw / 11,778 gz. ~420 B headroom.
+// Earlier: 33_500 (from 33_000): the review round's observable fail-closed withhold —
 // `ExifStripWithheldWarning` + `notifyExifStripWithheld` + its one-shot flag +
 // the `__resetExifStripWithheldWarning` test hook + the pre-pass call site.
 // All irreducibly eager by contract: the warn fires from the main-thread edit
@@ -86,7 +94,7 @@ const isCI = !!process.env.CI;
 // Earlier history: 23_500 (from 23_000)
 // covered the native-chunk breadcrumb and fallback error-class
 // discrimination, which are entry-thread logic for the same reason.
-const EAGER_BUDGET_BYTES = 33_500;
+const EAGER_BUDGET_BYTES = 35_000;
 // A hoisted implementation leaves a re-export stub on the dynamic edge, so the
 // `import()` check alone passes.
 const DEFERRED_CHUNK_MIN_BYTES = 1_000;

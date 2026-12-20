@@ -58,6 +58,9 @@ describe('Messages', () => {
       expect(Messages.BackgroundInvalid(42)).toBe(
         'background must be a non-empty CSS color string, got: 42'
       );
+      expect(
+        Messages.AdjustmentsInvalid('blur must be a finite number in [0, 4096], got: -1')
+      ).toBe('invalid adjustments: blur must be a finite number in [0, 4096], got: -1');
       expect(Messages.ExifInvalid('exif.set must be an object')).toBe(
         'Invalid exif option: exif.set must be an object'
       );

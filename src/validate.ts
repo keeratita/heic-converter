@@ -1,7 +1,7 @@
 import { Messages } from './messages/core';
 import { HeicConverterError } from './errors';
 import { SUPPORTED_FORMATS } from './types';
-import type { CropOptions, ExifEditOptions, ImageFormat, ResizeOptions } from './types';
+import type { CropOptions, ExifEditOptions, ImageAdjustments, ImageFormat, ResizeOptions } from './types';
 
 /**
  * Option validators shared by `index.ts` (`convertHeic`/`convertMany`) and
@@ -34,6 +34,7 @@ export function validateConvertOptions(options?: {
   maxBytes?: number;
   colorSpace?: 'srgb' | 'display-p3';
   background?: string;
+  adjustments?: ImageAdjustments;
   exif?: ExifEditOptions;
   maxWidth?: number;
   maxHeight?: number;
@@ -43,6 +44,7 @@ export function validateConvertOptions(options?: {
   if (options?.quality !== undefined) {
     validateQuality(options.quality);
   }
+  validateAdjustments(options?.adjustments);
   if (options?.maxBytes !== undefined) {
     validateMaxBytes(options.maxBytes);
     // The search only works on encoders that honor quality; png ignores it
@@ -171,6 +173,48 @@ function validateColorSpace(value: unknown): void {
 function validateBackground(value: unknown): void {
   if (value !== undefined && (typeof value !== 'string' || value.length === 0)) {
     throw new HeicConverterError('invalid_input', Messages.BackgroundInvalid(value));
+  }
+}
+
+// Bounds are the canvas-filter contract's own edges: a negative blur or
+// multiplier is invalid (engines would drop the whole filter string — a
+// silent no-op the caller would misread as "applied"), and absurd radii or
+// multipliers are outside what any engine composites usefully. Zero IS valid
+// for the multipliers (brightness 0 = black, contrast 0 = gray, saturate 0
+// = monochrome — all meaningful CSS). Unknown keys are ignored, matching the
+// repo's unknown-option posture.
+const ADJUSTMENT_MAX_BLUR = 4096;
+const ADJUSTMENT_MAX_MULTIPLIER = 10;
+
+function validateAdjustments(adjustments: unknown): void {
+  if (adjustments === undefined) {
+    return;
+  }
+  if (typeof adjustments !== 'object' || adjustments === null || Array.isArray(adjustments)) {
+    throw new HeicConverterError('invalid_input', Messages.AdjustmentsInvalid(`expected an object, got: ${adjustments}`));
+  }
+  const bag = adjustments as Record<string, unknown>;
+  const blur = bag.blur;
+  if (blur !== undefined) {
+    if (typeof blur !== 'number' || !Number.isFinite(blur) || blur < 0 || blur > ADJUSTMENT_MAX_BLUR) {
+      throw new HeicConverterError(
+        'invalid_input',
+        Messages.AdjustmentsInvalid(`blur must be a finite number in [0, ${ADJUSTMENT_MAX_BLUR}], got: ${blur}`)
+      );
+    }
+  }
+  for (const field of ['brightness', 'contrast', 'saturation'] as const) {
+    const value = bag[field];
+    if (value !== undefined) {
+      if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > ADJUSTMENT_MAX_MULTIPLIER) {
+        throw new HeicConverterError(
+          'invalid_input',
+          Messages.AdjustmentsInvalid(
+            `${field} must be a finite number in [0, ${ADJUSTMENT_MAX_MULTIPLIER}], got: ${value}`
+          )
+        );
+      }
+    }
   }
 }
 

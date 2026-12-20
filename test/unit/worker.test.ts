@@ -1518,6 +1518,26 @@ describe('worker entry-point validation (main thread)', () => {
     }
   });
 
+  it('rejects malformed adjustments on the main thread before any worker boot', async () => {
+    // Pure option validation — no canvas involved, so no document mock: the
+    // typed `invalid_input` must arrive without booting a worker.
+    const error = await convertHeicInWorker(input(), {
+      workerUrl: validateUrl(),
+      adjustments: { blur: -3 },
+    } as never).catch((e) => e);
+    expect(error).toMatchObject({ code: 'invalid_input' });
+    expect((error as Error).message).toContain('invalid adjustments: blur');
+    expect(MockWorker.instances).toHaveLength(0);
+
+    const batchError = await convertManyInWorker([input()], {
+      workerUrl: validateUrl(),
+      adjustments: { brightness: 99 },
+    } as never).catch((e) => e);
+    expect(batchError).toMatchObject({ code: 'invalid_input' });
+    expect((batchError as Error).message).toContain('invalid adjustments: brightness');
+    expect(MockWorker.instances).toHaveLength(0);
+  });
+
   it('convertManyInWorker validates batch knobs like convertMany does', async () => {
     // Batch-only knobs go through `validateBatchOptions`, so a malformed one
     // gets the same main-thread rejection `convertMany` gives — not a silently

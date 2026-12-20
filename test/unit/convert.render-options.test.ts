@@ -140,3 +140,76 @@ describe('convertMany — background gate', () => {
     }
   });
 });
+
+describe('convertHeic — adjustments validation', () => {
+  beforeEach(() => {
+    resetConvertMocks();
+  });
+
+  it.each([
+    [{ blur: -1 }, /invalid adjustments: blur/],
+    [{ blur: 4097 }, /invalid adjustments: blur/],
+    [{ blur: '4' }, /invalid adjustments: blur/],
+    [{ blur: NaN }, /invalid adjustments: blur/],
+    [{ blur: Infinity }, /invalid adjustments: blur/],
+    [{ blur: null }, /invalid adjustments: blur/],
+    [{ brightness: -1 }, /invalid adjustments: brightness/],
+    [{ brightness: 11 }, /invalid adjustments: brightness/],
+    [{ contrast: 'high' }, /invalid adjustments: contrast/],
+    [{ saturation: NaN }, /invalid adjustments: saturation/],
+    [[], /expected an object/],
+    ['blur(2)', /expected an object/],
+    [42, /expected an object/],
+    [null, /expected an object/],
+  ])('rejects %o up front', async (adjustments, messagePart) => {
+    await expectRejectedUpFront(
+      convertHeic(INPUT, { adjustments: adjustments as never }),
+      'invalid_input',
+      messagePart
+    );
+  });
+
+  it('accepts the documented bounds and ignores unknown keys', async () => {
+    // Zero multipliers are valid CSS (black / gray / monochrome), not a
+    // rejection — the bounds test pins that reading.
+    await convertHeic(INPUT, {
+      adjustments: { blur: 0, brightness: 0, contrast: 10, saturation: 0, bogus: true } as never,
+    });
+    const args = mockState.renderAndEncodeMock.mock.calls[0] as unknown[];
+    expect(args).toHaveLength(10);
+    expect((args[9] as { adjustments?: object }).adjustments).toEqual({
+      blur: 0,
+      brightness: 0,
+      contrast: 10,
+      saturation: 0,
+      bogus: true,
+    });
+  });
+});
+
+describe('convertHeic — adjustments pass-through', () => {
+  beforeEach(() => {
+    resetConvertMocks();
+  });
+
+  it('rides the trailing render-options bag only when set', async () => {
+    const adjustments = { blur: 3, contrast: 1.1 };
+    await convertHeic(INPUT, { adjustments });
+    const withBag = mockState.renderAndEncodeMock.mock.calls[0] as unknown[];
+    expect(withBag).toHaveLength(10);
+    expect((withBag[9] as { adjustments?: object }).adjustments).toBe(adjustments);
+
+    resetConvertMocks();
+    await convertHeic(INPUT, {});
+    const without = mockState.renderAndEncodeMock.mock.calls[0] as unknown[];
+    expect(without).toHaveLength(9);
+  });
+
+  it('validates on the main thread for convertMany too', async () => {
+    await expectRejectedUpFront(
+      convertMany([INPUT], { adjustments: { blur: -2 } as never }),
+      'invalid_input',
+      /invalid adjustments: blur/
+    );
+  });
+});

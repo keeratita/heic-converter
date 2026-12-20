@@ -441,6 +441,7 @@ These fields are shared by [`convertHeic`](#convertheicinput-options) and [`conv
 | `nativeDecode` | `boolean \| 'auto'` | `'auto'` | Decode with the platform's native HEIC support (`createImageBitmap`) instead of the bundled libheif WASM; falls back to libheif transparently. Native-first is the default posture — an absent value behaves as `'auto'`; an explicit `false` pins libheif. Ignored when `decoder` is injected, any truthy `preserveExif` (incl. `'safe'`), or `applyOrientation: false` | `invalid_input` |
 | `colorSpace` | `'srgb' \| 'display-p3'` | `'srgb'` | Canvas color space for the render stage — `'display-p3'` requests a P3-tagged 2D context via the context-creation settings. Every canvas of one conversion is created with the same requested space. See [Render options](#render-options-colorspace--background) | `invalid_input` |
 | `background` | `string` | — | CSS color the raster is composited over before encode. Parsed on a throwaway canvas BEFORE any decode work — an unparsable value rejects up front. See [Render options](#render-options-colorspace--background) | `invalid_input` |
+| `adjustments` | [`ImageAdjustments`](#image-adjustments-adjustments) | — | Synthetic post-decode tuning — extra blur plus brightness/contrast/saturation multipliers — applied BEFORE encode so every target format carries it. Bounds-checked up front. See [Image adjustments](#image-adjustments-adjustments) | `invalid_input` |
 | `output` | [`OutputShape`](#outputshape) | `'blob'` | Representation of the result; also selects the return type | `invalid_input` |
 | `signal` | `AbortSignal` | — | Cooperative cancellation; rejects with `aborted` | `invalid_input` |
 | `decoder` | [`IHeicDecoder`](#iheicdecoder) | fresh `LibheifDecoder` | Inject a custom decoder. The library never calls `free()` on an injected instance | — (worker APIs: `invalid_input`) |
@@ -517,6 +518,16 @@ Two render-stage options ride the conversion's trailing options bag (the frozen 
 - When set, the render stage always takes the source-canvas path — the matte fills the **post-transform target geometry** (orientation/crop/resize applied) first, then the raster is drawn over it so alpha composites naturally. (`putImageData` on the target would overwrite the matte, so the direct-write fast path is used only when no background is set.)
 - Works for every target format; JPEG/WebP/AVIF drop the alpha (the matte replaces transparency), PNG/SVG keep it (the matte sits under the raster's transparent regions only where alpha < 255).
 - The `maxBytes` budget search runs on the filled raster — the fill happens once, before the encode loop.
+
+### Image adjustments (`adjustments`)
+
+**`adjustments: ImageAdjustments`** — synthetic post-decode tuning (`{ blur?, brightness?, contrast?, saturation? }`) applied BEFORE encode, so every target format carries it:
+
+- **Semantics**: `blur` is an extra blur radius in **source-image pixels** — the pass runs at native resolution (a scratch canvas + one filtered draw at identity scale), so the radius is scale-invariant under orientation/crop/resize. The multipliers are CSS-filter semantics: `brightness`/`contrast`/`saturate` with `1` = unchanged, `0` = black / gray / monochrome. Component order is fixed (blur first); defaults are omitted from the filter string.
+- **Monotonic blur — what it cannot do**: the blur can only ADD on top of any baked-in look. It cannot remove or re-composite a baked-in Portrait-mode blur or an f-stop: an exported HEIC carries neither the depth map nor the sharp original (and libheif's C API exposes neither), so there is nothing in the file to re-blur against. This is post-processing of the decoded raster, honestly named — not a Portrait preset.
+- **Bounds** (checked up front, all four entry points + worker APIs): `blur` ∈ `[0, 4096]`; each multiplier ∈ `[0, 10]`; a non-object bag rejects with `invalid_input`; unknown keys are ignored (the repo's unknown-option posture).
+- **Engine posture**: engines without canvas-filter support silently ignore the whole bag (no probe, no error — the output is simply unadjusted, and a preview built on the same filter string degrades identically, so what you see is what you get).
+- **Cost**: when set, the render stage takes the source-canvas path (one native-resolution scratch canvas + one filtered draw, released before encode). `putImageData` ignores `ctx.filter`, which is why the tuning rides a filtered draw instead.
 
 ### Output size budget (`maxBytes`)
 
@@ -989,7 +1000,7 @@ type HeicConverterErrorCode =
 
 | `code` | Thrown by | Meaning |
 | --- | --- | --- |
-| `invalid_input` | all APIs (conversion + raw decode) | Unsupported input type; non-boolean `applyOrientation`/`continueOnError`/`reuseDecoders`, `preserveExif` outside `true`/`false`/`'safe'`, `nativeDecode` outside `true`/`false`/`'auto'`, `colorSpace` outside `'srgb'`/`'display-p3'`, `background` not a non-empty string or not a parsable CSS color (semantic parse runs pre-decode), unknown `output`, malformed `signal`; malformed `exif` option (unknown keys, bad types/ranges, non-ASCII strings, bad `strip` members, or `exif` without a truthy `preserveExif`); or a worker helper called with a `decoder` |
+| `invalid_input` | all APIs (conversion + raw decode) | Unsupported input type; non-boolean `applyOrientation`/`continueOnError`/`reuseDecoders`, `preserveExif` outside `true`/`false`/`'safe'`, `nativeDecode` outside `true`/`false`/`'auto'`, `colorSpace` outside `'srgb'`/`'display-p3'`, `background` not a non-empty string or not a parsable CSS color (semantic parse runs pre-decode), `adjustments` not an object or with a field outside `[0, 4096]` (blur) / `[0, 10]` (multipliers), unknown `output`, malformed `signal`; malformed `exif` option (unknown keys, bad types/ranges, non-ASCII strings, bad `strip` members, or `exif` without a truthy `preserveExif`); or a worker helper called with a `decoder` |
 | `invalid_quality` | all conversion APIs | `quality` outside `0.0`–`1.0` or not a finite number |
 | `invalid_resize` | all conversion APIs | `scale`/`maxWidth`/`maxHeight` not positive finite numbers, or target size exceeds 16384 px |
 | `invalid_format` | all conversion APIs | Unknown `to` value, `maxBytes` combined with `to: 'png'`/`'svg'`, or `exif` with a non-EXIF target (`webp`/`avif`/`svg`) |

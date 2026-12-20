@@ -11,6 +11,7 @@ import type { DecodedImage } from '../../src/types';
 
 interface MockContext {
   fillStyle: string;
+  filter: string;
   fillRect: ReturnType<typeof vi.fn>;
   putImageData: ReturnType<typeof vi.fn>;
   createImageData: ReturnType<typeof vi.fn>;
@@ -47,6 +48,7 @@ const makeContext = (calls?: string[]): MockContext => {
       // An invalid assignment is ignored, exactly like the real property.
       if (VALID_COLOR.test(value)) fillStyle = value;
     },
+    filter: '',
     fillRect: vi.fn(() => calls?.push('fillRect')),
     putImageData: vi.fn(() => calls?.push('putImageData')),
     createImageData: vi.fn((w: number, h: number) => ({ data: new Uint8ClampedArray(w * h * 4) })),
@@ -317,6 +319,56 @@ describe('renderAndEncode — render options bag', () => {
     expect(targetCtx.fillRect).toHaveBeenCalledWith(0, 0, 2, 2);
     expect(sourceCtx.putImageData).toHaveBeenCalledOnce();
     expect(targetCtx.putImageData).not.toHaveBeenCalled();
+  });
+
+  it('applies the adjustments as a filtered draw at native resolution', async () => {
+    const targetCtx = makeContext(callOrder);
+    const sourceCtx = makeContext(callOrder);
+    const scratchCtx = makeContext(callOrder);
+    contextResults = [targetCtx, sourceCtx, scratchCtx];
+
+    await renderAndEncode(decodedImage(), 'jpeg', 0.92, undefined, true, undefined, false, undefined, undefined, {
+      adjustments: { blur: 4, brightness: 1.2 },
+    });
+
+    // putImageData ignores ctx.filter, so the raster lands on a scratch
+    // canvas and the SOURCE context draws it through with the filter set —
+    // at identity scale, so the blur radius is source-pixels. The target
+    // then draws the tuned source; putImageData never touches the target.
+    expect(callOrder).toEqual(['putImageData', 'drawImage', 'drawImage']);
+    expect(sourceCtx.filter).toBe('blur(4px) brightness(1.2)');
+    expect(scratchCtx.putImageData).toHaveBeenCalledOnce();
+    expect(scratchCtx.drawImage).not.toHaveBeenCalled();
+    expect(targetCtx.putImageData).not.toHaveBeenCalled();
+    expect(targetCtx.drawImage).toHaveBeenCalledOnce();
+  });
+
+  it('maps an unavailable scratch context to render_encode_failed', async () => {
+    const targetCtx = makeContext(callOrder);
+    const sourceCtx = makeContext(callOrder);
+    // The third getContext (the scratch canvas) yields undefined — the same
+    // realm shape the other context-unavailable guards pin.
+    contextResults = [targetCtx, sourceCtx, undefined];
+
+    await expect(
+      renderAndEncode(decodedImage(), 'jpeg', 0.92, undefined, true, undefined, false, undefined, undefined, {
+        adjustments: { blur: 2 },
+      })
+    ).rejects.toMatchObject({ code: 'render_encode_failed' });
+  });
+
+  it('sets no filter for an all-default adjustments bag', async () => {
+    const targetCtx = makeContext(callOrder);
+    const sourceCtx = makeContext(callOrder);
+    const scratchCtx = makeContext(callOrder);
+    contextResults = [targetCtx, sourceCtx, scratchCtx];
+
+    await renderAndEncode(decodedImage(), 'jpeg', 0.92, undefined, true, undefined, false, undefined, undefined, {
+      adjustments: { blur: 0, brightness: 1, contrast: 1, saturation: 1 },
+    });
+
+    expect(sourceCtx.filter).toBe('');
+    expect(callOrder).toEqual(['putImageData', 'drawImage', 'drawImage']);
   });
 
   it('fills before the orientation transform (device-space fill)', async () => {

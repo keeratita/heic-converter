@@ -1,4 +1,4 @@
-import type { CropOptions, DecodedImage, ImageFormat, ResizeOptions } from '../types';
+import type { CropOptions, DecodedImage, ImageAdjustments, ImageFormat, ResizeOptions } from '../types';
 import { Messages } from '../messages/core';
 import { HeicConverterError } from '../errors';
 import { throwIfAborted, validateCrop, validateFormat, validateResize } from '../validate';
@@ -275,6 +275,31 @@ function createCanvas(width: number, height: number): HTMLCanvasElement | Offscr
 export interface RenderOptions {
   colorSpace?: 'srgb' | 'display-p3';
   background?: string;
+  adjustments?: ImageAdjustments;
+}
+
+/**
+ * The canvas-filter string for an adjustments bag: components in a fixed
+ * order, defaults omitted (a blur of `0` or a multiplier of `1` contributes
+ * nothing), so an all-default bag yields `''` — which `ctx.filter` reads as
+ * "none" and costs nothing. Exported for the unit tests; the order is part
+ * of the contract (blur before the tone multipliers).
+ */
+export function buildAdjustmentFilter(adjustments: ImageAdjustments): string {
+  const parts: string[] = [];
+  if (adjustments.blur !== undefined && adjustments.blur > 0) {
+    parts.push(`blur(${adjustments.blur}px)`);
+  }
+  if (adjustments.brightness !== undefined && adjustments.brightness !== 1) {
+    parts.push(`brightness(${adjustments.brightness})`);
+  }
+  if (adjustments.contrast !== undefined && adjustments.contrast !== 1) {
+    parts.push(`contrast(${adjustments.contrast})`);
+  }
+  if (adjustments.saturation !== undefined && adjustments.saturation !== 1) {
+    parts.push(`saturate(${adjustments.saturation})`);
+  }
+  return parts.join(' ');
 }
 
 // The single 2D-context seam: the color space rides on the creation-time
@@ -561,6 +586,7 @@ export async function renderAndEncode(
 
   const colorSpace = renderOptions?.colorSpace;
   const background = renderOptions?.background;
+  const adjustments = renderOptions?.adjustments;
   const canvas = createCanvas(target.width, target.height);
   const ctx = getContext2D(canvas, colorSpace);
   if (!ctx) {
@@ -570,7 +596,11 @@ export async function renderAndEncode(
   // `background` forces the source-canvas path even without transform/resize:
   // `putImageData` on the target would OVERWRITE the matte, so the raster is
   // drawn through instead (alpha composites naturally over the fill).
-  if (needsTransform || needsResize || background !== undefined) {
+  // `adjustments` force the same path: `putImageData` IGNORES `ctx.filter`,
+  // so the tuning needs a filtered draw — at native resolution, which makes
+  // the blur radius source-pixels and scale-invariant under the later
+  // transform/resize draws.
+  if (needsTransform || needsResize || background !== undefined || adjustments !== undefined) {
     // Pixels land on a full-resolution source canvas first; the browser's
     // high-quality resampling (and, when pending, the EXIF orientation and
     // the crop translation) is applied by drawing it through a transform.
@@ -579,7 +609,22 @@ export async function renderAndEncode(
     if (!sourceCtx) {
       throw new HeicConverterError('render_encode_failed', Messages.ContextUnavailable);
     }
-    writeImageData(sourceCtx, data, width, height);
+    if (adjustments !== undefined) {
+      // Scratch canvas holds the raw raster; the filtered draw applies the
+      // adjustments at 1:1 scale (identity transform — unambiguous filter
+      // semantics, blur radius in source pixels).
+      const scratch = createCanvas(width, height);
+      const scratchCtx = getContext2D(scratch, colorSpace);
+      if (!scratchCtx) {
+        throw new HeicConverterError('render_encode_failed', Messages.ContextUnavailable);
+      }
+      writeImageData(scratchCtx, data, width, height);
+      sourceCtx.filter = buildAdjustmentFilter(adjustments);
+      sourceCtx.drawImage(scratch, 0, 0);
+      releaseCanvas(scratch);
+    } else {
+      writeImageData(sourceCtx, data, width, height);
+    }
     if (background !== undefined) {
       // Fill BEFORE any transform/draw: the fill covers the post-transform
       // target geometry in device space, and the source then composites

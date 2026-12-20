@@ -203,6 +203,23 @@ export interface ExifEditOptions {
   strip?: Array<'gps' | 'serial'>;
 }
 
+/**
+ * Synthetic post-decode image adjustments (see {@link ConvertOptions.adjustments}
+ * for the full contract: monotonic blur in source pixels, CSS-filter
+ * multipliers, engine silent-ignore, bounds). Every field is optional; an
+ * omitted field (or `1` for the multipliers, `0` for blur) is a no-op.
+ */
+export interface ImageAdjustments {
+  /** Extra blur radius in source-image pixels, `[0, 4096]`. `0` or omitted = no blur. */
+  blur?: number;
+  /** CSS `brightness()` multiplier, `[0, 10]` (`0` = black). Default `1` (unchanged). */
+  brightness?: number;
+  /** CSS `contrast()` multiplier, `[0, 10]` (`0` = gray). Default `1` (unchanged). */
+  contrast?: number;
+  /** CSS `saturate()` multiplier, `[0, 10]` (`0` = monochrome). Default `1`. */
+  saturation?: number;
+}
+
 export interface ConvertOptions extends ResizeOptions {
   /**
    * Target format; must be one of {@link SUPPORTED_FORMATS}. An unknown
@@ -263,6 +280,24 @@ export interface ConvertOptions extends ResizeOptions {
    * covers the post-transform target geometry.
    */
   background?: string;
+
+  /**
+   * Synthetic post-decode image adjustments applied BEFORE encode, so every
+   * target format carries them: `blur` (extra blur radius in SOURCE-image
+   * pixels — monotonic: it can only ADD blur on top of any baked-in look,
+   * never remove it; scale-invariant under resize because the pass runs at
+   * native resolution), `brightness`/`contrast`/`saturation` (CSS-filter
+   * multipliers, `1` = unchanged). An engine without canvas-filter support
+   * silently ignores the whole bag (no probe, no error — the output is
+   * simply unadjusted, and a demo preview built on the same filter string
+   * degrades identically, so what you see is what you get). This is
+   * post-processing of the decoded raster: it cannot re-composite a
+   * baked-in Portrait-mode blur or an f-stop (neither the depth map nor the
+   * sharp original exists in an exported HEIC, and libheif's C API exposes
+   * neither). Any value outside the documented bounds rejects up front with
+   * `invalid_input`.
+   */
+  adjustments?: ImageAdjustments;
 
   /**
    * Custom decoder to inject; a default `LibheifDecoder` is used otherwise.

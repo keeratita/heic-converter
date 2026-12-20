@@ -388,8 +388,14 @@ export async function convertHeic<S extends OutputShape = 'blob'>(
     // nine-positional call shape (their tests pin it), and the bag's named
     // fields give future render options a churn-free home.
     const renderOptions =
-      options?.colorSpace !== undefined || options?.background !== undefined
-        ? { colorSpace: options?.colorSpace, background: options?.background }
+      options?.colorSpace !== undefined ||
+      options?.background !== undefined ||
+      options?.adjustments !== undefined
+        ? {
+            colorSpace: options?.colorSpace,
+            background: options?.background,
+            adjustments: options?.adjustments,
+          }
         : undefined;
     const renderTail =
       renderOptions !== undefined ? ([renderOptions] as const) : ([] as const);

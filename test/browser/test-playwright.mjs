@@ -181,6 +181,21 @@ async function runDemoConversions(page) {
   await convertOnDemo(page, { format: 'png', worker: 'main' });
   console.log('✅ Demo render options OK: matte + display-p3 conversion settled');
 
+  // Adjustments tuning: the sliders feed the SAME option the export uses.
+  // The debounced live preview must render (480 px JPEG through the same
+  // `adjustments` bag), and the export must settle with the tuning attached.
+  await page.fill('#blur', '40');
+  await page.dispatchEvent('#blur', 'input');
+  await page.waitForFunction(
+    () => (document.querySelector('#outFormat')?.textContent ?? '').includes('live preview'),
+    { timeout: 15000 }
+  );
+  await convertOnDemo(page, { format: 'jpeg', worker: 'main' });
+  console.log('✅ Demo adjustments OK: slider live preview + tuned export settled');
+  // Reset the slider so later runs are untuned.
+  await page.fill('#blur', '0');
+  await page.dispatchEvent('#blur', 'input');
+
   // Orientation regressions (moved here when the interactive sandbox page was
   // removed): the EXIF-only file must come out upright PORTRAIT (the canvas
   // applies tag 274); the `irot` file guards double rotation — libheif's

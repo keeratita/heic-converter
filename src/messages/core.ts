@@ -23,6 +23,7 @@ export const Messages = {
     `colorSpace must be 'srgb' or 'display-p3', got: ${value}`,
   BackgroundInvalid: (value: unknown): string =>
     `background must be a non-empty CSS color string, got: ${value}`,
+  AdjustmentsInvalid: (detail: string): string => `invalid adjustments: ${detail}`,
   ExifInvalid: (detail: string): string => `Invalid exif option: ${detail}`,
   PreserveExifInvalid: (value: unknown): string =>
     `preserveExif must be true, false, or 'safe', got: ${value}`,

@@ -16,6 +16,14 @@ const decoderEl = document.getElementById('decoder');
 const matteEl = document.getElementById('matte');
 const matteColorEl = document.getElementById('matteColor');
 const colorSpaceEl = document.getElementById('colorSpace');
+const blurEl = document.getElementById('blur');
+const brightnessEl = document.getElementById('brightness');
+const contrastEl = document.getElementById('contrast');
+const saturationEl = document.getElementById('saturation');
+const blurVal = document.getElementById('blurVal');
+const brightnessVal = document.getElementById('brightnessVal');
+const contrastVal = document.getElementById('contrastVal');
+const saturationVal = document.getElementById('saturationVal');
 const infoPanel = document.getElementById('infoPanel');
 const convertBtn = document.getElementById('convert');
 const cancelBtn = document.getElementById('cancel');
@@ -38,6 +46,83 @@ let objectUrl = null;
 // Monotonic run id: a new selection invalidates in-flight conversions, so
 // stale results never overwrite the current UI.
 let conversionId = 0;
+// Live-preview state: the slider preview is a small (480 px) conversion of
+// the same file through the SAME adjustments option the export uses — what
+// you see is the exported result, at preview scale. Debounced so a slider
+// drag does not queue a conversion per tick.
+let previewUrl = null;
+let previewTimer = null;
+let previewId = 0;
+let converting = false;
+
+function readAdjustments() {
+  const adjustments = {};
+  const blur = Number(blurEl.value);
+  const brightness = Number(brightnessEl.value);
+  const contrast = Number(contrastEl.value);
+  const saturation = Number(saturationEl.value);
+  // Defaults (blur 0, multipliers 1) contribute nothing — an all-default bag
+  // is omitted entirely so the render stage keeps its fast path.
+  if (blur > 0) adjustments.blur = blur;
+  if (brightness !== 1) adjustments.brightness = brightness;
+  if (contrast !== 1) adjustments.contrast = contrast;
+  if (saturation !== 1) adjustments.saturation = saturation;
+  return Object.keys(adjustments).length > 0 ? adjustments : undefined;
+}
+
+function updateAdjustmentLabels() {
+  blurVal.textContent = `${blurEl.value} px`;
+  brightnessVal.textContent = Number(brightnessEl.value).toFixed(2);
+  contrastVal.textContent = Number(contrastEl.value).toFixed(2);
+  saturationVal.textContent = Number(saturationEl.value).toFixed(2);
+}
+
+function schedulePreview() {
+  if (converting || !selectedFile || !conversionInput) {
+    return;
+  }
+  const adjustments = readAdjustments();
+  if (!adjustments) {
+    return; // back to defaults: the plain result is the Convert button's job
+  }
+  clearTimeout(previewTimer);
+  const id = ++previewId;
+  previewTimer = setTimeout(async () => {
+    if (id !== previewId || converting || !conversionInput) {
+      return;
+    }
+    try {
+      const blob = await convertHeic(conversionInput, {
+        to: 'jpeg',
+        quality: 0.72,
+        maxWidth: 480,
+        adjustments,
+      });
+      if (id !== previewId || converting) {
+        return;
+      }
+      if (previewUrl) {
+        URL.revokeObjectURL(previewUrl);
+      }
+      previewUrl = URL.createObjectURL(blob);
+      previewHint.hidden = true;
+      previewImg.style.display = 'block';
+      previewImg.src = previewUrl;
+      outputMeta.hidden = false;
+      outFormat.textContent = 'JPEG (live preview 480 px)';
+      outSize.textContent = formatBytes(blob.size);
+    } catch {
+      // The preview is informational: a failed preview never blocks anything.
+    }
+  }, 350);
+}
+
+for (const el of [blurEl, brightnessEl, contrastEl, saturationEl]) {
+  el.addEventListener('input', () => {
+    updateAdjustmentLabels();
+    schedulePreview();
+  });
+}
 
 function formatBytes(bytes) {
   if (bytes < 1024) return `${bytes} B`;
@@ -56,6 +141,14 @@ function resetOutput() {
     URL.revokeObjectURL(objectUrl);
     objectUrl = null;
   }
+  // Invalidate any pending/running live preview so a new file or conversion
+  // never leaves a stale 480 px preview in the slot.
+  previewId++;
+  clearTimeout(previewTimer);
+  if (previewUrl) {
+    URL.revokeObjectURL(previewUrl);
+    previewUrl = null;
+  }
   previewImg.style.display = 'none';
   previewImg.removeAttribute('src');
   previewHint.hidden = false;
@@ -69,6 +162,7 @@ function resetOutput() {
 
 // Lock the form (and show Cancel) while a conversion is in flight.
 function setControlsEnabled(enabled) {
+  converting = !enabled;
   convertBtn.disabled = !enabled || !selectedFile;
   formatEl.disabled = !enabled;
   qualityEl.disabled = !enabled;
@@ -80,6 +174,10 @@ function setControlsEnabled(enabled) {
   // The swatch is only meaningful while the matte is checked.
   matteColorEl.disabled = !enabled || !matteEl.checked;
   colorSpaceEl.disabled = !enabled;
+  blurEl.disabled = !enabled;
+  brightnessEl.disabled = !enabled;
+  contrastEl.disabled = !enabled;
+  saturationEl.disabled = !enabled;
   cancelBtn.hidden = enabled;
 }
 
@@ -354,6 +452,12 @@ convertBtn.addEventListener('click', async () => {
   }
   if (colorSpaceEl.value === 'display-p3') {
     options.colorSpace = 'display-p3';
+  }
+  // The sliders tune the SAME option the live preview ran through — the
+  // export carries exactly what the preview showed.
+  const adjustments = readAdjustments();
+  if (adjustments) {
+    options.adjustments = adjustments;
   }
 
   try {
