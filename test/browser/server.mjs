@@ -32,9 +32,6 @@ const COMPRESSIBLE_EXTENSIONS = new Set(['.html', '.css', '.js', '.mjs', '.wasm'
 
 // Exact-match routes (URL path -> file on disk).
 const EXACT_ROUTES = new Map([
-  ['/', path.join(__dirname, 'index.html')],
-  ['/index.html', path.join(__dirname, 'index.html')],
-  ['/sandbox.js', path.join(__dirname, 'sandbox.js')],
   ['/api-test.html', path.join(__dirname, 'api-test.html')],
   ['/api-test.js', path.join(__dirname, 'api-test.js')],
   ['/webkit-native.html', path.join(__dirname, 'webkit-native.html')],
@@ -91,8 +88,10 @@ const server = http.createServer((req, res) => {
   }
 
   // Canonicalize so the demo's relative assets resolve under `/demo/`
-  // (see the `/demo/` route note).
-  if (reqUrl === '/demo') {
+  // (see the `/demo/` route note). The interactive sandbox page was removed —
+  // its conversions live in the demo + api-test pages now — so the bare host
+  // and the legacy `/index.html` land on the demo instead of serving a page.
+  if (reqUrl === '/' || reqUrl === '/index.html' || reqUrl === '/demo') {
     res.writeHead(302, { Location: '/demo/' });
     res.end();
     return;
@@ -194,6 +193,6 @@ const server = http.createServer((req, res) => {
 server.listen(PORT, '127.0.0.1', () => {
   console.log(`\n🚀 CSP Sandbox Server running at: http://localhost:${PORT}`);
   console.log(`🔒 Content-Security-Policy is active.`);
-  console.log(`📂 Serving sandbox from: test/browser/index.html`);
+  console.log(`📂 The Pages demo is served at /demo/ (the root redirects there).`);
   console.log(`Press Ctrl+C to stop.\n`);
 });

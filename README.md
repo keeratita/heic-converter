@@ -894,7 +894,7 @@ npm run typecheck   # tsc over src/ *and* test/ — tests are excluded from tsco
 
 ### Run Browser E2E Tests
 
-Real browser conversions against the CSP sandbox and the GitHub Pages demo (`docs/`). Build first — both servers serve `dist/`:
+Real browser conversions under the CSP sandbox server — api-test, IIFE, and GitHub Pages demo (`docs/`) pages. Build first — the server serves `dist/`:
 
 ```bash
 npm run build

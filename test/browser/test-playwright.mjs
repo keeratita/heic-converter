@@ -11,71 +11,6 @@ function fail(message) {
   throw new Error(`E2E assertion failed: ${message}`);
 }
 
-// CSP sandbox (`test/browser/index.html`): every conversion must produce a
-// real blob — requested format, valid resolution, non-zero size.
-async function runSandboxConversions(page) {
-  const runConversion = async (fileName, format, quality, expectedResolution) => {
-    console.log(`\n--- Sandbox: ${fileName} -> ${format.toUpperCase()} (quality=${quality ?? 'default'}) ---`);
-
-    await page.locator('#fileInput').setInputFiles(path.join(ROOT_DIR, 'test/fixtures', fileName));
-    await page.selectOption('#formatSelect', format);
-    if (quality !== undefined) {
-      await page.fill('#qualityRange', quality.toString());
-      await page.dispatchEvent('#qualityRange', 'input');
-    }
-    await page.click('#clearLogsBtn');
-    await page.click('#convertBtn');
-
-    await page.waitForFunction(() => {
-      const lines = Array.from(document.querySelectorAll('#consoleOutput .log-success'));
-      return lines.some((line) => line.textContent && line.textContent.includes('Conversion successful!'));
-    }, { timeout: 30000 });
-
-    // `#outResolution` is written by `previewImage.onload` — a task after the
-    // success log, so wait for it instead of racing.
-    await page.waitForFunction(() => {
-      const m = /^(\d+)\s*x\s*(\d+)$/.exec(document.querySelector('#outResolution')?.textContent || '');
-      return m && Number(m[1]) > 0 && Number(m[2]) > 0;
-    }, { timeout: 10000 });
-
-    const outFormat = (await page.locator('#outFormat').textContent())?.trim();
-    const outResolution = (await page.locator('#outResolution').textContent())?.trim();
-    const outSize = (await page.locator('#outSize').textContent())?.trim();
-
-    const expectedFormat = { png: 'PNG', jpeg: 'JPEG', svg: 'SVG+XML' }[format];
-    if (outFormat !== expectedFormat) {
-      fail(`format: expected ${expectedFormat}, got ${outFormat}`);
-    }
-
-    const match = /^(\d+)\s*x\s*(\d+)$/.exec(outResolution || '');
-    if (!match || Number(match[1]) <= 0 || Number(match[2]) <= 0) {
-      fail(`resolution: got "${outResolution}"`);
-    }
-
-    if (expectedResolution !== undefined) {
-      const [ew, eh] = expectedResolution.split('x').map((v) => Number(v.trim()));
-      if (Number(match?.[1]) !== ew || Number(match?.[2]) !== eh) {
-        fail(`orientation: expected output ${expectedResolution}, got "${outResolution}"`);
-      }
-    }
-
-    if (!outSize || outSize === '0 Bytes') {
-      fail(`size: got "${outSize}"`);
-    }
-
-    console.log(`✅ Sandbox ${format.toUpperCase()} OK: ${outFormat} | ${outResolution} | ${outSize}`);
-  };
-
-  await runConversion('colors-with-alpha.heic', 'png');
-  await runConversion('example.heic', 'jpeg', 0.5);
-  await runConversion('colors-no-alpha.heic', 'svg');
-  // Orientation regressions: the EXIF-only file must come out upright PORTRAIT
-  // (the canvas applies tag 274); the `irot` file guards double rotation —
-  // libheif's applied transform must never stack with the EXIF tag.
-  await runConversion('exif-orientation-6.heic', 'jpeg', undefined, '1200x1600');
-  await runConversion('irot-orientation-6.heic', 'png', undefined, '1200x1600');
-}
-
 // Run one conversion on the GitHub Pages demo and wait for it to settle.
 // Returns the rendered preview width for follow-up assertions.
 async function convertOnDemo(page, { format, quality, maxWidth, worker } = {}) {
@@ -246,6 +181,28 @@ async function runDemoConversions(page) {
   await convertOnDemo(page, { format: 'png', worker: 'main' });
   console.log('✅ Demo render options OK: matte + display-p3 conversion settled');
 
+  // Orientation regressions (moved here when the interactive sandbox page was
+  // removed): the EXIF-only file must come out upright PORTRAIT (the canvas
+  // applies tag 274); the `irot` file guards double rotation — libheif's
+  // applied transform must never stack with the EXIF tag.
+  await page.uncheck('#matte');
+  for (const [fixture, format] of [
+    ['exif-orientation-6.heic', 'jpeg'],
+    ['irot-orientation-6.heic', 'png'],
+  ]) {
+    await page.locator('#fileInput').setInputFiles(path.join(ROOT_DIR, 'test/fixtures', fixture));
+    await page.waitForFunction(() =>
+      document.querySelector('#status')?.textContent?.includes('File ready'));
+    await convertOnDemo(page, { format, maxWidth: 0, worker: 'main' });
+    const dims = await page
+      .locator('#previewImg')
+      .evaluate((img) => [img.naturalWidth, img.naturalHeight]);
+    if (!(dims[0] < dims[1])) {
+      fail(`orientation regression ${fixture}: expected upright portrait, got ${dims[0]}x${dims[1]}`);
+    }
+  }
+  console.log('✅ Demo orientation regressions OK: EXIF tag 274 applied, irot not double-rotated');
+
   // Cancel: a running conversion must surface the Cancel control and
   // cancelling must restore the form. A fast conversion may beat the click,
   // so accept either terminal state — never a stuck-disabled form or a
@@ -406,13 +363,6 @@ async function runTest() {
       }
     });
 
-    console.log(`Navigating to ${BASE_URL}...`);
-    await page.goto(BASE_URL);
-
-    // Fail fast if `:3000` is not our sandbox (e.g. an unrelated dev server).
-    await page.waitForSelector('#formatSelect', { timeout: 5000 });
-
-    await runSandboxConversions(page);
     await runDemoConversions(page);
     await runApiTests(page);
     await runIife(page);
