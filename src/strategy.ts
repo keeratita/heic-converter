@@ -13,10 +13,11 @@ import type { ConvertOptions, IHeicDecoder } from './types';
  * The `nativeDecode` selection policy — the single source consulted by both
  * `convertHeic`'s strategy pick and `convertMany`'s pool gate, so they cannot
  * drift. `true`, `'auto'`, and an ABSENT value all take the native path (only
- * an explicit `false` pins libheif); `true` and `'auto'` differ only for the
- * `convertMany` pool gate (`batchPoolEligible` pools unless native is
- * EXPLICITLY selected and eligible). The native path yields no Exif item and
- * cannot report stored geometry, so those options pin the libheif path.
+ * an explicit `false` pins libheif); `true` and `'auto'` differ from an ABSENT
+ * value only for the `convertMany` pool gate (`batchPoolEligible` pools unless
+ * native is EXPLICITLY selected and eligible). The native path yields no Exif
+ * item and cannot report stored geometry, so those options pin the libheif
+ * path.
  */
 export function nativeDecodeEligible(
   options: Pick<ConvertOptions, 'nativeDecode' | 'preserveExif' | 'applyOrientation'> | undefined
@@ -105,7 +106,7 @@ export async function pickDecodeStrategy(
   if (!nativeDecodeEligible(options)) {
     return { decoder: new LibheifDecoder(), ownsDecoder: true, usingNative: false };
   }
-  // Capability lives in the lazy chunk; importing it is the opt-in cost.
+  // Capability lives in the lazy chunk; importing it is the native path's cost.
   let nativeModule: typeof import('./wasm/native') | undefined;
   try {
     nativeModule = await import('./wasm/native');

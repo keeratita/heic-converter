@@ -41,8 +41,8 @@ const LIMITS = {
 };
 
 /**
- * Gate (v): the Node-side one-time cost, measured in the shape the plan
- * intends. Plain-Node `convertHeic` rejects at the ENVIRONMENT gate (no
+ * Gate (v): the Node-side one-time cost, measured in the shape the default
+ * ships in. Plain-Node `convertHeic` rejects at the ENVIRONMENT gate (no
  * canvas) before the native chunk is ever imported — that rejection cost is
  * recorded too. The sticky-refusal path itself (realms that HAVE canvas but
  * no `createImageBitmap`: `initialize()` throws `decoder_init_failed`, the
