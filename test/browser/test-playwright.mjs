@@ -139,6 +139,14 @@ async function runDemoConversions(page) {
 
   console.log('✅ Demo PNG conversion OK: preview rendered, output meta + download wired');
 
+  // Container peek (N3): the info panel appears with the decoder-free facts —
+  // the lazy inspector chunk must have loaded and rendered its rows.
+  await page.waitForFunction(() => {
+    const panel = document.querySelector('#infoPanel');
+    return panel && !panel.hidden && panel.textContent.includes('Container info') && panel.textContent.includes('Dimensions');
+  }, { timeout: 20000 });
+  console.log('✅ Demo container peek OK: info panel rendered');
+
   // Error path: dropping a non-HEIC file must clear the previous selection.
   await page.locator('#fileInput').setInputFiles({
     name: 'not-an-image.txt',
@@ -146,7 +154,7 @@ async function runDemoConversions(page) {
     buffer: Buffer.from('this is not an image'),
   });
   await page.waitForFunction(() =>
-    document.querySelector('#status')?.textContent?.includes('Please select a .heic or .heif file.'));
+    document.querySelector('#status')?.textContent?.includes('Please select a .heic, .heif, or .livp file.'));
 
   if (!(await page.locator('#convert').isDisabled())) {
     fail('convert button must be disabled after a rejected file');
@@ -203,6 +211,40 @@ async function runDemoConversions(page) {
     fail(`worker: expected width <= 400, got ${workerWidth}`);
   }
   console.log(`✅ Demo worker conversion OK: output width ${workerWidth}`);
+
+  // Live Photo (N4): a .livp unwraps to its still image; the peek panel shows
+  // the content identifier the walker extracts from the MOV metadata (the
+  // committed fixture's pinned UUID). Stored entries — works in any realm.
+  await page.locator('#fileInput').setInputFiles(path.join(ROOT_DIR, 'test/fixtures', 'livp-contentid.livp'));
+  await page.waitForFunction(() =>
+    document.querySelector('#status')?.textContent?.includes('File ready'));
+  await page.waitForFunction(() => {
+    const panel = document.querySelector('#infoPanel');
+    return panel && !panel.hidden && panel.textContent.includes('Content identifier');
+  }, { timeout: 20000 });
+  const infoText = (await page.locator('#infoPanel').textContent()) ?? '';
+  if (!infoText.includes('E3B1C6F2-4A5D-11EE-9C49-001CF3A2B1C3')) {
+    fail(`demo livp: content identifier missing from the info panel: ${infoText.slice(0, 200)}`);
+  }
+  const livpWidth = await convertOnDemo(page, { format: 'png', worker: 'main' });
+  if (livpWidth <= 0) {
+    fail('demo livp: preview did not render');
+  }
+  const livpDownload = await page.locator('#download').getAttribute('download');
+  if (livpDownload !== 'livp-contentid.png') {
+    fail(`demo livp: download attribute: expected livp-contentid.png, got ${livpDownload}`);
+  }
+  console.log('✅ Demo Live Photo OK: still extracted, content identifier shown, conversion wired');
+
+  // Render options (N6): the matte + P3 wiring through the demo's options bag
+  // (correctness lives in the unit suites; this pins the demo plumbing).
+  await page.locator('#fileInput').setInputFiles(path.join(ROOT_DIR, 'test/fixtures', 'example.heic'));
+  await page.waitForFunction(() =>
+    document.querySelector('#status')?.textContent?.includes('File ready'));
+  await page.check('#matte');
+  await page.selectOption('#colorSpace', 'display-p3');
+  await convertOnDemo(page, { format: 'png', worker: 'main' });
+  console.log('✅ Demo render options OK: matte + display-p3 conversion settled');
 
   // Cancel: a running conversion must surface the Cancel control and
   // cancelling must restore the form. A fast conversion may beat the click,

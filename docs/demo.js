@@ -1,4 +1,4 @@
-import { convertHeic, convertHeicInWorker } from './dist/index.mjs';
+import { convertHeic, convertHeicInWorker, isLivp, heicFromLivp, getHeicInfo } from './dist/index.mjs';
 
 const dropzone = document.getElementById('dropzone');
 const fileInput = document.getElementById('fileInput');
@@ -11,6 +11,12 @@ const qualityEl = document.getElementById('quality');
 const qualityVal = document.getElementById('qualityVal');
 const maxWidthEl = document.getElementById('maxWidth');
 const workerEl = document.getElementById('worker');
+const exifEl = document.getElementById('exif');
+const decoderEl = document.getElementById('decoder');
+const matteEl = document.getElementById('matte');
+const matteColorEl = document.getElementById('matteColor');
+const colorSpaceEl = document.getElementById('colorSpace');
+const infoPanel = document.getElementById('infoPanel');
 const convertBtn = document.getElementById('convert');
 const cancelBtn = document.getElementById('cancel');
 const progressEl = document.getElementById('progress');
@@ -24,6 +30,9 @@ const download = document.getElementById('download');
 
 /** @type {File | null} */
 let selectedFile = null;
+/** @type {Blob | File | null} — the conversion target: the selected file, or
+ *  the still image extracted from a Live Photo archive. */
+let conversionInput = null;
 /** @type {string | null} */
 let objectUrl = null;
 // Monotonic run id: a new selection invalidates in-flight conversions, so
@@ -65,8 +74,18 @@ function setControlsEnabled(enabled) {
   qualityEl.disabled = !enabled;
   maxWidthEl.disabled = !enabled;
   workerEl.disabled = !enabled;
+  exifEl.disabled = !enabled;
+  decoderEl.disabled = !enabled;
+  matteEl.disabled = !enabled;
+  // The swatch is only meaningful while the matte is checked.
+  matteColorEl.disabled = !enabled || !matteEl.checked;
+  colorSpaceEl.disabled = !enabled;
   cancelBtn.hidden = enabled;
 }
+
+matteEl.addEventListener('change', () => {
+  matteColorEl.disabled = !matteEl.checked || convertBtn.disabled;
+});
 
 // Brands identifying a HEIF/HEIC container's `ftyp` box (ISO-BMFF): the
 // HEVC-based family plus the generic containers the decoder build handles.
@@ -94,6 +113,71 @@ async function looksLikeHeicContainer(file) {
   return false;
 }
 
+// Renders the peek panel. Values come from the file (Exif strings included),
+// so every cell is built with text nodes — never innerHTML.
+function renderInfoPanel(rows) {
+  infoPanel.textContent = '';
+  const title = document.createElement('div');
+  title.className = 'info-title';
+  title.textContent = 'Container info — read without booting the decoder';
+  infoPanel.appendChild(title);
+  for (const [label, value] of rows) {
+    const cell = document.createElement('div');
+    const strong = document.createElement('strong');
+    strong.textContent = `${label}: `;
+    cell.appendChild(strong);
+    cell.appendChild(document.createTextNode(value));
+    infoPanel.appendChild(cell);
+  }
+  infoPanel.hidden = false;
+}
+
+// Container peek (the N3 metadata surface): the lazy inspector chunk reports
+// dimensions, orientation policy, transform presence, image count, gain-map
+// presence, brand, and the Exif summary — no decoder boot. Fail-safe by
+// contract: a failed chunk fetch or an unparsable container reports less or
+// nothing, and the peek must never block the conversion UI.
+async function peekContainer(input, extraRows) {
+  const id = conversionId;
+  let info;
+  try {
+    info = await getHeicInfo(input);
+  } catch {
+    return; // informational only — the conversion path is untouched
+  }
+  if (id !== conversionId) {
+    return; // superseded while the inspector chunk was loading
+  }
+  const rows = [...extraRows];
+  rows.push(['Dimensions', `${info.width} × ${info.height}`]);
+  rows.push(['Brand', info.brand]);
+  rows.push([
+    'Orientation',
+    info.orientation !== undefined && info.orientation !== 1
+      ? `${info.orientation} (pending)`
+      : info.hasTransform
+        ? 'applied at decode'
+        : 'upright',
+  ]);
+  rows.push(['Transform (irot/imir)', info.hasTransform ? 'present' : 'none']);
+  rows.push(['Image items', String(info.imageCount)]);
+  rows.push(['Gain map', info.hasGainMap ? 'declared (base layer renders)' : 'none']);
+  const exif = info.exif;
+  if (exif) {
+    const camera = [exif.make, exif.model].filter(Boolean).join(' ');
+    if (camera) rows.push(['Camera', camera]);
+    const exposure = [];
+    if (exif.fNumber !== undefined) exposure.push(`f/${exif.fNumber}`);
+    if (exif.iso !== undefined) exposure.push(`ISO ${exif.iso}`);
+    if (exif.focalLength !== undefined) exposure.push(`${exif.focalLength} mm`);
+    if (exif.dateTimeOriginal) exposure.push(exif.dateTimeOriginal);
+    if (exif.lensModel) exposure.push(exif.lensModel);
+    rows.push(['Exif', exposure.length > 0 ? exposure.join(' · ') : 'present (no summarized fields)']);
+    rows.push(['GPS', exif.hasGps ? 'present' : 'none']);
+  }
+  renderInfoPanel(rows);
+}
+
 async function setFile(file) {
   // Invalidate in-flight conversions even when this file is rejected — a
   // stale completion must never repopulate cleared UI.
@@ -103,7 +187,9 @@ async function setFile(file) {
   const reject = (message) => {
     // Clear any previous selection so the UI cannot keep acting on a stale file.
     selectedFile = null;
+    conversionInput = null;
     fileMeta.hidden = true;
+    infoPanel.hidden = true;
     convertBtn.disabled = true;
     fileInput.value = ''; // allow re-selecting the same file later
     resetOutput();
@@ -111,33 +197,75 @@ async function setFile(file) {
   };
 
   const name = file.name.toLowerCase();
-  const isHeic = name.endsWith('.heic') || name.endsWith('.heif');
-  if (!isHeic) {
-    reject('Please select a .heic or .heif file.');
+  const isHeicName = name.endsWith('.heic') || name.endsWith('.heif');
+  const isLivpName = name.endsWith('.livp');
+  if (!isHeicName && !isLivpName) {
+    reject('Please select a .heic, .heif, or .livp file.');
     return;
   }
 
-  let looksLikeHeic;
-  try {
-    looksLikeHeic = await looksLikeHeicContainer(file);
-  } catch {
-    looksLikeHeic = false;
-  }
-  if (id !== conversionId) {
-    return; // superseded while the header was being read
-  }
-  if (!looksLikeHeic) {
-    reject('That file does not look like a HEIC/HEIF image (no HEIF ftyp header).');
-    return;
+  // The conversion target + any Live Photo facts for the peek panel.
+  let input = file;
+  let extraRows = [];
+  let readyNote = '';
+
+  if (isLivpName) {
+    // `isLivp` is the library's structural verdict over a validated central
+    // directory — a name is not enough, and malformed archives come back false
+    // rather than throwing.
+    const livp = await isLivp(file).catch(() => false);
+    if (id !== conversionId) {
+      return; // superseded while the archive was being read
+    }
+    if (!livp) {
+      reject('That file is not a Live Photo archive (.livp).');
+      return;
+    }
+    let parts;
+    try {
+      parts = await heicFromLivp(file);
+    } catch (error) {
+      if (id !== conversionId) {
+        return;
+      }
+      const message = error instanceof Error ? error.message : 'unknown error';
+      reject(`Live Photo extraction failed: ${message}`);
+      return;
+    }
+    if (id !== conversionId) {
+      return;
+    }
+    input = parts.heic;
+    extraRows.push(['Live Photo', parts.mov ? 'still + video unwrapped' : 'still unwrapped (no video entry)']);
+    if (parts.contentIdentifier) {
+      extraRows.push(['Content identifier', parts.contentIdentifier]);
+    }
+    readyNote = 'Live Photo still extracted. ';
+  } else {
+    let looksLikeHeic;
+    try {
+      looksLikeHeic = await looksLikeHeicContainer(file);
+    } catch {
+      looksLikeHeic = false;
+    }
+    if (id !== conversionId) {
+      return; // superseded while the header was being read
+    }
+    if (!looksLikeHeic) {
+      reject('That file does not look like a HEIC/HEIF image (no HEIF ftyp header).');
+      return;
+    }
   }
 
   selectedFile = file;
+  conversionInput = input;
   metaName.textContent = file.name;
   metaSize.textContent = formatBytes(file.size);
   fileMeta.hidden = false;
   resetOutput();
   setControlsEnabled(true);
-  setStatus('File ready. Choose output settings and convert.');
+  setStatus(`File ready. ${readyNote}Choose output settings and convert.`);
+  peekContainer(input, extraRows);
 }
 
 // Clicks are handled natively by the `<label for="fileInput">` wrapper — a
@@ -180,7 +308,7 @@ qualityEl.addEventListener('input', () => {
 });
 
 convertBtn.addEventListener('click', async () => {
-  if (!selectedFile) return;
+  if (!selectedFile || !conversionInput) return;
 
   const id = ++conversionId;
   resetOutput();
@@ -205,14 +333,37 @@ convertBtn.addEventListener('click', async () => {
     },
   };
 
+  // EXIF privacy: the select maps onto `preserveExif` — 'safe' strips GPS and
+  // the standard device-identifier tags before injection (fail-closed: an
+  // unverifiable strip withholds the block and warns once).
+  if (exifEl.value === 'keep') {
+    options.preserveExif = true;
+  } else if (exifEl.value === 'safe') {
+    options.preserveExif = 'safe';
+  }
+  // N7 escape hatch: 'auto' is the native-first default (omitted); pinning
+  // libheif also restores incremental progress reporting.
+  if (decoderEl.value === 'libheif') {
+    options.nativeDecode = false;
+  }
+  // N6 render options: the matte composites the raster over the color before
+  // encode; P3 tags the canvas wider (engages only when selected — the sRGB
+  // default is omitted).
+  if (matteEl.checked) {
+    options.background = matteColorEl.value;
+  }
+  if (colorSpaceEl.value === 'display-p3') {
+    options.colorSpace = 'display-p3';
+  }
+
   try {
     const result = useWorker
-      ? await convertHeicInWorker(selectedFile, {
+      ? await convertHeicInWorker(conversionInput, {
           workerUrl: new URL('./worker.js', import.meta.url),
           workerType: 'module',
           ...options,
         })
-      : await convertHeic(selectedFile, options);
+      : await convertHeic(conversionInput, options);
 
     // Ignore completions from stale conversions (file/settings changed mid-flight).
     if (id !== conversionId) {
@@ -274,4 +425,4 @@ cancelBtn.addEventListener('click', () => {
   setStatus('Conversion cancelled.', '');
 });
 
-setStatus('Select a HEIC file to begin.');
+setStatus('Select a HEIC or Live Photo file to begin.');

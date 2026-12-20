@@ -163,6 +163,41 @@
             padding: 8px;
         }
 
+        /* The peek panel's full-width heading row. */
+        .info-title {
+            grid-column: 1 / -1;
+            background: transparent;
+            border: 0;
+            padding: 0;
+            font-size: 0.8rem;
+            letter-spacing: 0.06em;
+            text-transform: uppercase;
+            color: var(--muted);
+        }
+
+        /* Matte checkbox + color swatch share one cell; the global control
+           rules size selects/ranges, so the color input is styled here. */
+        .matte-row {
+            display: flex;
+            gap: 10px;
+            align-items: center;
+        }
+
+        .matte-row input[type="checkbox"] {
+            width: 18px;
+            height: 18px;
+            accent-color: var(--primary);
+        }
+
+        .matte-row input[type="color"] {
+            flex: 1;
+            height: 42px;
+            border: 1px solid var(--line);
+            border-radius: 10px;
+            padding: 4px;
+            background: #fff;
+        }
+
         .meter {
             margin-top: 14px;
             height: 10px;
@@ -305,18 +340,20 @@
                 by this repository.
             </p>
 
-            <div class="upload" id="dropzone" role="button" tabindex="0" aria-label="Choose a HEIC file">
+            <div class="upload" id="dropzone" role="button" tabindex="0" aria-label="Choose a HEIC or Live Photo file">
                 <label class="upload-btn" for="fileInput">
-                    <strong>Drop a .heic or .heif file here</strong>
+                    <strong>Drop a .heic, .heif, or .livp file here</strong>
                     <small>or click to browse</small>
                 </label>
-                <input id="fileInput" class="visually-hidden-file" type="file" accept=".heic,.heif,image/heic,image/heif">
+                <input id="fileInput" class="visually-hidden-file" type="file" accept=".heic,.heif,.livp,image/heic,image/heif">
             </div>
 
             <div class="meta" id="fileMeta" hidden>
                 <div><strong>Name:</strong> <span id="metaName">-</span></div>
                 <div><strong>Size:</strong> <span id="metaSize">-</span></div>
             </div>
+
+            <div class="meta" id="infoPanel" hidden></div>
 
             <div class="row">
                 <div>
@@ -355,6 +392,41 @@
                 </div>
             </div>
 
+            <div class="row">
+                <div>
+                    <label for="exif">EXIF metadata</label>
+                    <select id="exif">
+                        <option value="off" selected>Off (privacy default)</option>
+                        <option value="keep">Keep</option>
+                        <option value="safe">Safe (strip GPS + device IDs)</option>
+                    </select>
+                </div>
+                <div>
+                    <label for="decoder">Decoder</label>
+                    <select id="decoder">
+                        <option value="auto" selected>Auto (native-first)</option>
+                        <option value="libheif">libheif (WASM only)</option>
+                    </select>
+                </div>
+            </div>
+
+            <div class="row">
+                <div>
+                    <label for="matte">Background matte</label>
+                    <div class="matte-row">
+                        <input id="matte" type="checkbox">
+                        <input id="matteColor" type="color" value="#ffffff" disabled aria-label="Matte color">
+                    </div>
+                </div>
+                <div>
+                    <label for="colorSpace">Color space</label>
+                    <select id="colorSpace">
+                        <option value="srgb" selected>sRGB</option>
+                        <option value="display-p3">Display P3</option>
+                    </select>
+                </div>
+            </div>
+
             <div class="row single-col">
                 <button id="convert" disabled>Convert image</button>
                 <button id="cancel" hidden>Cancel</button>
@@ -366,8 +438,10 @@
             <p id="status" class="status" aria-live="polite"></p>
 
             <p class="foot">
-                Note: conversion runs locally in your browser. Large files can take several seconds; the Web Worker
-                option keeps the page responsive.
+                Note: conversion runs locally in your browser. Live Photos (.livp) are unwrapped to their still
+                image first. On native-capable devices the platform decoder runs first (the native-first default)
+                and reports progress at completion; large files can take several seconds — the Web Worker option
+                keeps the page responsive.
             </p>
         </section>
 
