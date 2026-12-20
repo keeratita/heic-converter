@@ -551,4 +551,50 @@ describe('convertHeic - exif pre-pass before render', () => {
       new Array(serial.count).fill(0)
     );
   });
+
+  it('fails closed when a strip cannot be verified (incomplete scan)', async () => {
+    // One unknown-type tag makes the scan incomplete: the strip cannot be
+    // verified, so injection is withheld rather than shipping the unstripped
+    // block — the privacy contract fails closed.
+    const built = buildExif({
+      ifd0: {
+        entries: [
+          { tag: 0x1234, type: 13, count: 1 },
+          POINTER(EXIF_TAGS.exifIfd, 'exif'),
+          POINTER(EXIF_TAGS.gpsIfd, 'gps'),
+        ],
+      },
+      exif: { entries: [ASCII(EXIF_TAGS.bodySerialNumber, 'SERIAL-1', 12)] },
+      gps: { entries: [SHORT(1, 2)] },
+    });
+    const decoded = decodedWithBlock(built.block);
+    resetConvertMocks({ decodeImpl: async () => decoded });
+
+    await convertHeic(INPUT, { preserveExif: 'safe' });
+
+    const args = mockState.renderAndEncodeMock.mock.calls[0] as unknown[];
+    expect(args).toHaveLength(9);
+    expect(args[6]).toBe(false); // withheld
+    const passed = args[0] as typeof decoded;
+    expect(passed.exif).toBe(decoded.exif); // unedited, just not injected
+  });
+
+  it('keeps the degrade-to-unedited behavior for set-only requests', async () => {
+    // No strip requested: an incomplete scan degrades as documented — the
+    // block passes through unedited and injection still runs.
+    const built = buildExif({
+      ifd0: { entries: [{ tag: 0x1234, type: 13, count: 1 }] },
+      exif: { entries: [ASCII(EXIF_TAGS.make, 'OldMake', 12)] },
+    });
+    const decoded = decodedWithBlock(built.block);
+    resetConvertMocks({ decodeImpl: async () => decoded });
+
+    await convertHeic(INPUT, { preserveExif: true, exif: { set: { make: 'NewMake' } } });
+
+    const args = mockState.renderAndEncodeMock.mock.calls[0] as unknown[];
+    expect(args).toHaveLength(9);
+    expect(args[6]).toBe(true); // not withheld — no strip was requested
+    const passed = args[0] as typeof decoded;
+    expect(passed).toBe(decoded); // the edit could not apply; block untouched
+  });
 });

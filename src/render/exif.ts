@@ -376,6 +376,11 @@ interface TiffScan {
   le: boolean;
   ifd0: TiffIfd;
   exifIfd?: TiffIfd;
+  /** The full linked Exif sub-IFD chain (first = `exifIfd`). SET edits target
+   *  the first sub-IFD only (the documented first-wins contract); the serial
+   *  STRIP covers the whole chain — identifier tags in a linked IFD must not
+   *  evade the privacy claim. */
+  exifChain: TiffIfd[];
   gpsPointer?: TiffEntry;
   gpsChain: TiffIfd[];
   nonGpsRegions: TiffDataRegion[];
@@ -520,6 +525,7 @@ function scanTiff(
   const nonGpsRegions: TiffDataRegion[] = [];
   const gpsRegions: TiffDataRegion[] = [];
   let exifIfd: TiffIfd | undefined;
+  let exifChain: TiffIfd[] = [];
   let gpsChain: TiffIfd[] = [];
 
   const collectData = (ifds: TiffIfd[], target: TiffDataRegion[]): void => {
@@ -568,6 +574,7 @@ function scanTiff(
         if (!walk.complete) {
           complete = false;
         }
+        exifChain = walk.ifds;
         addNonGpsChain(walk.ifds);
       }
     }
@@ -602,6 +609,7 @@ function scanTiff(
     le,
     ifd0,
     exifIfd,
+    exifChain,
     gpsPointer,
     gpsChain,
     nonGpsRegions,
@@ -793,52 +801,81 @@ function isAsciiAt(block: Uint8Array, absoluteAt: number, length: number): boole
   return true;
 }
 
-function applySerialStrip(out: Uint8Array, block: Uint8Array, scan: TiffScan): boolean {
-  if (!scan.complete || !scan.exifIfd) {
-    return false;
+function applySerialStrip(
+  out: Uint8Array,
+  block: Uint8Array,
+  scan: TiffScan
+): { changed: boolean; verified: boolean } {
+  if (!scan.complete) {
+    // The scan could not resolve every structure — a serial tag anywhere in
+    // the block might survive. Unverified: the caller withholds injection.
+    return { changed: false, verified: false };
   }
   let changed = false;
-  for (const entry of scan.exifIfd.entries) {
-    if (!SERIAL_TAGS.includes(entry.tag) || entry.type !== 2) {
-      continue;
-    }
-    if (entry.count <= 4) {
-      const at = scan.tiffStart + entry.valueAt;
-      if (!isAsciiAt(block, at, entry.count)) {
+  let verified = true;
+  // The whole linked Exif chain: identifier tags in a linked IFD are still
+  // identifier tags — the strip's coverage matches its stated claim.
+  for (const ifd of scan.exifChain) {
+    for (const entry of ifd.entries) {
+      if (!SERIAL_TAGS.includes(entry.tag)) {
         continue;
       }
-      out.fill(0, at, at + 4);
+      if (entry.type !== 2) {
+        // An identifier tag in a foreign TIFF type cannot be zeroed safely;
+        // its payload may still carry the identifier — refuse to claim the
+        // strip.
+        verified = false;
+        continue;
+      }
+      if (entry.count <= 4) {
+        const at = scan.tiffStart + entry.valueAt;
+        if (!isAsciiAt(block, at, entry.count)) {
+          verified = false;
+          continue;
+        }
+        out.fill(0, at, at + 4);
+        changed = true;
+        continue;
+      }
+      const region = safeTargetRegion(block, scan, entry, entry.count);
+      if (!region) {
+        verified = false;
+        continue;
+      }
+      const at = scan.tiffStart + region.start;
+      if (!isAsciiAt(block, at, entry.count)) {
+        verified = false;
+        continue;
+      }
+      out.fill(0, at, scan.tiffStart + region.end);
       changed = true;
-      continue;
     }
-    const region = safeTargetRegion(block, scan, entry, entry.count);
-    if (!region) {
-      continue;
-    }
-    const at = scan.tiffStart + region.start;
-    if (!isAsciiAt(block, at, entry.count)) {
-      continue;
-    }
-    out.fill(0, at, scan.tiffStart + region.end);
-    changed = true;
   }
-  return changed;
+  return { changed, verified };
 }
 
-function applyGpsStrip(out: Uint8Array, block: Uint8Array, scan: TiffScan): boolean {
-  if (!scan.complete || !scan.gpsPointer || scan.gpsChain.length === 0) {
-    return false;
+function applyGpsStrip(
+  out: Uint8Array,
+  block: Uint8Array,
+  scan: TiffScan
+): { changed: boolean; verified: boolean } {
+  if (!scan.complete) {
+    return { changed: false, verified: false };
+  }
+  if (!scan.gpsPointer || scan.gpsChain.length === 0) {
+    // Absent or zeroed pointer: verifiably no GPS to strip.
+    return { changed: false, verified: true };
   }
   // Zeroing the GPS table chain must not erase non-GPS tables or tag data.
   for (const ifd of scan.gpsChain) {
     for (const table of scan.nonGpsTables) {
       if (regionsOverlap(ifd.offset, ifd.tableEnd, table.start, table.end)) {
-        return false;
+        return { changed: false, verified: false };
       }
     }
     for (const region of scan.nonGpsRegions) {
       if (regionsOverlap(ifd.offset, ifd.tableEnd, region.start, region.end)) {
-        return false;
+        return { changed: false, verified: false };
       }
     }
   }
@@ -853,16 +890,16 @@ function applyGpsStrip(out: Uint8Array, block: Uint8Array, scan: TiffScan): bool
       const start = readU32(block, scan.tiffStart + entry.valueAt, scan.le);
       const end = start + total;
       if (start < 8 || end > scan.tiffLen) {
-        return false;
+        return { changed: false, verified: false };
       }
       for (const table of scan.tables) {
         if (regionsOverlap(start, end, table.start, table.end)) {
-          return false;
+          return { changed: false, verified: false };
         }
       }
       for (const region of scan.nonGpsRegions) {
         if (regionsOverlap(start, end, region.start, region.end)) {
-          return false;
+          return { changed: false, verified: false };
         }
       }
       dataRegions.push({ start, end });
@@ -875,31 +912,50 @@ function applyGpsStrip(out: Uint8Array, block: Uint8Array, scan: TiffScan): bool
   for (const region of dataRegions) {
     out.fill(0, scan.tiffStart + region.start, scan.tiffStart + region.end);
   }
-  return true;
+  return { changed: true, verified: true };
 }
 
 /**
- * Applies resolved EXIF edits/strips to a `"Exif\0\0" + TIFF` block and
- * returns the modified copy; the input block is never mutated. A no-op spec,
- * an inapplicable tag, or a malformed/overlapping structure returns the
- * original reference (fail-safe: losing metadata beats corrupting an image).
+ * The result of {@link editExifBlock}: the edited block (or the original
+ * reference when nothing changed), plus `stripVerified` — true only when
+ * every requested strip target was fully applied or verifiably absent. A
+ * false `stripVerified` means the strip silently refused (malformed
+ * structure, hostile overlap, incomplete scan): the caller must NOT treat
+ * the block as stripped, and the privacy contract is to withhold the
+ * injection entirely rather than ship unstripped metadata.
  */
-export function editExifBlock(block: Uint8Array, spec: ExifEditSpec): Uint8Array {
+export interface ExifEditResult {
+  block: Uint8Array;
+  stripVerified: boolean;
+}
+
+/**
+ * Applies resolved EXIF edits/strips to a `"Exif\0\0" + TIFF` block; the
+ * input block is never mutated. A no-op spec, an inapplicable tag, or a
+ * malformed/overlapping structure leaves the original reference (fail-safe:
+ * losing metadata beats corrupting an image) — and `stripVerified` reports
+ * whether every requested strip actually ran, so the caller can fail closed
+ * instead of shipping unstripped metadata.
+ */
+export function editExifBlock(block: Uint8Array, spec: ExifEditSpec): ExifEditResult {
+  const strip = spec.strip ?? [];
+  const vacuous = strip.length === 0;
   try {
     const set = spec.set ?? {};
-    const strip = spec.strip ?? [];
-    if (Object.keys(set).length === 0 && strip.length === 0) {
-      return block;
+    if (Object.keys(set).length === 0 && vacuous) {
+      return { block, stripVerified: true };
     }
     if (!hasExifMarker(block)) {
-      return block;
+      // No Exif block at all: verifiably nothing to strip.
+      return { block, stripVerified: true };
     }
     const tiffStart = EXIF_MARKER.length;
     const tiffLen = block.length - tiffStart;
     const le = block[tiffStart] === 0x49; // 'II' (`MM` already validated)
     const scan = scanTiff(block, tiffStart, tiffLen, le);
     if (!scan) {
-      return block;
+      // Unparsable TIFF: a strip request cannot be verified.
+      return { block, stripVerified: vacuous };
     }
     const out = block.slice();
     let changed = false;
@@ -956,15 +1012,27 @@ export function editExifBlock(block: Uint8Array, spec: ExifEditSpec): Uint8Array
       ) {
         changed = true;
       }
-      if (strip.includes('serial') && applySerialStrip(out, block, scan)) {
+    }
+    // The strips run even on an incomplete scan so each function can report
+    // WHY it refused — `verified: false` is the caller's withhold signal.
+    let stripVerified = true;
+    if (strip.includes('serial')) {
+      const serial = applySerialStrip(out, block, scan);
+      if (serial.changed) {
         changed = true;
       }
+      stripVerified = serial.verified;
     }
-    if (strip.includes('gps') && applyGpsStrip(out, block, scan)) {
-      changed = true;
+    if (strip.includes('gps')) {
+      const gps = applyGpsStrip(out, block, scan);
+      if (gps.changed) {
+        changed = true;
+      }
+      stripVerified = stripVerified && gps.verified;
     }
-    return changed ? out : block;
+    return { block: changed ? out : block, stripVerified };
   } catch {
-    return block;
+    // Unexpected throw: a strip request cannot be verified afterwards.
+    return { block, stripVerified: vacuous };
   }
 }

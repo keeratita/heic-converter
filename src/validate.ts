@@ -320,7 +320,7 @@ export function validateExifEdits(options?: {
     throw new HeicConverterError('invalid_input', Messages.ExifRequiresPreserveExif);
   }
   const format = String(options?.to ?? 'jpeg').toLowerCase();
-  if (format !== 'jpeg' && format !== 'jpg' && format !== 'png') {
+  if (!formatCarriesExif(format)) {
     throw new HeicConverterError('invalid_format', Messages.ExifFormatConflict(format));
   }
   if (!isPlainObject(exif)) {
@@ -346,6 +346,21 @@ export function validateFormat(format: ImageFormat): void {
   if (!(SUPPORTED_FORMATS as readonly string[]).includes(normalized)) {
     throw new HeicConverterError('invalid_format', Messages.UnsupportedFormat(String(format)));
   }
+}
+
+/**
+ * The single source for "which target formats carry an EXIF block": jpeg/jpg
+ * (APP1) and png (`eXIf`) — webp/svg/avif ignore EXIF, which is why `exif`
+ * rejects those targets up front and why the convertHeic edit pre-pass skips
+ * them entirely (a strip request on a format that never injects the block
+ * would otherwise pay a lazy-chunk fetch and could emit a misleading
+ * chunk-warning). The render stage's injection dispatch stays structural
+ * (its per-format branches ARE the dispatch); this predicate governs the
+ * validation and pre-pass gates.
+ */
+export function formatCarriesExif(format: string): boolean {
+  const normalized = String(format).toLowerCase();
+  return normalized === 'jpeg' || normalized === 'jpg' || normalized === 'png';
 }
 
 /** Throws if any resize knob is set to a value that is not a positive finite number. */

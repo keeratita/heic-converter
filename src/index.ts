@@ -17,6 +17,7 @@ import { resolveInputBytes } from './input';
 import { runBoundedBatch } from './batch';
 import {
   throwIfAborted,
+  formatCarriesExif,
   validateBatchOptions,
   validateConcurrency,
   validateConvertOptions,
@@ -341,19 +342,30 @@ export async function convertHeic<S extends OutputShape = 'blob'>(
     // 4b. Apply EXIF rewrites/strips before render+inject. `'safe'` rides the
     // same pre-pass with the `{ strip: ['gps', 'serial'] }` preset (merged in
     // `resolveExifEdits`); a plain `preserveExif: true` without `exif` hits
-    // the same path with an empty spec and keeps the original block. The
-    // editing machinery lives in the lazy `exif` chunk; a failed fetch
-    // degrades to the unedited block with the same one-time warning as
-    // injection.
-    if ((preserveExif || options?.exif !== undefined) && decoded.exif) {
+    // the same path with an empty spec and keeps the original block. The gate
+    // skips formats whose output never carries the block (`formatCarriesExif`
+    // — webp/svg/avif ignore EXIF), so they never pay the chunk fetch nor
+    // warn about it. STRIP requests fail CLOSED: when the machinery could not
+    // run (chunk fetch failed) or the strip could not be verified (malformed
+    // structure, hostile overlap, incomplete scan), injection is withheld —
+    // shipping no metadata beats shipping unstripped metadata. Set-only
+    // requests keep the documented degrade-to-unedited behavior.
+    let withholdExif = false;
+    if ((preserveExif || options?.exif !== undefined) && decoded.exif && formatCarriesExif(format)) {
       const exifModule = await import('./render/exif').catch(() => null);
       if (!exifModule) {
         notifyExifChunkLoadFailure();
+        if (options?.preserveExif === 'safe' || (options?.exif?.strip?.length ?? 0) > 0) {
+          withholdExif = true;
+        }
       } else {
         const spec = exifModule.resolveExifEdits(options);
-        const edited = exifModule.editExifBlock(decoded.exif, spec);
-        if (edited !== decoded.exif) {
-          decoded = { ...decoded, exif: edited };
+        const result = exifModule.editExifBlock(decoded.exif, spec);
+        if (result.block !== decoded.exif) {
+          decoded = { ...decoded, exif: result.block };
+        }
+        if (!result.stripVerified) {
+          withholdExif = true;
         }
       }
     }
@@ -382,7 +394,7 @@ export async function convertHeic<S extends OutputShape = 'blob'>(
         resizeOptions,
         options?.applyOrientation ?? true,
         options?.crop,
-        preserveExif,
+        preserveExif && !withholdExif,
         options?.maxBytes,
         signal,
         ...renderTail

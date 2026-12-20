@@ -23,11 +23,14 @@ const isCI = !!process.env.CI;
 // `assertBackgroundColor`'s canary gate (a pre-decode contract: it must reject
 // an unparsable color before any decoder work in all four entry points), the
 // `colorSpace`/`background` union+type validators, two message builders, and
-// the conditional render-options tail in `convertHeic`. Measured 2026-12-19:
-// CJS 32,581 B, ESM 30,407 B raw / 11,202 gz. Audited: the bag rides ONLY
-// when an option is set (nine-positional call shape preserved), and nothing
-// here is deferrable — validation-before-decode is the repo's own rule.
-// ~419 B of headroom keeps the tripwire sensitive.
+// the conditional render-options tail in `convertHeic` — plus the review
+// round's fail-closed strip verification (`formatCarriesExif` gate + the
+// withhold logic in the pre-pass, both main-thread by contract). Measured
+// 2026-12-19: CJS 32,851 B, ESM 30,709 B raw / 11,316 gz. Audited: the bag
+// rides ONLY when an option is set (nine-positional call shape preserved),
+// and nothing here is deferrable — validation-before-decode and the privacy
+// withhold are pre-decode by contract. ~149 B of headroom keeps the tripwire
+// maximally sensitive.
 // Earlier: 32_000 (from 31_500): the Live Photo wrappers (`src/livp.ts`) — the thin
 // eager side of `isLivp`/`heicFromLivp` (input-type resolution, the lazy
 // `livp-walker` fetch, and the `LivpLoadFailed` builder). Measured 2026-12-19:
@@ -118,7 +121,12 @@ const DEFERRED_MODULES: Array<{ prefix: string; min: number }> = [
 // first-decode to 246,339 gz (glue/wasm unchanged). The N6 render options
 // (`assertBackgroundColor` canary gate + union/type validators + conditional
 // bag tail) then grew the eager graph to 30,407 B raw / 11,202 gz ESM
-// (CJS 32,581 — budget raised to 33,000) and first-decode to 246,654 gz.
+// (CJS 32,581 — budget raised to 33,000) and first-decode to 246,654 gz. The
+// N7 flip added ~71 B CJS (`batchPoolEligible` + the eligibility arm) →
+// 30,482 B raw / 11,219 gz ESM (CJS 32,652), first-decode 246,671 gz. The
+// review round's fail-closed strip verification (`formatCarriesExif` + the
+// pre-pass withhold) then grew it to 30,709 B raw / 11,316 gz ESM (CJS 32,851
+// — inside 33,000, ~149 B headroom), first-decode 246,768 gz.
 // Dropping
 // `-DNDEBUG` costs 5,877 B gz — below these ceilings' resolution, so that flag
 // is pinned by build-wasm-script.test.ts instead. Ceilings sit well under the

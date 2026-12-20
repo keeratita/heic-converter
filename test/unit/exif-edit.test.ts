@@ -1,7 +1,20 @@
 import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { EXIF_TAGS, resolveExifEdits, editExifBlock } from '../../src/render/exif';
+import {
+  EXIF_TAGS,
+  resolveExifEdits,
+  editExifBlock as editExifBlockFull,
+} from '../../src/render/exif';
+
+// Most tests in this file assert the resulting BLOCK; the wrapper keeps that
+// shape. The strip-verification contract (`stripVerified` — the privacy
+// fail-closed signal the pre-pass consumes) gets its own suite via
+// `editExifBlockFull` below.
+const editExifBlock = (
+  block: Uint8Array,
+  spec: Parameters<typeof editExifBlockFull>[1]
+): Uint8Array => editExifBlockFull(block, spec).block;
 import {
   ASCII,
   EXIF_MARKER,
@@ -832,6 +845,45 @@ describe('editExifBlock — GPS strip', () => {
     expect(pointer.offset).toBe(built.offsets.gps);
   });
 
+  it('strips serial identifiers from a LINKED Exif sub-IFD (chain coverage)', () => {
+    // The serial strip covers the whole linked Exif chain — identifier tags
+    // in a linked IFD must not evade the privacy claim (the GPS strip already
+    // walks its chain). Two-pass build: the tail offset is a function of the
+    // tables+data sizes only, so pass 1 measures it and pass 2 links it.
+    const pass1 = buildExif({
+      ifd0: { entries: [POINTER(EXIF_TAGS.exifIfd, 'exif')] },
+      exif: { entries: [ASCII(EXIF_TAGS.bodySerialNumber, 'FIRST', 4)], next: 0 },
+      tail: new Uint8Array(18),
+    });
+    const secondIfdOffset = pass1.tailOffset as number;
+
+    // The linked IFD: count 1, one inline ASCII BodySerialNumber, next 0.
+    const secondIfd = new Uint8Array(18);
+    putU16(secondIfd, 0, 1, true); // entry count
+    putU16(secondIfd, 2, EXIF_TAGS.bodySerialNumber, true);
+    putU16(secondIfd, 4, 2, true); // ASCII
+    putU32(secondIfd, 6, 4, true); // count 4 -> inline value field
+    secondIfd.set(Uint8Array.from('SER1', (c) => c.charCodeAt(0)), 10);
+
+    const linked = buildExif({
+      ifd0: { entries: [POINTER(EXIF_TAGS.exifIfd, 'exif')] },
+      exif: { entries: [ASCII(EXIF_TAGS.bodySerialNumber, 'FIRST', 4)], next: secondIfdOffset },
+      tail: secondIfd,
+    });
+
+    const edited = editExifBlock(linked.block, { strip: ['serial'] });
+    expect(edited).not.toBe(linked.block);
+    const tiff = edited.subarray(EXIF_MARKER.length);
+    const le = linked.le;
+    const firstSerial = entryOf(tiff, le, linked.offsets.exif as number, EXIF_TAGS.bodySerialNumber);
+    expect(Array.from(asciiBytes(tiff, firstSerial))).toEqual([0, 0, 0, 0]);
+    const secondSerial = entryOf(tiff, le, secondIfdOffset, EXIF_TAGS.bodySerialNumber);
+    expect(Array.from(asciiBytes(tiff, secondSerial))).toEqual([0, 0, 0, 0]);
+    // The entry and its count survive — readers see an empty string.
+    expect(secondSerial.count).toBe(4);
+    expect(secondSerial.type).toBe(2);
+  });
+
   it('strips GPS data made only of inline entries', () => {
     const built = buildExif({
       ifd0: { entries: [POINTER(EXIF_TAGS.gpsIfd, 'gps')] },
@@ -1073,5 +1125,167 @@ describe('editExifBlock — malformed input and no-op contracts', () => {
       },
     }) as unknown as Uint8Array;
     expect(editExifBlock(hostile, { set: { make: 'X' } })).toBe(hostile);
+  });
+});
+
+describe('editExifBlock — strip verification (fail-closed contract)', () => {
+  // A strip request that cannot be fully applied must be REPORTED as
+  // unverified: the convertHeic pre-pass withholds injection rather than
+  // shipping unstripped metadata (no metadata beats unstripped metadata).
+
+  it('reports verified for an empty spec and for set-only specs', () => {
+    const built = buildExif(fullSpec());
+    const empty = editExifBlockFull(built.block, {});
+    expect(empty.stripVerified).toBe(true);
+    expect(empty.block).toBe(built.block);
+
+    // Set-only on a block whose GPS pointer is hostile: no strip requested,
+    // so the verification signal stays vacuously true.
+    const hostileGps = buildExif({
+      ifd0: {
+        entries: [
+          ASCII(EXIF_TAGS.make, 'OldMake', 12),
+          POINTER(EXIF_TAGS.exifIfd, 'exif'),
+          { tag: EXIF_TAGS.gpsIfd, type: 4, count: 1, offset: 4 },
+        ],
+      },
+      exif: { entries: [ASCII(EXIF_TAGS.lensModel, 'Lens', 8)] },
+    });
+    const setOnly = editExifBlockFull(hostileGps.block, { set: { make: 'NewMake' } });
+    expect(setOnly.stripVerified).toBe(true);
+  });
+
+  it('reports verified when the strips ran cleanly', () => {
+    const built = buildExif({
+      ifd0: {
+        entries: [POINTER(EXIF_TAGS.exifIfd, 'exif'), POINTER(EXIF_TAGS.gpsIfd, 'gps')],
+      },
+      exif: { entries: [ASCII(EXIF_TAGS.bodySerialNumber, 'SERIAL-1', 12)] },
+      gps: { entries: [SHORT(1, 2)] },
+    });
+    const result = editExifBlockFull(built.block, { strip: ['gps', 'serial'] });
+    expect(result.stripVerified).toBe(true);
+    expect(result.block).not.toBe(built.block); // both strips applied
+  });
+
+  it('reports verified when GPS is absent (verifiably nothing to strip)', () => {
+    const noGps = buildExif({
+      ifd0: { entries: [POINTER(EXIF_TAGS.exifIfd, 'exif')] },
+      exif: { entries: [ASCII(EXIF_TAGS.bodySerialNumber, 'SERIAL-1', 12)] },
+    });
+    const result = editExifBlockFull(noGps.block, { strip: ['gps', 'serial'] });
+    expect(result.stripVerified).toBe(true);
+    expect(result.block).not.toBe(noGps.block); // the serial strip applied
+  });
+
+  it('reports UNVERIFIED when the GPS strip is refused (overlap, unparsable, loop)', () => {
+    // External region below the header.
+    const overlap = buildExif({
+      ifd0: { entries: [POINTER(EXIF_TAGS.gpsIfd, 'gps')] },
+      gps: { entries: [{ tag: 2, type: 5, count: 1, offset: 4 }] },
+    });
+    expect(editExifBlockFull(overlap.block, { strip: ['gps'] }).stripVerified).toBe(false);
+
+    // Unparsable GPS IFD location.
+    const badIfd = buildExif({
+      ifd0: { entries: [{ tag: EXIF_TAGS.gpsIfd, type: 4, count: 1, offset: 500 }] },
+    });
+    expect(editExifBlockFull(badIfd.block, { strip: ['gps'] }).stripVerified).toBe(false);
+
+    // Looping next-IFD chain.
+    const loop = buildExif({
+      ifd0: { entries: [POINTER(EXIF_TAGS.gpsIfd, 'gps')] },
+      gps: { entries: [] },
+    });
+    const gpsOffset = loop.offsets.gps as number;
+    putU32(loop.tiff, gpsOffset + 2, gpsOffset, loop.le);
+    expect(editExifBlockFull(loop.block, { strip: ['gps'] }).stripVerified).toBe(false);
+  });
+
+  it('reports UNVERIFIED when the scan is incomplete (unknown TIFF type)', () => {
+    // The security review's case: one tag of an unknown type anywhere in a
+    // scanned IFD makes the scan incomplete — a strip request can no longer
+    // be verified, so the caller withholds the block.
+    const built = buildExif({
+      ifd0: {
+        entries: [
+          POINTER(EXIF_TAGS.exifIfd, 'exif'),
+          POINTER(EXIF_TAGS.gpsIfd, 'gps'),
+          { tag: 0x1234, type: 13, count: 1 },
+        ],
+      },
+      exif: { entries: [ASCII(EXIF_TAGS.bodySerialNumber, 'SERIAL-1', 12)] },
+      gps: { entries: [SHORT(1, 2)] },
+    });
+    const result = editExifBlockFull(built.block, { strip: ['gps', 'serial'] });
+    expect(result.stripVerified).toBe(false);
+    expect(result.block).toBe(built.block); // nothing applied on an incomplete scan
+  });
+
+  it('reports UNVERIFIED when serial identifiers cannot be zeroed', () => {
+    // Foreign TIFF type on an identifier tag.
+    const wrongType = buildExif({
+      ifd0: { entries: [POINTER(EXIF_TAGS.exifIfd, 'exif')] },
+      exif: { entries: [SHORT(EXIF_TAGS.bodySerialNumber, 7)] },
+    });
+    expect(editExifBlockFull(wrongType.block, { strip: ['serial'] }).stripVerified).toBe(false);
+
+    // Non-ASCII external payload — the valid neighbour still zeroes, but the
+    // refused tag makes the whole strip unverified.
+    const mixed = buildExif({
+      ifd0: { entries: [POINTER(EXIF_TAGS.exifIfd, 'exif')] },
+      exif: {
+        entries: [
+          ASCII(EXIF_TAGS.bodySerialNumber, 'SER-1', 8),
+          {
+            tag: EXIF_TAGS.lensSerialNumber,
+            type: 2,
+            count: 8,
+            bytes: new Uint8Array([0xff, 0xfe, 0, 0, 0, 0, 0, 0]),
+          },
+        ],
+      },
+    });
+    const mixedResult = editExifBlockFull(mixed.block, { strip: ['serial'] });
+    expect(mixedResult.stripVerified).toBe(false);
+    expect(mixedResult.block).not.toBe(mixed.block); // the valid one still zeroed
+
+    // Inline non-ASCII payload.
+    const inlineBad = buildExif({
+      ifd0: { entries: [POINTER(EXIF_TAGS.exifIfd, 'exif')] },
+      exif: {
+        entries: [
+          { tag: EXIF_TAGS.bodySerialNumber, type: 2, count: 4, bytes: new Uint8Array([0x41, 0x80, 0, 0]) },
+        ],
+      },
+    });
+    expect(editExifBlockFull(inlineBad.block, { strip: ['serial'] }).stripVerified).toBe(false);
+
+    // External offset overlapping another tag's data.
+    const overlap = buildExif({
+      ifd0: { entries: [POINTER(EXIF_TAGS.exifIfd, 'exif')] },
+      exif: {
+        entries: [
+          ASCII(EXIF_TAGS.lensModel, 'Keep lens', 16),
+          ASCII(EXIF_TAGS.bodySerialNumber, 'SERIAL', 8),
+        ],
+      },
+    });
+    const exifOffset = overlap.offsets.exif as number;
+    const lens = entryOf(overlap.tiff, overlap.le, exifOffset, EXIF_TAGS.lensModel);
+    const body = entryOf(overlap.tiff, overlap.le, exifOffset, EXIF_TAGS.bodySerialNumber);
+    putU32(overlap.tiff, body.fieldAt, lens.offset, overlap.le);
+    expect(editExifBlockFull(overlap.block, { strip: ['serial'] }).stripVerified).toBe(false);
+  });
+
+  it('reports verified for non-Exif blocks and UNVERIFIED for unparsable IFD0 with a strip', () => {
+    // No Exif marker: verifiably nothing to strip.
+    const plain = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
+    expect(editExifBlockFull(plain, { strip: ['gps', 'serial'] }).stripVerified).toBe(true);
+
+    // Unparsable IFD0: a strip request cannot be verified.
+    const built = buildExif(fullSpec());
+    putU32(built.tiff, 4, 0xfffffff0, built.le);
+    expect(editExifBlockFull(built.block, { strip: ['gps'] }).stripVerified).toBe(false);
   });
 });
