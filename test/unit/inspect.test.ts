@@ -1128,3 +1128,115 @@ describe('exif metadata summary', () => {
     expect(info?.exif?.hasGps).toBe(false);
   });
 });
+
+describe('exif summary — bounded scan (review regressions)', () => {
+  const withTail2 = (tail: Uint8Array): Spec => ({ ...HAPPY(), tail });
+  // The summary reader runs inside the whole-buffer signature scan on
+  // UNTRUSTED files (the peek is the documented pre-decode gate). Two
+  // regressions are pinned here: the per-match work ceiling and the
+  // first-valid-wins summary assignment.
+
+  it('omits the summary when IFD0 declares more entries than the ceiling', async () => {
+    // 2000 entries (> the 1024 ceiling): the count fails closed before any
+    // walk, so the deep table costs O(1) per signature match.
+    const deep = buildExif({
+      ifd0: {
+        entries: [
+          ASCII(0x10f, 'DeepMake', 12),
+          ASCII(0x110, 'DeepModel', 12),
+        ],
+      },
+    });
+    const ifd0 = 8; // buildExif places IFD0 at TIFF offset 8
+    putU16(deep.tiff, ifd0, 2000, deep.le);
+    const info = await getHeicInfo(container(withTail2(deep.block)));
+    expect(info?.exif).toBeUndefined();
+  });
+
+  it('keeps the first valid summary when a later signature is malformed', async () => {
+    // Signature 1 carries a valid summary; signature 2 passes the header
+    // check but its IFD0 offset is out of bounds. The FIRST valid summary
+    // must win — the pre-fix retry loop overwrote (erased) it.
+    const good = buildExif({
+      ifd0: { entries: [ASCII(0x10f, 'FirstMake', 12)] },
+    });
+    // NB: the magic must be written LITTLE-endian ([0x2a, 0x00]) to match
+    // the 'II' endian marker — `u16b` is big-endian, and the mixed header
+    // would fail both the le and be checks (the signature would be skipped
+    // before the guard, covering nothing).
+    const bad = concat(
+      ascii('Exif'),
+      new Uint8Array([0, 0]),
+      ascii('II'),
+      new Uint8Array([0x2a, 0x00]),
+      u32b(0xfffffff0)
+    );
+    const info = await getHeicInfo(container(withTail2(concat(good.block, bad))));
+    expect(info?.exif).toEqual({ make: 'FirstMake', hasGps: false });
+  });
+
+  it('omits an ASCII value whose declared count exceeds the ceiling', async () => {
+    // count > MAX_ASCII_VALUE_BYTES (4096): the string build is skipped, so
+    // a hostile count adds no O(n) work per signature match. The Make field
+    // is omitted; the rest of the summary survives.
+    const built = buildExif({
+      ifd0: {
+        entries: [
+          { tag: 0x10f, type: 2, count: 5000, offset: 8 },
+          ASCII(0x110, 'ModelHere', 12),
+        ],
+      },
+    });
+    const info = await getHeicInfo(container(withTail2(built.block)));
+    expect(info?.exif).toEqual({ model: 'ModelHere', hasGps: false });
+  });
+
+  it('skips the Exif sub-IFD fields when its count exceeds the ceiling', async () => {
+    // The same work-bound ceiling on the sub-IFD: an unreadable (or
+    // ceiling-exceeding) sub-IFD omits the sub-IFD fields only — the IFD0
+    // facts survive.
+    const built = buildExif({
+      ifd0: { entries: [ASCII(0x10f, 'CapMake', 12), POINTER(0x8769, 'exif')] },
+      exif: { entries: [SHORT(0x8827, 100)] }, // ISO 34855
+    });
+    putU16(built.tiff, built.offsets.exif as number, 2000, built.le);
+    const info = await getHeicInfo(container(withTail2(built.block)));
+    expect(info?.exif).toEqual({ make: 'CapMake', hasGps: false });
+  });
+
+  it('completes a dense-signature buffer over a deep table in bounded time', async () => {
+    // The perf review's crafted shape: fake `Exif\0\0` + valid-TIFF-header
+    // signatures every 14 bytes, each pointing at one shared deep IFD table
+    // over the summary ceiling. Pre-cap every match walked the O(20k-entry)
+    // table (measured ~5 s on a 5 MB buffer); the ceiling makes each match
+    // O(1) and the scan linear.
+    const deepEntries = 20_000; // > the 1024 ceiling
+    const deepTable = new Uint8Array(2 + deepEntries * 12 + 4);
+    putU16(deepTable, 0, deepEntries, true); // entry count
+    const blocks = 36_000;
+    const prefix = container({ ...HAPPY(), tail: new Uint8Array(0) });
+    // The table sits AFTER the payload so every signature's IFD0 offset is a
+    // positive u32 pointing at the shared table.
+    const payloadStart = prefix.length;
+    const tableAbs = payloadStart + blocks * 14;
+    const payload = new Uint8Array(blocks * 14);
+    for (let i = 0; i < blocks; i++) {
+      const at = i * 14;
+      payload.set(ascii('Exif'), at);
+      payload[at + 6] = 0x49; // 'II'
+      payload[at + 7] = 0x49;
+      payload[at + 8] = 0x2a; // magic 42, LE
+      payload[at + 9] = 0;
+      const tiffAbs = payloadStart + at + 6;
+      putU32(payload, at + 10, (tableAbs - tiffAbs) >>> 0, true);
+    }
+    const buffer = concat(prefix, payload, deepTable);
+
+    const start = Date.now();
+    const info = await getHeicInfo(buffer);
+    const elapsed = Date.now() - start;
+    expect(info).not.toBeNull();
+    expect(info?.exif).toBeUndefined(); // deep table over the ceiling: omitted
+    expect(elapsed, `dense-signature scan took ${elapsed} ms`).toBeLessThan(1000);
+  });
+});

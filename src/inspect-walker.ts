@@ -327,7 +327,15 @@ export function peekContainer(b: Uint8Array, brand: string): HeicInfo | null {
       const be = b[i + 6] === 0x4d && b[i + 7] === 0x4d && b[i + 8] === 0 && b[i + 9] === 0x2a;
       if (le || be) {
         orientation = readOrientation(b, i + 6, le);
-        exifSummary = readExifSummary(b, i + 6, le);
+        // The FIRST valid summary wins: a later incidental signature must not
+        // overwrite — or erase, when its IFD0 fails the extent check — the
+        // summary read from an earlier valid signature (the comment above has
+        // always claimed this; the retry loop made it last-write-wins). Once a
+        // summary is found the attempts stop, keeping the scan linear in the
+        // number of matches.
+        if (exifSummary === undefined) {
+          exifSummary = readExifSummary(b, i + 6, le);
+        }
       }
     }
   }
@@ -382,6 +390,16 @@ function readOrientation(b: Uint8Array, tiff: number, le: boolean): number | und
   return undefined;
 }
 
+// Summary-reader ceilings: real IFDs run < 64 entries and real
+// Make/Model/timestamp strings are far smaller than 4 KB. The caps bound the
+// per-signature WORK — a bounds-driven extent check alone bounds the reads
+// but not the walk, so a crafted file with dense signatures over one deep
+// table would turn the whole-buffer scan quadratic (measured: 380 KB → 227 ms,
+// 5 MB → ~4.9 s pre-cap). Failing closed omits the summary (the module's
+// fail-safe contract); the peek still answers the structural facts.
+const MAX_IFD_ENTRIES = 1024;
+const MAX_ASCII_VALUE_BYTES = 4096;
+
 /**
  * Reads the {@link HeicExifSummary} shooting-metadata fields from the same
  * signature's IFD0 + Exif sub-IFD. Self-contained on purpose: a shared
@@ -403,13 +421,13 @@ function readExifSummary(
   const ifd0 = tiff + r32(tiff + 4);
   if (ifd0 + 2 > b.length) return undefined;
   const count0 = r16(ifd0);
-  // Bounds-driven rather than an arbitrary entry cap (readOrientation's 64 is
-  // a parser shortcut for one tag): a hostile count fails the extent check.
+  if (count0 > MAX_IFD_ENTRIES) return undefined;
   if (ifd0 + 2 + count0 * 12 + 4 > b.length) return undefined;
 
   const readAscii = (base: number): string | undefined => {
     if (r16(base + 2) !== 2) return undefined;
     const count = r32(base + 4);
+    if (count > MAX_ASCII_VALUE_BYTES) return undefined;
     // count includes the NUL terminator; values ≤ 4 bytes live inline in the
     // entry's value field, longer ones at an external offset.
     const at = count <= 4 ? base + 8 : tiff + r32(base + 8);
@@ -474,7 +492,9 @@ function readExifSummary(
     const sub = tiff + exifIfd;
     if (sub + 2 <= b.length) {
       const count = r16(sub);
-      if (sub + 2 + count * 12 + 4 <= b.length) {
+      // The same work-bound ceiling as IFD0: an unreadable (or ceiling-exceeding)
+      // sub-IFD omits the sub-IFD fields only — the IFD0 facts survive.
+      if (count <= MAX_IFD_ENTRIES && sub + 2 + count * 12 + 4 <= b.length) {
         let fNumber: number | undefined;
         let iso: number | undefined;
         let focalLength: number | undefined;
