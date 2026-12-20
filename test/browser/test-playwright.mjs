@@ -193,15 +193,13 @@ async function runDemoConversions(page) {
     },
     { timeout: 20000 }
   );
-  // Gated dial: before the matte is painted the dial must not blur the
-  // frame — the hint under it explains what to do instead.
+  // Auto-arm: moving the aperture dial with no depth source arms the
+  // starting-guess matte (the dial would otherwise do nothing, which reads
+  // as broken). The subject box appearing proves the matte was painted.
   await page.fill('#blur', '2');
   await page.dispatchEvent('#blur', 'input');
   await page.waitForFunction(
-    () => {
-      const hint = document.querySelector('#depthHint');
-      return hint && !hint.hidden;
-    },
+    () => !document.querySelector('#matteSubjectBox').hidden,
     { timeout: 10000 }
   );
   // The matte panel sits low in the form: scroll it into the viewport so the
@@ -212,8 +210,8 @@ async function runDemoConversions(page) {
   await page.mouse.down();
   await page.mouse.move(matteBox.x + matteBox.width / 2 + 60, matteBox.y + matteBox.height / 2 + 30, { steps: 6 });
   await page.mouse.up();
-  // Painting the matte arms the dial: the hint clears and the preview runs
-  // through the depth-weighted path.
+  // Painting refines the auto-armed matte: the hint stays cleared and the
+  // preview runs through the depth-weighted path.
   await page.waitForFunction(() => document.querySelector('#depthHint')?.hidden, { timeout: 10000 });
   await page.waitForFunction(
     () => (document.querySelector('#outFormat')?.textContent ?? '').includes('live preview'),
@@ -247,10 +245,11 @@ async function runDemoConversions(page) {
   );
   await convertOnDemo(page, { format: 'jpeg', worker: 'main' });
   console.log('✅ Demo adjustments OK: depth dial previews visibly + tuned export settled');
-  // Clear the matte and restore the default dial position so later runs are
-  // untuned (an armed matte turns the default blur into a 24 px ramp).
+  // Clear the matte and park the dial at f16 (blur 0) so later runs are
+  // untuned — and the dial's auto-arm stays inert (it only fires with a
+  // positive pixel radius), leaving the orientation/cancel runs plain.
   await page.click('#clearMatte');
-  await page.fill('#blur', '3');
+  await page.fill('#blur', '7');
   await page.dispatchEvent('#blur', 'input');
   await page.uncheck('#uniformSweep');
 

@@ -207,7 +207,10 @@ function schedulePreview() {
 }
 
 function updateDepthHint() {
-  const gated = Number(blurEl.value) > 0 && !hasMatte && !uniformSweepEl.checked;
+  // Pixel radius (not the stop index): the hint tracks the same "is there
+  // blur to grade" condition as the gate and the dial's auto-arm, so f16
+  // (blur 0) never claims a missing depth source.
+  const gated = DEPTH_BLUR_PX[Number(blurEl.value)] > 0 && !hasMatte && !uniformSweepEl.checked;
   if (gated) {
     depthHint.hidden = false;
     depthHint.textContent =
@@ -224,8 +227,51 @@ uniformSweepEl.addEventListener('change', () => {
   schedulePreview();
 });
 
+// Paints the editable center-ellipse subject matte (the "Starting guess")
+// and arms the dial. Returns false when the matte canvas is not sized yet
+// (the base preview has not loaded), so the caller can fall back to the hint.
+// A guess, not detection — subject segmentation needs ML or capture-time
+// depth, neither of which exists in an exported HEIC.
+function paintStartingGuessMatte() {
+  if (matteCanvas.width === 0 || matteCanvas.height === 0) {
+    return false;
+  }
+  const mctx = matteCanvas.getContext('2d');
+  mctx.clearRect(0, 0, matteCanvas.width, matteCanvas.height);
+  mctx.fillStyle = 'rgba(255, 255, 255, 1)';
+  mctx.beginPath();
+  mctx.ellipse(
+    matteCanvas.width / 2,
+    matteCanvas.height / 2,
+    matteCanvas.width * 0.38,
+    matteCanvas.height * 0.45,
+    0,
+    0,
+    Math.PI * 2
+  );
+  mctx.fill();
+  hasMatte = true;
+  return true;
+}
+
 for (const el of [blurEl, brightnessEl, contrastEl, saturationEl]) {
   el.addEventListener('input', () => {
+    // Moving the aperture dial with no depth source would do nothing (the
+    // gate in readAdjustments), which reads as a broken dial. Auto-arm the
+    // starting-guess matte so the depth ramp is live immediately; the guess
+    // is an editable stand-in the user can refine or Clear. Only the dial
+    // arms — the tone sliders never paint — and it checks the pixel radius
+    // (not the stop index), so f16 (blur 0) stays inert.
+    if (
+      el === blurEl &&
+      DEPTH_BLUR_PX[Number(blurEl.value)] > 0 &&
+      !hasMatte &&
+      !uniformSweepEl.checked
+    ) {
+      if (paintStartingGuessMatte()) {
+        updateSubjectBox();
+      }
+    }
     updateAdjustmentLabels();
     updateDepthHint();
     schedulePreview();
@@ -304,30 +350,14 @@ matteCanvas.addEventListener('pointerup', () => {
   // Painting the matte changes the depth source — the preview must follow.
   schedulePreview();
 });
-// Starting guess: an editable center-ellipse matte. One click arms the dial
-// (depth-weighted path live immediately); painting refines or Clear resets.
-// A guess, not detection — subject segmentation needs ML or capture-time
-// depth, neither of which exists in an exported HEIC.
+// Starting guess: one click paints the editable center-ellipse matte and arms
+// the dial (the same path the dial's auto-arm uses); painting refines it,
+// Clear resets.
 const guessMatteBtn = document.getElementById('guessMatte');
 guessMatteBtn.addEventListener('click', () => {
-  if (matteCanvas.width === 0 || matteCanvas.height === 0) {
+  if (!paintStartingGuessMatte()) {
     return;
   }
-  const mctx = matteCanvas.getContext('2d');
-  mctx.clearRect(0, 0, matteCanvas.width, matteCanvas.height);
-  mctx.fillStyle = 'rgba(255, 255, 255, 1)';
-  mctx.beginPath();
-  mctx.ellipse(
-    matteCanvas.width / 2,
-    matteCanvas.height / 2,
-    matteCanvas.width * 0.38,
-    matteCanvas.height * 0.45,
-    0,
-    0,
-    Math.PI * 2
-  );
-  mctx.fill();
-  hasMatte = true;
   updateSubjectBox();
   updateDepthHint();
   schedulePreview();
