@@ -212,7 +212,14 @@ function applyDepthBlurFromPlane(
       if (matte !== null) {
         weight *= 1 - matte[i + 3] / 255;
       }
-      for (let c = 0; c < 4; c++) {
+      // RGB only — the alpha channel is NOT mixed. The blur filter's kernel
+      // samples outside the raster at the canvas edges, so the blurred layer
+      // carries semi-transparent alpha there (a measured mean of ~248/255,
+      // dipping to ~64 at the border); mixing it would leak that into the
+      // output and the JPEG encoder would composite the translucent pixels
+      // over black, darkening the whole frame (the "ash" cast). The decoded
+      // raster's own alpha is the truth — a color blur must not change it.
+      for (let c = 0; c < 3; c++) {
         raster.data[i + c] += (blurred.data[i + c] - raster.data[i + c]) * weight;
       }
     }

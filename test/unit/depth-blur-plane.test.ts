@@ -110,6 +110,29 @@ describe('applyDepthBlur — the container depth plane', () => {
     expect(Array.from(out.data.slice(0, 4))).toEqual(BLURRED); // (0,0) blurred
   });
 
+  it('preserves the raster alpha — the blur edge transparency must not leak', () => {
+    // The blur filter's kernel samples outside the raster at the canvas edges,
+    // so the blurred layer carries reduced alpha there (measured mean ~248/255,
+    // dipping to ~64 at the border on a real frame). The mix must keep the
+    // raster's own alpha, or the JPEG encoder composites the translucent
+    // pixels over black and darkens the whole frame.
+    blurredCtx.getImageData = () => makeImageData(2, 2, [200, 200, 200, 40]);
+    const ctx = {
+      filter: '',
+      getImageData: () => makeImageData(2, 2, RASTER),
+      putImageData,
+    };
+    applyDepthBlur(ctx as never, { width: 2, height: 2 } as never, { blur: 8 }, plane([255, 0, 0, 0]));
+
+    const out = putImageData.mock.calls[0][0] as ImageData;
+    // (0,0) takes the full blur: RGB mixed to the blurred layer's 200, but the
+    // alpha stays the raster's 255 (never the blurred layer's 40).
+    expect(Array.from(out.data.slice(0, 3))).toEqual([200, 200, 200]);
+    expect(Array.from(out.data.slice(3, 4))).toEqual([255]);
+    // (1,1) stays sharp: untouched RGB and alpha.
+    expect(Array.from(out.data.slice(12, 16))).toEqual(RASTER);
+  });
+
   it('moves the focus plane with the focus option', () => {
     const ctx = {
       filter: '',
