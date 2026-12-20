@@ -275,8 +275,13 @@ describe.skipIf(!isBuilt && !isCI)('bundle boundaries (requires npm run build)',
     // under an esbuild-minified build (the same vacuous-pass family the DEP
     // regexes were hardened against). Stripping non-ASCII from both sides
     // keeps every message's ASCII prose detectable under either minifier.
+    // The eager side ALSO sheds its \uXXXX escapes first — those escapes are
+    // ASCII and would survive the strip, splitting the ASCII run (a
+    // mid-fragment em-dash: the fragment side drops the character, the eager
+    // side keeps the escape). Stripping escapes only widens detection — the
+    // safe direction for a leak guard.
     const asciiOnly = (text: string): string => text.replace(/[^\x20-\x7e]/g, '');
-    const eagerAscii = asciiOnly(eager);
+    const eagerAscii = asciiOnly(eager.replace(/\\u[0-9a-fA-F]{4}/g, ''));
     for (const file of messageFiles) {
       const fragments = chunkLocalMessageFragments(file);
       expect(fragments.length, `no ${file} message text found to guard`).toBeGreaterThan(0);
