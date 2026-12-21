@@ -237,6 +237,12 @@ async function runDemoConversions(page) {
 async function runApiTests(page) {
   console.log('\n--- API tests: core + 0.5.0 features ---');
 
+  const portraitChunkRequests = [];
+  page.on('request', (request) => {
+    if (/\/dist\/portrait-[^/]+\.mjs$/.test(request.url())) {
+      portraitChunkRequests.push(request.url());
+    }
+  });
   await page.goto(`${BASE_URL}/api-test.html`);
 
   await page.waitForFunction(() => {
@@ -291,11 +297,21 @@ async function runApiTests(page) {
   if (results.workerReuse !== 1) {
     fail(`worker reuse: expected 1 boot for 3 sequential pooled items, got ${JSON.stringify(results.workerReuse)}`);
   }
+  if (!results.portrait || !results.portrait.defaultUnchanged) {
+    fail(`portrait: checks failed ${JSON.stringify(results.portrait)}`);
+  }
+  if (!Array.isArray(results.cspViolations) || results.cspViolations.length !== 0) {
+    fail(`CSP violations during API tests: ${JSON.stringify(results.cspViolations)}`);
+  }
+  if (portraitChunkRequests.length === 0) {
+    fail('portrait: no lazy portrait-*.mjs chunk request observed');
+  }
 
   console.log(
     `✅ API tests OK: resize ${results.resize.width}x${results.resize.height}, batch ${results.batch}, ` +
       `worker ok, avif ${results.avif}, shapes ok, continueOnError ok, abort ok, ` +
-      `crop ${results.crop.width}x${results.crop.height}, exif kept, worker-batch ok, pooled ok`
+      `crop ${results.crop.width}x${results.crop.height}, exif kept, worker-batch ok, pooled ok, ` +
+      `portrait ok (f/2 changed ${results.portrait.changedAt2} px; f/16 unchanged), CSP clean`
   );
 }
 

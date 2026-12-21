@@ -17,6 +17,7 @@ export type HeicConverterErrorCode =
   | 'max_bytes_load_failed'
   | 'decoder_init_failed'
   | 'decode_failed'
+  | 'no_depth'
   | 'inspect_load_failed'
   | 'livp_load_failed'
   | 'progress_callback_failed'

@@ -20,10 +20,11 @@ Designed specifically for environments with strict **Content Security Policy (CS
 - **EXIF Editing & Privacy Stripping**: `exif` rewrites common camera tags in place (f-number, exposure time, ISO, focal length, timestamps, camera/lens names) and strips GPS or standard EXIF identifier tags before the block is injected into JPEG/PNG output.
 - **Batch Conversion**: Convert many images at once with bounded concurrency via `convertMany` — with per-item results (`continueOnError`) and pooled decoders (`reuseDecoders`) for large batches.
 - **Raw Pixel Decoding**: `decodeHeic()` returns the `DecodedImage` (RGBA pixels, raw EXIF block, pending orientation) with no encode stage — one-shot lifecycle management for pipelines that want pixels rather than files (WebGL, custom encoders, Node-side toolchains). `decodeHeicAll()` returns every top-level image of a container (burst-shaped HEIC collections), primary first.
+- **Portrait Depth Extraction & Aperture Blur**: `decodeHeicDepth()` decodes the depth/disparity auxiliary channel of iPhone Portrait HEICs to raw samples plus scale/representation metadata (`DecodedDepth | null`), in browsers and Node.js. `convertHeic(..., { portrait: { aperture } })` adds depth-driven background blur (simulated f/1.4–16, `16` = stored raster) in a lazy pure-JS renderer chunk. Honest limit: the stored primary already contains the phone's baked Portrait blur — the option only **adds** blur and cannot undo/refocus it. `getHeicInfo()` reports `hasDepth` plus a fail-safe depth summary (`HeicDepthSummary`) without booting WASM.
 - **Web Worker Helpers**: Offload single conversions (`convertHeicInWorker`) or whole batches (`convertManyInWorker`) to Web Workers to keep the UI thread responsive — live workers are reused across batch items, not booted per file.
-- **Native Decode by Default**: conversions decode with the platform's HEIC stack (`createImageBitmap` on Safari/iOS, Edge, Windows) first — skipping the ~231 KB gzipped WASM payload and its glue chunk on HEIC-capable hosts, where it is also ~4× faster; hosts without native HEIC support fall back to libheif automatically (one failed native attempt per conversion — measured 0.1–0.3 ms typically, up to ~3 ms on a 24.5 MP image of ~673 ms total). `nativeDecode: false` pins libheif explicitly; any truthy `preserveExif` (incl. `'safe'`) or `applyOrientation: false` pins it too. Native decoding reports progress at completion only — tile-level progress remains a libheif feature.
+- **Native Decode by Default**: conversions decode with the platform's HEIC stack (`createImageBitmap` on Safari/iOS, Edge, Windows) first — skipping the ~235 KB gzipped WASM payload and its glue chunk on HEIC-capable hosts, where it is also ~4× faster; hosts without native HEIC support fall back to libheif automatically (one failed native attempt per conversion — measured 0.1–0.3 ms typically, up to ~3 ms on a 24.5 MP image of ~673 ms total). `nativeDecode: false` pins libheif explicitly; any truthy `preserveExif` (incl. `'safe'`) or `applyOrientation: false` pins it too. Native decoding reports progress at completion only — tile-level progress remains a libheif feature.
 - **Output Shapes & Cancellation**: Return Blobs, base64 data URLs, or ArrayBuffers (`output`), and cancel in-flight work with an `AbortSignal` (`signal`) — worker conversions terminate immediately.
-- **Container Inspection**: `isHeic()` answers whether input bytes are a HEIC/HEIF container from the magic-byte `ftyp` scan, and `getHeicInfo()` reads coded dimensions, orientation policy, transform presence, image count, gain-map presence (the Apple UDR marker on new iPhones), and the Exif metadata summary (make/model, exposure parameters, a GPS-presence verdict) via a whole-buffer signature scan — both without booting the WebAssembly decoder.
+- **Container Inspection**: `isHeic()` answers whether input bytes are a HEIC/HEIF container from the magic-byte `ftyp` scan, and `getHeicInfo()` reads coded dimensions, orientation policy, transform presence, image count, gain-map presence (the Apple UDR marker on new iPhones), depth-channel presence and summary (dimensions, bit depth, XMP scale/`SimulatedAperture`), and the Exif metadata summary (make/model, exposure parameters, a GPS-presence verdict) via a whole-buffer signature scan — both without booting the WebAssembly decoder.
 - **Live Photos**: `isLivp()` / `heicFromLivp()` unpack `.livp` archives (the ZIP Apple uses for a Live Photo's still + video) in memory — structural verdict, streaming extraction caps, and the MOV's `contentIdentifier` for pairing files that AirDrop/email re-exported under new names.
 - **Target-Size Encoding**: `maxBytes` searches encoder quality within a bounded budget so output fits an upload cap; lossy formats only, best-effort when the budget is unreachable.
 
@@ -47,7 +48,7 @@ The HEIC-on-the-web space was paved by the libraries below. This table exists to
 
 | Library | Bundled libheif (last npm release) | First-decode payload | CSP-safe without `unsafe-eval` | Web Worker helpers | Node.js | TypeScript types | Runtime dependencies |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `@keeratita/heic-converter` | 1.23.7 (+ libde265 1.1.3), own pinned build — current as of 2026-12 | ≈ 250 KB gz on the libheif fallback (2.4 KB eager JS + ~13.8 KB lazy runtime JS + 3.2 KB glue + 232.2 KB wasm); ≈ 14.7 KB gz on the first conversion on native-capable hosts | Yes — no `eval()`/`new Function()` generated | Yes — `convertHeicInWorker`, `convertManyInWorker` | Yes — raw RGBA decode via `LibheifDecoder` | Yes — ships `.d.ts` typings | Zero |
+| `@keeratita/heic-converter` | 1.23.7 (+ libde265 1.1.3), own pinned build — current as of 2026-12 | ≈ 254 KB gz on the libheif fallback (~2.3 KB raw / 0.9 KB gz eager JS + ~14.6 KB lazy runtime JS + 3.3 KB glue + 235.2 KB wasm); ≈ 16.3 KB gz on the first conversion on native-capable hosts | Yes — no `eval()`/`new Function()` generated | Yes — `convertHeicInWorker`, `convertManyInWorker` | Yes — raw RGBA decode via `LibheifDecoder` | Yes — ships `.d.ts` typings | Zero |
 | `heic2any` | ~1.17 (last release: March 2023) | ~600 KB wasm class bundle (order of magnitude) | CSP issues reported | None built in | — | — | — |
 | `heic-to` | 1.22.2 (last release: October 2026) | ~647 KB brotli (gzip not measured) | CSP issues reported | None built in | — | — | — |
 | `heic-convert` | libheif-js-based (last release: November 2023) | Not measured — rides on libheif-js | Not evaluated | — | Yes — Node-focused | Requested (#13) | — |
@@ -189,7 +190,7 @@ const jpegBlob = await convertHeic(heicBlob, {
 | `convert-*.mjs` / `convert-*.js` | `convertHeic`, `convertMany`, `convertHeicInWorker`, `convertManyInWorker` |
 | `inspect-*.mjs` / `inspect-*.js` | `isHeic` / `getHeicInfo` |
 | `livp-*.mjs` / `livp-*.js` | `isLivp` / `heicFromLivp` |
-| `decode-*.mjs` / `decode-*.js` | `decodeHeic` / `decodeHeicAll` |
+| `decode-*.mjs` / `decode-*.js` | `decodeHeic` / `decodeHeicDepth` / `decodeHeicAll` |
 | `wrapper-*.mjs` / `wrapper-*.js` | `new LibheifDecoder(...)` (first async use) |
 | `heic-decoder-*.mjs` / `heic-decoder-*.js` | the Emscripten glue, fetched on first decode |
 | `heic-decoder.wasm` (+ `.gz` / `.br`) | the decoder binary |
@@ -199,6 +200,7 @@ const jpegBlob = await convertHeic(heicBlob, {
 | `inspect-walker-*.mjs` / `inspect-walker-*.js` | `getHeicInfo` (after `inspect-*`) |
 | `livp-walker-*.mjs` / `livp-walker-*.js` | `isLivp` / `heicFromLivp` (after `livp-*`) |
 | `encode-budget-*.mjs` / `encode-budget-*.js` | `maxBytes` |
+| `portrait-*.mjs` / `portrait-*.js` | `portrait: { aperture }` (the depth-blur renderer) |
 
 - Chunk names are **content-hashed and hard-referenced by the built chunks**, so a partial upload — or a `dist/` mixed across releases — 404s instead of degrading quietly. Deploy the whole directory per release. A failed implementation-chunk fetch rejects with `module_load_failed` (original failure on `cause`); the feature chunks keep their own load codes (`worker_load_failed`, `inspect_load_failed`, `livp_load_failed`, `max_bytes_load_failed`).
 - Serve chunks as `text/javascript`. A wrong MIME type surfaces as `worker_load_failed` from the worker APIs, and as `preserveExif` silently dropping metadata (it warns once).
@@ -225,11 +227,11 @@ Fetching a `.gz`/`.br` variant URL directly will not work — see the compressio
 
 #### Reducing the download size
 
-The WASM binary (~623 KB, ~231 KB gzipped) dominates the payload; everything else is small and lazy. The entry is a **facade**: what every consumer pays up front is ~2.4 KB minified / ~1.05 KB gzipped (ESM; CJS ~2.5 KB / ~1.04 KB gz) — over 10× smaller than the former 31 KB / 11.5 KB gz eager graph. The implementation modules (`convert-*`, `inspect-*`, `livp-*`, `decode-*`, `wrapper-*`), the lazy shared runtime, the Emscripten glue, the native-decode strategy, the Web Worker transport, the EXIF injectors/editors, the container walkers, and the `maxBytes` budget search are separate chunks fetched only when the matching API or option is first used. `isHeic()` fetches only the small `inspect-*` module on first call; `getHeicInfo()` adds `inspect-walker-*`; `convertHeic`/`convertMany` load `convert-*` plus the shared runtime and then the native strategy chunk, libheif glue, or EXIF/budget chunks only as that conversion needs them. `test/unit/bundle.test.ts` fails the build if one of those boundaries moves or the eager raw/gzip budgets (3,350 / 1,150 bytes) grow, so the numbers live in the tests rather than here. The decoder binary itself is unchanged by this split — 10× fewer bytes up front is a JavaScript win, not a WASM one.
+The WASM binary (~635 KB, ~235 KB gzipped; ~191 KB brotli) dominates the payload; everything else is small and lazy. The entry is a **facade**: what every consumer pays up front is ~2.3 KB minified / ~0.9 KB gzipped (ESM; CJS ~2.4 KB / ~0.9 KB gz) — over 10× smaller than the former 31 KB / 11.5 KB gz eager graph. The implementation modules (`convert-*`, `inspect-*`, `livp-*`, `decode-*`, `wrapper-*`), the lazy shared runtime, the Emscripten glue, the native-decode strategy, the Web Worker transport, the EXIF injectors/editors, the container walkers, the Portrait blur renderer, and the `maxBytes` budget search are separate chunks fetched only when the matching API or option is first used. `isHeic()` fetches only the small `inspect-*` module on first call; `getHeicInfo()` adds `inspect-walker-*`; `convertHeic`/`convertMany` load `convert-*` plus the shared runtime and then the native strategy chunk, libheif glue, or EXIF/budget chunks only as that conversion needs them. `test/unit/bundle.test.ts` fails the build if one of those boundaries moves or the eager raw/gzip budgets (3,350 / 1,150 bytes) grow, so the numbers live in the tests rather than here. The decoder binary itself is unchanged by this split — 10× fewer bytes up front is a JavaScript win, not a WASM one.
 
 On HEIC-capable hosts (Safari/iOS, Edge, Windows) the default conversion skips the WASM binary entirely — the platform decodes. Pages that instantiate decoders repeatedly (or re-instantiate after `free()`) can instead compile the WASM once and share it via `moduleOverrides.instantiateWasm` — see the recipe in [API.md](API.md#libheifdecoderoptions).
 
-`npm run build` also emits pre-compressed copies — `dist/heic-decoder.wasm.gz` (~231 KB) and `dist/heic-decoder.wasm.br` (~188 KB) — and verifies each one decompresses back to the binary, so a corrupt sidecar cannot reach a CDN. Most static hosts and CDNs (GitHub Pages, Netlify, Vercel, Cloudflare) already compress `application/wasm` automatically when the browser sends `Accept-Encoding`; verify with:
+`npm run build` also emits pre-compressed copies — `dist/heic-decoder.wasm.gz` (~235 KB) and `dist/heic-decoder.wasm.br` (~191 KB) — and verifies each one decompresses back to the binary, so a corrupt sidecar cannot reach a CDN. Most static hosts and CDNs (GitHub Pages, Netlify, Vercel, Cloudflare) already compress `application/wasm` automatically when the browser sends `Accept-Encoding`; verify with:
 
 ```bash
 curl -sI -H 'Accept-Encoding: br' https://your-site/heic-decoder.wasm | grep -i content-encoding
@@ -556,6 +558,7 @@ if (!(await isHeic(file))) throw new Error('Not a HEIC');
 // Exif metadata summary (one whole-buffer signature scan over the bytes).
 const info = await getHeicInfo(file);
 console.log(info?.width, info?.height, info?.hasTransform, info?.imageCount);
+console.log(info?.hasDepth, info?.depth?.width, info?.depth?.simulatedAperture);
 console.log(info?.exif?.make, info?.exif?.model, info?.exif?.fNumber, info?.exif?.hasGps);
 
 // Fit an upload cap: searches quality within the budget (lossy formats only).
@@ -643,7 +646,37 @@ Extraction is hostile-input hardened: deflate entries stream through `Decompress
 
 `contentIdentifier` is read only from the MOV's QuickTime metadata key `com.apple.quicktime.content.identifier` (the `meta`/`keys`/`ilst` layout) — the still-image MakerNote identifier is deliberately not read, vendor MakerNotes being out of scope. It is absent when the MOV lacks the key, its metadata is malformed, or no MOV was extracted; malformed MOV metadata never fails the extraction.
 
-### 17. CDN / IIFE Build (`<script>` tag)
+### 17. Portrait Depth & Aperture Blur
+
+Extract the depth map directly, peek at it without decoding, or add depth-driven background blur during conversion:
+
+```typescript
+import { convertHeic, decodeHeicDepth, getHeicInfo } from '@keeratita/heic-converter';
+
+// Peek (no decoder boot): is there a depth map, and what does its metadata say?
+const info = await getHeicInfo(file);
+if (info?.hasDepth) {
+  console.log(info.depth?.width, info.depth?.height, info.depth?.bitDepth);
+  console.log(info.depth?.floatMinValue, info.depth?.floatMaxValue, info.depth?.simulatedAperture);
+}
+
+// Raw depth decode (browser or Node): stored samples + representation/scale metadata.
+const depth = await decodeHeicDepth(file); // null when the file has no depth channel
+if (depth) {
+  console.log(depth.width, depth.height, depth.bitDepth, depth.representation);
+  // depth.data is Uint8Array (8-bit) or Uint16Array (16-bit), raw stored samples.
+}
+
+// Add depth-driven background blur (browser conversion; pins libheif).
+const jpeg = await convertHeic(file, {
+  to: 'jpeg',
+  portrait: { aperture: 2 },
+});
+```
+
+**Honest semantics — additive blur only.** iPhone Portrait HEICs store a primary image that already contains the phone's default Portrait blur; there is no unblurred master, and newer files (e.g. recent iPhone 17 Pro Max captures) often carry neither a portrait-effects matte nor `SimulatedAperture` XMP. `portrait.aperture` (finite, `[1.4, 16]`) therefore only **adds** blur: `16` returns the stored pixels unchanged, smaller values blur pixels away from the estimated subject focus plane progressively more. It cannot undo baked-in blur, truly refocus, or match Apple's proprietary renderer. The renderer is a lazy pure-JS chunk (`dist/portrait-*.mjs`, fetched only when `portrait` is set) using a premultiplied-alpha blur pyramid; a failed chunk fetch rejects with `module_load_failed` (original failure on `cause`). The option pins the libheif strategy (native decode exposes no depth), validates up front (`invalid_input` for bad values or an injected decoder without `decodeDepth`), and rejects a no-depth file with the additive `no_depth` code. All other conversion options (orientation, crop, resize, EXIF, background) compose normally; blur is applied to stored pixels before those transforms. In Node.js, use `decodeHeicDepth()` and encode externally.
+
+### 18. CDN / IIFE Build (`<script>` tag)
 
 For pages without a bundler, the package ships a single-file IIFE artifact — `dist/index.iife.js` — exposing the main-thread API under the `HeicConverter` global. Every lazy module (entry orchestration modules, shared runtime, Emscripten glue, EXIF injectors/editors, native strategy, container inspector, Live Photo walker, budget search) is inlined into it; only the WASM binary stays external (~73.6 KB raw / ~24.5 KB gz for the JS):
 
@@ -691,7 +724,7 @@ Two additions to that header are easy to miss:
   Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' https://cdn.example.com; img-src 'self' blob: data:;
   ```
 - **The worker helpers** are real `Worker` scripts, so they follow `worker-src` (falling back to `script-src`). With `workerUrl` on your own origin, `worker-src 'self'` is enough; if your bundler inlines the worker as a blob URL, use `worker-src 'self' blob:`. A CSP-blocked worker surfaces as the generic `worker_failed`.
-- **The IIFE/CDN artifact** (`dist/index.iife.js`, [Usage section 17](#17-cdn--iife-build-script-tag)) needs no policy of its own — it is a classic script under `script-src` and compiles WASM under the same `wasm-unsafe-eval`; serving its sibling `heic-decoder.wasm` from another origin follows the `connect-src` rule above.
+- **The IIFE/CDN artifact** (`dist/index.iife.js`, [Usage section 18](#18-cdn--iife-build-script-tag)) needs no policy of its own — it is a classic script under `script-src` and compiles WASM under the same `wasm-unsafe-eval`; serving its sibling `heic-decoder.wasm` from another origin follows the `connect-src` rule above.
 
 ---
 
@@ -722,6 +755,7 @@ Converts a HEIC image file to a standard web format.
   - `nativeDecode`: `boolean | 'auto'` (Decode via the platform's native HEIC stack — `createImageBitmap` on Safari/iOS, Edge, Windows — skipping the WASM payload; falls back to libheif transparently where unavailable. Native-first is the DEFAULT posture: an absent value behaves as `'auto'` — on HEIC-capable hosts that skips the entire WASM payload and decodes ~4× faster; on engines without a native HEIC decoder every conversion pays one failed `createImageBitmap` attempt (measured 0.1–0.3 ms typically, up to ~3 ms on a 24.5 MP image of ~673 ms total) before the libheif fallback, and a decode-class refusal never marks the realm. An explicit `false` pins libheif. Ignored with an injected `decoder`, any truthy `preserveExif` (incl. `'safe'`), or `applyOrientation: false`. Default: `'auto'`)
   - `colorSpace`: `'srgb' | 'display-p3'` (Canvas color space for the render stage — `'display-p3'` requests a P3-tagged 2D context via the context-creation settings; engines that ignore the request silently yield sRGB. Tags the canvas/encode path wider; it does NOT color-convert decoded pixel values, and whether the encoder embeds a P3 ICC profile is engine-dependent. Any value outside the union rejects with `invalid_input`. Default: `'srgb'`)
   - `background`: `string` (CSS color the raster is composited over before encode — useful for alpha-dropping formats (JPEG/WebP/AVIF) or intentional mattes. Parsed on a throwaway canvas BEFORE any decode: an unparsable value rejects with `invalid_input`. Works for every target format; the fill covers the post-transform target geometry)
+  - `portrait`: `{ aperture: number }` (Add depth-driven background blur from the HEIC's depth auxiliary map; `aperture` finite in `[1.4, 16]`, smaller = more added blur, `16` = stored raster unchanged. Additive only — the stored primary already has baked blur; pins libheif; browser-only; rejects with `no_depth` when the file has no depth map. See [Usage section 17](#17-portrait-depth--aperture-blur))
 - **Returns**: `Promise<Blob>` — or `Promise<string>` / `Promise<ArrayBuffer>` with the typed `output` overloads
 
 ### `convertMany(inputs, options?)`
@@ -747,6 +781,17 @@ Decodes to raw RGBA pixels with no encode stage — the `DecodedImage` contract 
   - `onProgress`: `(percent: number) => void` (Same contract as `convertHeic`: clamped 0–100, `100` only on success)
   - `signal`: `AbortSignal` (Cancel at stage boundaries; fails with `aborted`. Default: none)
 - **Returns**: `Promise<DecodedImage>` — fails with `invalid_input`, `decoder_init_failed`, `decode_failed`, `aborted`, or `progress_callback_failed`
+
+### `decodeHeicDepth(input, options?)`
+
+Decodes the primary image's depth auxiliary channel (iPhone Portrait disparity/depth maps) to raw stored samples with no primary decode or encode stage — returns `null` when the container has no depth channel. libheif only (works in browsers and Node); an owned decoder is initialized, decoded, and freed before the promise settles; an injected decoder must implement `decodeDepth` (otherwise `invalid_input`) and is never freed. The result (`DecodedDepth`) carries `width`, `height`, `bitDepth` (`8 | 16`), row-major `data` (`Uint8Array`/`Uint16Array`, stride padding stripped), optional libheif representation info (`representation`, `dMin`, `dMax`, `zNear`, `zFar`), optional parsed XMP `scale` (`storedFormat`/`nativeFormat`, integer/float bounds, accuracy/quality/filtered), and `simulatedAperture` when recorded. Samples are raw (no metres/disparity conversion); malformed metadata omits fields fail-safe.
+
+- **`input`**: `Blob` (including `File`), `ArrayBuffer`, or any `ArrayBufferView`
+- **`options`**: (optional) `DecodeOptions`
+  - `decoder`: `IHeicDecoder` (Optional. Must implement `decodeDepth` — e.g. a `LibheifDecoder` configured with `wasmBinary` in Node; never freed by the library)
+  - `onProgress`: `(percent: number) => void` (Same contract as `convertHeic`: clamped 0–100, `100` only on success)
+  - `signal`: `AbortSignal` (Cancel at stage boundaries; fails with `aborted`. Default: none)
+- **Returns**: `Promise<DecodedDepth | null>` — fails with `invalid_input`, `decoder_init_failed`, `decode_failed` (including malformed/oversized depth planes), `aborted`, or `progress_callback_failed`; resolves `null` for a valid HEIC without depth (unlike `portrait`, which throws `no_depth`)
 
 ### `decodeHeicAll(input, options?)`
 
@@ -792,6 +837,7 @@ The default WASM-based implementation of `IHeicDecoder`.
 - **Methods**:
   - `initialize(): Promise<void>`: Loads and initializes the WASM wrapper. Safe to call concurrently; the module loads at most once per instance.
   - `decode(data: Uint8Array, onProgress?: (percent: number) => void): Promise<DecodedImage>`: Decodes the HEIC bytes to raw RGBA, with optional progress callback (normalized to finite `0`–`100`). Returns JS-owned pixel data — safe to use after `free()`. The result carries an optional `orientation` field (`2`–`8`, EXIF semantics) when the stored pixels need a rotation for display that the decoder did not itself apply (EXIF-tag-only files); absent or `1` means the pixels are upright. Safe to call after `free()`: the instance transparently re-initializes.
+  - `decodeDepth(data: Uint8Array, onProgress?: (percent: number) => void): Promise<DecodedDepth | null>`: Decodes the primary image's depth auxiliary channel to owned raw samples + metadata, or `null` when the container has no depth channel. Safe after `free()` (transparently re-initializes); same progress containment and fault-mark semantics as `decode`.
   - `decodeAll(data: Uint8Array, onProgress?: (percent: number) => void): Promise<DecodedImage[]>`: Decodes every top-level image of one container — primary first; thumbnails, grid tiles, and aux sources excluded. Each image's 0–100 progress events map into the global `[i, i+1)/count` band; the loop yields between images so the UI can breathe; per-image failures name their position ("image *i* of *N*"). The cumulative payload (pixels + EXIF bytes) is capped at 1 GiB — exceeding it rejects with `decode_failed`. This is also the multi-image path for custom WASM hosting: configure `wasmBinary`/`locateFile` on the instance and call `decodeAll` directly (`decodeHeicAll` has no decoder injection).
   - `free(): void`: Releases the WASM module and decoder instance. Idempotent, and safe to call while `initialize()` is in flight (the in-flight load is discarded).
 
@@ -801,7 +847,7 @@ All errors thrown by this library are `HeicConverterError` instances (`extends E
 
 | `code` | Thrown by | Meaning |
 | --- | --- | --- |
-| `invalid_input` | all APIs (conversion + raw decode) | Unsupported input type; non-boolean `applyOrientation`/`continueOnError`/`reuseDecoders`, `preserveExif` outside `true`/`false`/`'safe'`, `nativeDecode` outside `true`/`false`/`'auto'`, `colorSpace` outside `'srgb'`/`'display-p3'`, `background` not a non-empty string or not a parsable CSS color (semantic parse runs pre-decode), unknown `output`, malformed `signal`; malformed `exif` option (unknown keys, bad types/ranges, non-ASCII strings, bad `strip` members, or `exif` without a truthy `preserveExif`); or worker helper called with a `decoder` |
+| `invalid_input` | all APIs (conversion + raw decode) | Unsupported input type; non-boolean `applyOrientation`/`continueOnError`/`reuseDecoders`, `preserveExif` outside `true`/`false`/`'safe'`, `nativeDecode` outside `true`/`false`/`'auto'`, `colorSpace` outside `'srgb'`/`'display-p3'`, `background` not a non-empty string or not a parsable CSS color (semantic parse runs pre-decode), unknown `output`, malformed `signal`; malformed `portrait` option (non-object or `aperture` outside `[1.4, 16]`/non-finite) or an injected decoder without `decodeDepth`; malformed `exif` option (unknown keys, bad types/ranges, non-ASCII strings, bad `strip` members, or `exif` without a truthy `preserveExif`); or worker helper called with a `decoder` |
 | `invalid_quality` | all conversion APIs | `quality` outside `0.0`–`1.0` or not a finite number |
 | `invalid_resize` | all conversion APIs | `scale`/`maxWidth`/`maxHeight` not positive finite numbers, or target size exceeds 16384 px |
 | `invalid_format` | all conversion APIs | Unknown `to` value, `maxBytes` combined with `to: 'png'`/`'svg'`, or `exif` with a non-EXIF target (`webp`/`avif`/`svg`) |
@@ -809,10 +855,11 @@ All errors thrown by this library are `HeicConverterError` instances (`extends E
 | `invalid_concurrency` | all conversion APIs | `concurrency` (batch) or `maxConcurrentWorkers` (worker APIs) is not an integer between 1 and 64 |
 | `invalid_max_bytes` | all conversion APIs | `maxBytes` is not a positive safe integer |
 | `invalid_livp` | `heicFromLivp` | The `.livp` is malformed/unreadable/oversized: no end-of-central-directory record, ZIP64/encrypted/multi-disk archive, entry-count or payload caps breached, bad local header, encrypted entry, unsupported compression method, or no `.heic`/`.heif` entry |
-| `module_load_failed` | all APIs with a lazy entry module (`convert-*`, `inspect-*`, `livp-*`, `decode-*`) | The lazily imported implementation chunk could not be fetched — deploy every file in `dist/` together; inspect `error.cause` |
+| `module_load_failed` | all APIs with a lazy entry module (`convert-*`, `inspect-*`, `livp-*`, `decode-*`), plus `convertHeic`/`convertMany` with `portrait` | The lazily imported implementation chunk could not be fetched — deploy every file in `dist/` together; inspect `error.cause`. For `portrait`, the failing chunk is the Portrait renderer (`dist/portrait-*.mjs`) |
 | `max_bytes_load_failed` | all conversion APIs with `maxBytes` | The lazily imported encode-budget chunk (`dist/encode-budget-*.mjs`) could not be fetched — deploy every file in `dist/` together, or omit `maxBytes`; inspect `error.cause` |
 | `decoder_init_failed` | all APIs (conversion + raw decode) | WASM module could not be loaded (missing asset, CSP block) |
-| `decode_failed` | all APIs (conversion + raw decode) | Invalid/corrupt HEIC bytes; on `decodeHeicAll`, also an unparseable container, a per-image failure (the message names the position), or an over-budget collection |
+| `decode_failed` | all APIs (conversion + raw decode) | Invalid/corrupt HEIC bytes; on `decodeHeicAll`, also an unparseable container, a per-image failure (the message names the position), or an over-budget collection; on `decodeHeicDepth`/`portrait`, a malformed/oversized depth plane |
+| `no_depth` | `convertHeic`, `convertMany`, worker conversion APIs (when `portrait` is set) | The `portrait` option requires a depth auxiliary channel, but the input container has none. Raw `decodeHeicDepth()` resolves `null` instead |
 | `inspect_load_failed` | `getHeicInfo` | The lazily imported container-inspection walker chunk (`dist/inspect-walker-*.mjs`) could not be fetched after `inspect-*` loaded — deploy every file in `dist/` together; inspect `error.cause` (a failed `inspect-*` fetch itself is `module_load_failed`) |
 | `livp_load_failed` | `isLivp`, `heicFromLivp` | The lazily imported Live Photo walker chunk (`dist/livp-walker-*.mjs`) could not be fetched after `livp-*` loaded — deploy every file in `dist/` together, inspect `error.cause` (a failed `livp-*` fetch itself is `module_load_failed`) |
 | `unsupported_environment` | `convertHeic`, `convertMany`, `heicFromLivp` | No canvas APIs (e.g. Node.js); the worker APIs fail with `worker_unsupported` there instead. Decode raw RGBA via `LibheifDecoder`. `heicFromLivp` additionally raises it for a deflate entry when `DecompressionStream('deflate-raw')` is unavailable (stored-only archives still work) |

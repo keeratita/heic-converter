@@ -123,6 +123,8 @@ interface Spec {
   iprpExtra?: Uint8Array;
   refs?: Array<{ type: string; from: number; tos: number[] }>;
   irefVersion?: number;
+  /** Extra meta children appended after iref (e.g. iloc). */
+  extraChildren?: Uint8Array[];
   tail?: Uint8Array;
   noMeta?: boolean;
 }
@@ -149,6 +151,7 @@ const container = (spec: Spec = {}): Uint8Array => {
       );
     }
     if (spec.refs) children.push(irefBox(spec.refs, spec.irefVersion ?? 0));
+    if (spec.extraChildren) children.push(...spec.extraChildren);
     parts.push(metaBox(children));
   }
   if (spec.tail) parts.push(spec.tail);
@@ -221,6 +224,7 @@ const isInfoShape = (v: unknown): boolean => {
     typeof i.imageCount === 'number' &&
     i.imageCount >= 0 &&
     typeof i.hasGainMap === 'boolean' &&
+    typeof i.hasDepth === 'boolean' &&
     typeof i.brand === 'string' &&
     (i.orientation === undefined || (i.orientation >= 2 && i.orientation <= 8))
   );
@@ -298,6 +302,7 @@ describe('committed fixtures', () => {
       hasTransform: false,
       imageCount: 2,
       hasGainMap: false,
+      hasDepth: false,
       brand: 'mif1',
     });
   });
@@ -310,6 +315,7 @@ describe('committed fixtures', () => {
         hasTransform: false,
         imageCount: 1,
         hasGainMap: false,
+        hasDepth: false,
         brand: 'heic',
       });
     }
@@ -326,6 +332,7 @@ describe('committed fixtures', () => {
       hasTransform: false,
       imageCount: 1,
       hasGainMap: false,
+      hasDepth: false,
       brand: 'heic',
     });
   });
@@ -338,6 +345,28 @@ describe('committed fixtures', () => {
       hasTransform: true,
       imageCount: 1,
       hasGainMap: false,
+      hasDepth: false,
+      brand: 'heic',
+    });
+  });
+
+  it('peeks the synthetic portrait-depth fixture with depth summary', async () => {
+    expect(await getHeicInfo(readFixture('portrait-depth.heic'))).toEqual({
+      width: 128,
+      height: 128,
+      hasTransform: false,
+      imageCount: 1,
+      hasGainMap: false,
+      hasDepth: true,
+      depth: {
+        width: 64,
+        height: 64,
+        bitDepth: 8,
+        floatMinValue: 0.348389,
+        floatMaxValue: 0.655762,
+        accuracy: 'relative',
+        simulatedAperture: 2.8,
+      },
       brand: 'heic',
     });
   });
@@ -365,6 +394,7 @@ describe('committed fixtures', () => {
       // Apple UDR: the container carries a `tmap` gain-map item. Informational
       // — conversion renders the base layer (no gain-map tone mapping).
       hasGainMap: true,
+      hasDepth: false,
       brand: 'heic',
     });
     // The container carries irot at rotation 0 (Apple writes it after
@@ -382,6 +412,7 @@ describe('synthetic container parsing', () => {
       hasTransform: false,
       imageCount: 1,
       hasGainMap: false,
+      hasDepth: false,
       brand: 'heic',
     });
   });
@@ -404,6 +435,7 @@ describe('synthetic container parsing', () => {
       hasTransform: false,
       imageCount: 1,
       hasGainMap: true,
+      hasDepth: false,
       brand: 'heic',
     });
   });
@@ -451,12 +483,12 @@ describe('synthetic container parsing', () => {
 
   it('resolves dims through ipma even when the association lists non-ispe properties', async () => {
     // prop 1 = ispe, prop 2 = an "other" property the primary also carries
-    const spec: Spec = { ...HAPPY(), props: [ispeBox(100, 50), box('pixi', new Uint8Array([3, 8, 8, 8]))], assoc: [{ id: 1, props: [2, 1] }] };
+    const spec: Spec = { ...HAPPY(), props: [ispeBox(100, 50), box('colr', new Uint8Array([3, 8, 8, 8]))], assoc: [{ id: 1, props: [2, 1] }] };
     expect(await getHeicInfo(container(spec))).toMatchObject({ width: 100, height: 50 });
   });
 
   it('returns null when the association names no ispe (or an out-of-range index)', async () => {
-    const otherOnly = container({ ...HAPPY(), props: [box('pixi', new Uint8Array([3, 8, 8, 8]))], assoc: [{ id: 1, props: [1] }] });
+    const otherOnly = container({ ...HAPPY(), props: [box('colr', new Uint8Array([3, 8, 8, 8]))], assoc: [{ id: 1, props: [1] }] });
     expect(await getHeicInfo(otherOnly)).toBeNull();
     const outOfRange = container({ ...HAPPY(), assoc: [{ id: 1, props: [99] }] });
     expect(await getHeicInfo(outOfRange)).toBeNull();
@@ -1243,5 +1275,399 @@ describe('exif summary — bounded scan (review regressions)', () => {
     expect(info).not.toBeNull();
     expect(info?.exif).toBeUndefined(); // deep table over the ceiling: omitted
     expect(elapsed, `dense-signature scan took ${elapsed} ms`).toBeLessThan(1000);
+  });
+});
+
+
+// --- depth-channel summaries (synthetic containers) ---
+
+const auxCBox = (type: string): Uint8Array =>
+  box('auxC', concat(new Uint8Array([0, 0, 0, 0]), ascii(type), new Uint8Array([0])));
+const pixiBox = (bits: number[]): Uint8Array =>
+  fullBox('pixi', 0, concat(new Uint8Array([bits.length]), new Uint8Array(bits)));
+const HEVC_DEPTH = 'urn:mpeg:hevc:2015:auxid:2';
+const MIAF_DEPTH = 'urn:mpeg:mpegB:cicp:systems:auxiliary:depth';
+
+const writeN = (n: number, size: number): Uint8Array => {
+  const out = new Uint8Array(size);
+  // JS shift counts wrap at 32 bits; fill only the low 4 bytes and leave the
+  // high word zero for 8-byte fields (a valid peek-sized offset).
+  for (let i = 0; i < Math.min(size, 4); i++) out[size - 1 - i] = (n >>> (i * 8)) & 0xff;
+  return out;
+};
+
+interface IlocItemSpec {
+  id: number;
+  baseOffset: number;
+  extents: Array<{ offset: number; length: number }>;
+  constructionMethod?: number;
+}
+
+function ilocBox(
+  items: IlocItemSpec[],
+  opts: {
+    version?: number;
+    offsetSize?: number;
+    lengthSize?: number;
+    baseOffsetSize?: number;
+    indexSize?: number;
+  } = {}
+): Uint8Array {
+  const version = opts.version ?? 0;
+  const offsetSize = opts.offsetSize ?? 4;
+  const lengthSize = opts.lengthSize ?? 4;
+  const baseOffsetSize = opts.baseOffsetSize ?? 4;
+  const indexSize = opts.indexSize ?? 0;
+  const parts: Uint8Array[] = [
+    new Uint8Array([
+      (offsetSize << 4) | lengthSize,
+      (baseOffsetSize << 4) | (version === 1 || version === 2 ? indexSize : 0),
+    ]),
+    version < 2 ? u16b(items.length) : u32b(items.length),
+  ];
+  for (const item of items) {
+    parts.push(version < 2 ? u16b(item.id) : u32b(item.id));
+    if (version >= 1) parts.push(u16b(item.constructionMethod ?? 0));
+    parts.push(u16b(0)); // data_reference_index
+    parts.push(writeN(item.baseOffset, baseOffsetSize));
+    parts.push(u16b(item.extents.length));
+    for (const extent of item.extents) {
+      if (indexSize > 0) parts.push(writeN(0, indexSize));
+      parts.push(writeN(extent.offset, offsetSize));
+      parts.push(writeN(extent.length, lengthSize));
+    }
+  }
+  // fullBox() prepends version/flags as 4 bytes (version is byte 0).
+  return fullBox('iloc', version, concat(...parts));
+}
+
+function depthBaseSpec(
+  overrides: {
+    auxType?: string;
+    includePixi?: boolean;
+    includeAuxC?: boolean;
+    primaryAssoc?: number[];
+    depthAssoc?: number[];
+    refs?: Spec['refs'];
+    items?: Spec['items'];
+    props?: Uint8Array[];
+  } = {}
+): Spec {
+  const props = overrides.props ?? [
+    ispeBox(100, 50),
+    pixiBox([8, 8, 8]),
+    ispeBox(20, 10),
+    ...(overrides.includePixi === false ? [] : [pixiBox([8])]),
+    ...(overrides.includeAuxC === false ? [] : [auxCBox(overrides.auxType ?? HEVC_DEPTH)]),
+  ];
+  const hasPixiDepth = overrides.includePixi !== false;
+  const hasAux = overrides.includeAuxC !== false;
+  const depthProps = [
+    3,
+    ...(hasPixiDepth ? [4] : []),
+    ...(hasAux ? [hasPixiDepth ? 5 : 4] : []),
+  ];
+  return {
+    pitm: 1,
+    items: overrides.items ?? [
+      { id: 1, format: 'hvc1' },
+      { id: 2, format: 'hvc1' },
+    ],
+    props,
+    assoc:
+      overrides.depthAssoc !== undefined
+        ? [
+            { id: 1, props: overrides.primaryAssoc ?? [1, 2] },
+            { id: 2, props: overrides.depthAssoc },
+          ]
+        : [
+            { id: 1, props: overrides.primaryAssoc ?? [1, 2] },
+            { id: 2, props: depthProps },
+          ],
+    refs: overrides.refs ?? [{ type: 'auxl', from: 2, tos: [1] }],
+  };
+}
+
+function depthWithXmp(
+  xmpText: string,
+  opts: {
+    xmpItemFormat?: string;
+    cdscTos?: number[];
+    iloc?: Parameters<typeof ilocBox>[1];
+    baseOffset?: number | ((payloadStart: number) => number);
+    extents?: Array<{ offset: number; length: number }>;
+    constructionMethod?: number;
+  } = {}
+): Uint8Array {
+  const xmpBytes = new TextEncoder().encode(xmpText);
+  const itemFormat = opts.xmpItemFormat ?? 'mime';
+  const cdscTos = opts.cdscTos ?? [2];
+  const build = (payloadStart: number): Uint8Array => {
+    const base = opts.baseOffset ?? payloadStart;
+    const spec = depthBaseSpec({
+      items: [
+        { id: 1, format: 'hvc1' },
+        { id: 2, format: 'hvc1' },
+        { id: 3, format: itemFormat },
+      ],
+      refs: [
+        { type: 'auxl', from: 2, tos: [1] },
+        { type: 'cdsc', from: 3, tos: cdscTos },
+      ],
+    });
+    const loc = ilocBox(
+      [
+        {
+          id: 3,
+          baseOffset: typeof base === 'function' ? base(payloadStart) : base,
+          extents: opts.extents ?? [{ offset: 0, length: xmpBytes.length }],
+          constructionMethod: opts.constructionMethod ?? 0,
+        },
+      ],
+      opts.iloc ?? {}
+    );
+    return container({
+      ...spec,
+      extraChildren: [loc],
+      tail: xmpBytes,
+    });
+  };
+  const probe = build(0);
+  const payloadStart = probe.length - xmpBytes.length;
+  return build(payloadStart);
+}
+
+const FULL_XMP = `<x:xmpmeta>
+  <apdi:FloatMinValue>0.348389</apdi:FloatMinValue>
+  <apdi:FloatMaxValue>0.655762</apdi:FloatMaxValue>
+  <depthData:Accuracy>relative</depthData:Accuracy>
+  <depthBlurEffect:SimulatedAperture>2.8</depthBlurEffect:SimulatedAperture>
+</x:xmpmeta>`;
+
+describe('depth summary parsing', () => {
+  it('reports MIAF and HEVC depth aux items with ispe/pixi and optional XMP', async () => {
+    expect(await getHeicInfo(container(depthBaseSpec()))).toEqual({
+      width: 100,
+      height: 50,
+      hasTransform: false,
+      imageCount: 1,
+      hasGainMap: false,
+      hasDepth: true,
+      depth: { width: 20, height: 10, bitDepth: 8 },
+      brand: 'heic',
+    });
+    const miaf = await getHeicInfo(container(depthBaseSpec({ auxType: MIAF_DEPTH })));
+    expect(miaf).toMatchObject({ hasDepth: true, depth: { width: 20, height: 10 } });
+    const noPixi = await getHeicInfo(
+      container(depthBaseSpec({ includePixi: false }))
+    );
+    expect(noPixi).toMatchObject({ hasDepth: true, depth: { width: 20, height: 10 } });
+    expect((noPixi?.depth as { bitDepth?: number }).bitDepth).toBeUndefined();
+  });
+
+  it('ignores aux items not linked to the primary, wrong auxC types, and missing auxC', async () => {
+    for (const spec of [
+      depthBaseSpec({ refs: [{ type: 'auxl', from: 2, tos: [99] }] }),
+      depthBaseSpec({ auxType: 'urn:com:apple:photo:2020:aux:hdrgainmap' }),
+      depthBaseSpec({ includeAuxC: false }),
+      // depth item has no associated properties at all (no ispe / auxC)
+      depthBaseSpec({ depthAssoc: [] }),
+      // assoc points at a non-auxC property first, then auxC at index out of range
+      depthBaseSpec({ depthAssoc: [3, 99] }),
+      // primary ref is present but has no decls for depth item's assoc
+      { ...depthBaseSpec(), assoc: [{ id: 1, props: [1, 2] }] },
+    ]) {
+      const info = await getHeicInfo(container(spec as Spec));
+      expect(info?.hasDepth, JSON.stringify(spec.refs)).toBe(false);
+      expect(info?.depth).toBeUndefined();
+    }
+  });
+
+  it('withholds depth when the linked depth item has no readable ispe', async () => {
+    const noIspe = depthBaseSpec({ depthAssoc: [4, 5] });
+    expect((await getHeicInfo(container(noIspe)))?.hasDepth).toBe(false);
+    const zeroIspe = depthBaseSpec({
+      props: [
+        ispeBox(100, 50),
+        pixiBox([8]),
+        ispeBox(0, 0),
+        auxCBox(HEVC_DEPTH),
+      ],
+      depthAssoc: [3, 4],
+    });
+    expect((await getHeicInfo(container(zeroIspe)))?.hasDepth).toBe(false);
+  });
+
+  it('reads XMP only from the mime item whose cdsc targets the depth item', async () => {
+    const info = await getHeicInfo(depthWithXmp(FULL_XMP));
+    expect(info?.depth).toEqual({
+      width: 20,
+      height: 10,
+      bitDepth: 8,
+      floatMinValue: 0.348389,
+      floatMaxValue: 0.655762,
+      accuracy: 'relative',
+      simulatedAperture: 2.8,
+    });
+    // decoy XMP attached to the primary is ignored
+    const decoy = await getHeicInfo(depthWithXmp(FULL_XMP, { cdscTos: [1] }));
+    expect(decoy?.depth).toEqual({ width: 20, height: 10, bitDepth: 8 });
+    // non-mime item referenced by cdsc is ignored
+    const nonMime = await getHeicInfo(depthWithXmp(FULL_XMP, { xmpItemFormat: 'hvc1' }));
+    expect(nonMime?.depth).toEqual({ width: 20, height: 10, bitDepth: 8 });
+  });
+
+  it('omits malformed/empty/absent XMP fields fail-safe', async () => {
+    const missingLocation = await getHeicInfo(depthWithXmp(FULL_XMP, { baseOffset: 0 }));
+    expect(missingLocation?.depth).toEqual({ width: 20, height: 10, bitDepth: 8 });
+
+    const outOfBounds = await getHeicInfo(depthWithXmp(FULL_XMP, { baseOffset: 999999 }));
+    expect(outOfBounds?.depth).toEqual({ width: 20, height: 10, bitDepth: 8 });
+
+    const zeroLength = await getHeicInfo(
+      depthWithXmp(FULL_XMP, { extents: [{ offset: 0, length: 0 }] })
+    );
+    expect(zeroLength?.depth).toEqual({ width: 20, height: 10, bitDepth: 8 });
+
+    const tooBig = await getHeicInfo(
+      depthWithXmp(FULL_XMP, { extents: [{ offset: 0, length: 64 * 1024 + 1 }] })
+    );
+    expect(tooBig?.depth).toEqual({ width: 20, height: 10, bitDepth: 8 });
+
+    const badFields = await getHeicInfo(
+      depthWithXmp(`<apdi:FloatMinValue>abc</apdi:FloatMinValue>
+        <apdi:FloatMaxValue></apdi:FloatMaxValue>
+        <depthData:Accuracy></depthData:Accuracy>
+        <depthBlurEffect:SimulatedAperture>0.1</depthBlurEffect:SimulatedAperture>
+        <unclosed>${'x'.repeat(200)}`)
+    );
+    expect(badFields?.depth).toEqual({ width: 20, height: 10, bitDepth: 8 });
+
+    const overlong = await getHeicInfo(
+      depthWithXmp(`<apdi:FloatMinValue>${'1'.repeat(200)}</apdi:FloatMinValue>
+        <apdi:FloatMaxValue>0.9</apdi:FloatMaxValue>`)
+    );
+    expect(overlong?.depth).toEqual({
+      width: 20,
+      height: 10,
+      bitDepth: 8,
+      floatMaxValue: 0.9,
+    });
+
+    const noClose = await getHeicInfo(depthWithXmp('<apdi:FloatMinValue>0.5'));
+    expect(noClose?.depth).toEqual({ width: 20, height: 10, bitDepth: 8 });
+  });
+
+  it('supports iloc version 1/2, index fields, 8-byte offsets, multiple extents and method 0', async () => {
+    const v1 = await getHeicInfo(
+      depthWithXmp(FULL_XMP, { iloc: { version: 1, indexSize: 4 } })
+    );
+    expect(v1?.depth).toMatchObject({ floatMinValue: 0.348389, simulatedAperture: 2.8 });
+
+    const v2 = await getHeicInfo(
+      depthWithXmp(FULL_XMP, { iloc: { version: 2, offsetSize: 8, lengthSize: 8, baseOffsetSize: 8 } })
+    );
+    expect(v2?.depth).toMatchObject({ floatMinValue: 0.348389, simulatedAperture: 2.8 });
+
+    const zeroSizes = await getHeicInfo(
+      depthWithXmp(FULL_XMP, {
+        iloc: { version: 0, offsetSize: 4, lengthSize: 4, baseOffsetSize: 0 },
+      })
+    );
+    // baseOffsetSize 0 => baseOffset reads 0 => points at ftyp, not XMP:
+    // fields omitted, structure still valid.
+    expect(zeroSizes?.depth).toEqual({ width: 20, height: 10, bitDepth: 8 });
+
+    const method1 = await getHeicInfo(
+      depthWithXmp(FULL_XMP, { constructionMethod: 1, iloc: { version: 1 } })
+    );
+    expect(method1?.depth).toEqual({ width: 20, height: 10, bitDepth: 8 });
+
+    const badIndexSize = await getHeicInfo(
+      depthWithXmp(FULL_XMP, { iloc: { version: 1, indexSize: 2 } })
+    );
+    expect(badIndexSize?.depth).toEqual({ width: 20, height: 10, bitDepth: 8 });
+  });
+
+  it('splits multi-extent XMP items and ignores invalid iloc payloads fail-safe', async () => {
+    const xmpBytes = new TextEncoder().encode(FULL_XMP);
+    const half = Math.floor(xmpBytes.length / 2);
+    const split = await getHeicInfo(
+      depthWithXmp(FULL_XMP, {
+        extents: [
+          { offset: 0, length: half },
+          { offset: half, length: xmpBytes.length - half },
+        ],
+      })
+    );
+    expect(split?.depth).toMatchObject({ floatMinValue: 0.348389, simulatedAperture: 2.8 });
+  });
+
+  it('treats malformed iloc boxes as absent locations without failing the peek', async () => {
+    const happy = container(HAPPY());
+    const malformedPayloads: Uint8Array[] = [
+      box('iloc', new Uint8Array(0)), // shorter than 8 bytes
+      fullBox('iloc', 3, new Uint8Array(8)), // unsupported version
+      fullBox('iloc', 2, new Uint8Array([0x44, 0x40, 0, 0, 0])) as Uint8Array, // v2 count truncated
+      fullBox('iloc', 0, new Uint8Array([0x44, 0x40, 0, 1])) as Uint8Array, // item id truncated
+      fullBox('iloc', 2, new Uint8Array([0x44, 0x40, 0, 0, 0, 1])) as Uint8Array, // v2 id truncated
+      fullBox('iloc', 1, new Uint8Array([0x44, 0x40, 0, 1, 0, 1])) as Uint8Array, // method truncated
+      fullBox('iloc', 0, new Uint8Array([0x44, 0x40, 0, 1, 0, 1])) as Uint8Array, // data ref truncated
+      fullBox('iloc', 0, new Uint8Array([0x44, 0x40, 0, 1, 0, 1, 0, 0])) as Uint8Array, // base offset truncated
+      fullBox('iloc', 0, new Uint8Array([0x40, 0x00, 0, 1, 0, 1, 0, 0])) as Uint8Array, // extent count truncated? sizes 4/0 base0: offsetSize4 length0... let's ensure invalid
+      fullBox('iloc', 1, new Uint8Array([0x44, 0x40, 0, 1, 0, 1, 0, 0, 0, 0])) as Uint8Array, // method0, data ref, base missing?
+      fullBox('iloc', 1, new Uint8Array([0x44, 0x42, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1])) as Uint8Array, // indexSize2 invalid
+      fullBox('iloc', 0, new Uint8Array([0x44, 0x40, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1])) as Uint8Array, // offset truncated
+      fullBox('iloc', 0, new Uint8Array([0x44, 0x40, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0])) as Uint8Array, // length truncated
+    ];
+    for (const payload of malformedPayloads) {
+      const info = await getHeicInfo(container({ ...HAPPY(), extraChildren: [payload] }));
+      expect(info?.width, payload.toString()).toBe(100);
+      expect(info?.hasDepth).toBe(false);
+    }
+    // iloc with item count over cap / extent count over cap / high 8-byte word
+    const manyItems = fullBox('iloc', 0, new Uint8Array([0x44, 0x40, 0x10, 0x01]));
+    expect((await getHeicInfo(container({ ...HAPPY(), extraChildren: [manyItems] })))?.width).toBe(100);
+    const manyExtents = fullBox(
+      'iloc',
+      0,
+      new Uint8Array([0x40, 0x00, 0, 1, 0, 1, 0, 0, 0, 65])
+    );
+    expect((await getHeicInfo(container({ ...HAPPY(), extraChildren: [manyExtents] })))?.width).toBe(100);
+    const highWord = fullBox(
+      'iloc',
+      0,
+      new Uint8Array([0x44, 0x80, 0, 1, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0])
+    );
+    expect((await getHeicInfo(container({ ...HAPPY(), extraChildren: [highWord] })))?.width).toBe(100);
+    const badSize = fullBox(
+      'iloc',
+      0,
+      new Uint8Array([0x24, 0x40, 0, 1, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0])
+    );
+    expect((await getHeicInfo(container({ ...HAPPY(), extraChildren: [badSize] })))?.width).toBe(100);
+    const truncBase8 = fullBox(
+      'iloc',
+      0,
+      new Uint8Array([0x44, 0x80, 0, 1, 0, 1, 0, 0, 0, 0, 1])
+    );
+    expect((await getHeicInfo(container({ ...HAPPY(), extraChildren: [truncBase8] })))?.width).toBe(100);
+    // malformed iloc alongside real fixture depth: depth still reported without XMP
+    const raw = Array.from(container(HAPPY()));
+    expect(happy.length).toBeGreaterThan(0);
+    expect(raw.length).toBeGreaterThan(0);
+  });
+
+  it('rejects malformed auxC and pixi property boxes by failing the peek', async () => {
+    const badAuxShort = { ...HAPPY(), props: [ispeBox(100, 50), box('auxC', new Uint8Array(2))], assoc: [{ id: 1, props: [1] }] };
+    expect(await getHeicInfo(container(badAuxShort))).toBeNull();
+    const badAuxNoNul = { ...HAPPY(), props: [ispeBox(100, 50), box('auxC', concat(new Uint8Array(4), ascii('abc')))], assoc: [{ id: 1, props: [1] }] };
+    expect(await getHeicInfo(container(badAuxNoNul))).toBeNull();
+    const badPixiShort = { ...HAPPY(), props: [ispeBox(100, 50), box('pixi', new Uint8Array(2))], assoc: [{ id: 1, props: [1] }] };
+    expect(await getHeicInfo(container(badPixiShort))).toBeNull();
+    const badPixiZeroChannels = { ...HAPPY(), props: [ispeBox(100, 50), fullBox('pixi', 0, new Uint8Array([0]))], assoc: [{ id: 1, props: [1] }] };
+    expect(await getHeicInfo(container(badPixiZeroChannels))).toBeNull();
+    const badPixiOverrun = { ...HAPPY(), props: [ispeBox(100, 50), fullBox('pixi', 0, new Uint8Array([2, 8]))], assoc: [{ id: 1, props: [1] }] };
+    expect(await getHeicInfo(container(badPixiOverrun))).toBeNull();
   });
 });

@@ -50,3 +50,22 @@ the pinned `rgbaSha256` is the durable proof the surgery moved no pixels.
   hostile corpus to a multi-image container; the file is small, so the suite
   runtime concern that kept the 2.9 MB iPhone fixture out of the mutation
   corpus does not apply here.
+
+## `portrait-depth.heic`
+
+- **Source:** generated locally 2026-12-21 by
+  `node test/fixtures/make-portrait-fixtures.mjs` using the host `heif-enc`
+  (libheif 1.23.4) plus explicit ISO-BMFF assembly. Synthetic only — no
+  camera sample is committed.
+- **Why it exists:** the first fixture with an iPhone-style depth channel:
+  a 128×128 4:2:0 primary and a 64×64 8-bit monochrome `auxl` depth item with
+  `auxC urn:mpeg:hevc:2015:auxid:2`, SEI depth-representation info (uniform
+  disparity, d-min 0.348389 / d-max 0.655762), and a hidden `mime` XMP item
+  (`cdsc` → depth) carrying Apple's `apdi` scale plus
+  `depthBlurEffect:SimulatedAperture` 2.8. The depth plane is a top-to-bottom
+  grayscale ramp; the primary is a colored quadrant/stripe pattern.
+- **sha256 as committed:** `502a1dc042ec9e2ac81d84854d2573a3bd8fe7f9a5090e9cd0ab41b02a967060` (2349 bytes).
+- **Decode pin:** 128×128 primary, no Exif item, `imageCount: 1`, depth
+  channel 64×64 (see `FIXTURE_GOLDENS` and `portrait-depth.test.ts`).
+  Regenerate only with `heif-enc` 1.23.x; a different encoder version may
+  change the HEVC bitstream bytes.

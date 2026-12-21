@@ -37,6 +37,79 @@ export interface DecodedImage {
   orientation?: number;
 }
 
+/** libheif's depth-representation encoding, mapped to stable strings. */
+export type DepthRepresentation =
+  | 'uniform-inverse-z'
+  | 'uniform-disparity'
+  | 'uniform-z'
+  | 'nonuniform-disparity';
+
+/**
+ * Apple `apdi`/`depthData` XMP fields attached to the depth auxiliary item.
+ * Every field is optional and parsed fail-safe: absent, malformed, or
+ * out-of-range values are omitted, never thrown.
+ */
+export interface DepthScale {
+  /** Stored pixel format, e.g. `"L008"` (8-bit luminance). */
+  storedFormat?: string;
+  /** Native disparity/depth format, e.g. `"hdis"` (half-float disparity). */
+  nativeFormat?: string;
+  /** Stored integer minimum (usually 0). */
+  intMinValue?: number;
+  /** Stored integer maximum (usually 255 for 8-bit). */
+  intMaxValue?: number;
+  /** Value represented by `intMinValue`. */
+  floatMinValue?: number;
+  /** Value represented by `intMaxValue`. */
+  floatMaxValue?: number;
+  /** `depthData:Accuracy` (e.g. `"relative"` or `"absolute"`). */
+  accuracy?: string;
+  /** `depthData:Quality` (e.g. `"high"`). */
+  quality?: string;
+  /** `depthData:Filtered` boolean. */
+  filtered?: boolean;
+}
+
+/**
+ * The decoded depth/disparity auxiliary image of a HEIC container, returned
+ * by `decodeHeicDepth()`.
+ *
+ * `data` holds the raw stored samples copied out of the WASM heap (`8`-bit →
+ * `Uint8Array`, `16`-bit → `Uint16Array`, row-major with stride padding
+ * stripped). The decoder does not interpret them: the `apdi` XMP scale
+ * (`scale.floatMinValue`/`floatMaxValue` map `intMinValue`/`intMaxValue` onto
+ * disparity) and libheif's `representation`/`dMin`/`dMax` describe the
+ * mapping. Depth maps are usually far smaller than the primary image
+ * (iPhone Portrait maps are ~576×768).
+ */
+export interface DecodedDepth {
+  width: number;
+  height: number;
+  /** Storage bits per sample: 8 (`Uint8Array`) or 16 (`Uint16Array`). */
+  bitDepth: 8 | 16;
+  /** Raw stored samples, row-major, stride padding stripped. */
+  data: Uint8Array | Uint16Array;
+  /** libheif depth representation info, when the container carries it. */
+  representation?: DepthRepresentation;
+  /** Minimum disparity/depth value from the representation info. */
+  dMin?: number;
+  /** Maximum disparity/depth value from the representation info. */
+  dMax?: number;
+  /** Near depth bound from the representation info, when declared. */
+  zNear?: number;
+  /** Far depth bound from the representation info, when declared. */
+  zFar?: number;
+  /** Parsed XMP scale/metadata attached to the depth item (fail-safe). */
+  scale?: DepthScale;
+  /**
+   * Simulated f-number the photo was edited with on the phone
+   * (`depthBlurEffect:SimulatedAperture`, roughly 1.4–16). Absent on files
+   * that do not record it (newer iPhone capture pipelines may omit it) or
+   * when the XMP value is malformed/out of range.
+   */
+  simulatedAperture?: number;
+}
+
 /**
  * Decoder contract used by {@link ConvertOptions.decoder} /
  * {@link ConvertManyOptions.decoder} and implemented by `LibheifDecoder`.
@@ -67,6 +140,17 @@ export interface IHeicDecoder {
     data: Uint8Array,
     onProgress?: (percent: number) => void
   ): Promise<DecodedImage>;
+
+  /**
+   * Optional depth-channel decode: returns the container's depth auxiliary
+   * map, or `null` when it has none. Implemented by `LibheifDecoder`;
+   * injected decoder implementations may omit it (the `portrait` conversion
+   * option and `decodeHeicDepth` reject such decoders with `invalid_input`).
+   */
+  decodeDepth?(
+    data: Uint8Array,
+    onProgress?: (percent: number) => void
+  ): Promise<DecodedDepth | null>;
 
   /** Cleans up allocated resources. Idempotent: safe to call multiple times. */
   free(): void;
@@ -203,6 +287,21 @@ export interface ExifEditOptions {
   strip?: Array<'gps' | 'serial'>;
 }
 
+/**
+ * Portrait-effect options for {@link ConvertOptions.portrait}.
+ *
+ * `aperture` is a simulated f-number in `[1.4, 16]`. Smaller values add more
+ * depth-driven background blur; `16` returns the stored raster unchanged. The
+ * stored primary of an iPhone Portrait HEIC already contains the default
+ * portrait blur, so this option only **adds** blur relative to that image — it
+ * cannot undo baked blur or truly refocus, and does not reproduce Apple's
+ * proprietary renderer pixel-for-pixel.
+ */
+export interface PortraitOptions {
+  /** Simulated f-number in `[1.4, 16]`; smaller = more added blur. */
+  aperture: number;
+}
+
 export interface ConvertOptions extends ResizeOptions {
   /**
    * Target format; must be one of {@link SUPPORTED_FORMATS}. An unknown
@@ -263,6 +362,17 @@ export interface ConvertOptions extends ResizeOptions {
    * covers the post-transform target geometry.
    */
   background?: string;
+
+  /**
+   * Optional depth-driven Portrait blur (browser-only; requires a HEIC with a
+   * depth auxiliary map such as an iPhone Portrait capture). Applies additional
+   * blur to the decoded primary according to the depth/disparity map before
+   * orientation/crop/resize/encoding; rejects `no_depth` when the file has no
+   * depth channel. Pins the libheif decoder (native-first is bypassed) and
+   * requires an injected decoder implementing `decodeDepth`. See
+   * {@link PortraitOptions} for the f-stop semantics and the baked-blur caveat.
+   */
+  portrait?: PortraitOptions;
 
   /**
    * Custom decoder to inject; a default `LibheifDecoder` is used otherwise.

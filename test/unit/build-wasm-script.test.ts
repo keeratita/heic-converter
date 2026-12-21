@@ -33,6 +33,16 @@ describe('build-wasm.sh failure semantics', () => {
     expect(script).toContain('Build complete!');
   });
 
+  it('exports the raw depth-decode ABI alongside the primary decode surface', () => {
+    // The depth channel uses its own fixed-layout DepthResult so the primary
+    // DecodeResult contract stays byte-compatible; both the entry point and
+    // its release must stay in EXPORTED_FUNCTIONS or the generated glue drops
+    // them and wrapper.ts initialize() fails closed.
+    expect(script).toContain(
+      '-s EXPORTED_FUNCTIONS=_malloc,_free,_heic_decode,_heic_decode_depth,_heic_image_count,_heic_decode_at,_heic_result_free,_heic_depth_result_free'
+    );
+  });
+
   it('compiles both archives with -Oz and -DNDEBUG', () => {
     // Dropping -DNDEBUG is a silent 5,877 B gz (2.4%) payload regression, and
     // the 300 KB WASM ceilings are deliberately too loose to notice; -Oz loss

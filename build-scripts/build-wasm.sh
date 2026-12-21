@@ -203,8 +203,9 @@ echo 'Compiling WebAssembly wrapper...'
 # libheif.
 # EXPORTED_FUNCTIONS/EXPORTED_RUNTIME_METHODS: the pointer protocol in
 # src/wasm/wrapper.ts (_malloc upload, _heic_decode, _heic_image_count +
-# _heic_decode_at for the multi-image surface, DecodeResult header read,
-# _heic_result_free release).
+# _heic_decode_at for the multi-image surface, _heic_decode_depth for the
+# depth auxiliary channel, DecodeResult/DepthResult header reads, and the
+# matching free exports).
 # em++, not emcc: emscripten >=4 links no C++ runtime under the C driver
 # (undefined operator new/delete, __resumeException).
 em++ ${WRAPPER_SRC} \\
@@ -220,7 +221,7 @@ em++ ${WRAPPER_SRC} \\
     -s MODULARIZE=1 \\
     -s ENVIRONMENT=\"web,worker,node\" \\
     -s EXPORT_NAME=\"createHeicDecoderModule\" \\
-    -s EXPORTED_FUNCTIONS=_malloc,_free,_heic_decode,_heic_image_count,_heic_decode_at,_heic_result_free \\
+    -s EXPORTED_FUNCTIONS=_malloc,_free,_heic_decode,_heic_decode_depth,_heic_image_count,_heic_decode_at,_heic_result_free,_heic_depth_result_free \\
     -s EXPORTED_RUNTIME_METHODS=HEAPU8 \\
     -s MALLOC=emmalloc \\
     -s FILESYSTEM=0 \\

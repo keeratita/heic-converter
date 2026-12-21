@@ -1,0 +1,372 @@
+/**
+ * Lazy browser portrait renderer: adds depth-driven background blur to a
+ * decoded primary image according to a simulated aperture.
+ *
+ * Pure JS over owned pixel buffers (no DOM/Canvas dependency) so it is
+ * deterministic and unit-testable. The caller has already decoded the primary
+ * and depth map; `convertHeic` validates options and lazy-loads this module
+ * only when `portrait` is set.
+ *
+ * Honest semantics: iPhone Portrait HEICs store a primary with the default
+ * portrait blur already baked in, so this renderer only ADDS blur relative to
+ * the stored raster. `aperture >= 16` returns the input unchanged. It is a
+ * layered (pyramid) approximation, not Apple's proprietary renderer.
+ */
+import { HeicConverterError } from '../errors';
+import { Messages } from '../messages/core';
+import { PORTRAIT_MIN_APERTURE, PORTRAIT_MAX_APERTURE } from '../validate';
+import type { DecodedDepth } from '../types';
+
+export interface PortraitImage {
+  data: Uint8ClampedArray;
+  width: number;
+  height: number;
+}
+
+export interface PortraitBlurOptions {
+  aperture: number;
+  /** Optional normalized disparity focus plane in [0, 1] (tests/future use). */
+  focus?: number;
+}
+
+interface SmallLevel {
+  data: Uint8ClampedArray;
+  width: number;
+  height: number;
+  factor: number;
+}
+
+const MAX_BLUR_RADIUS_FRACTION = 0.006;
+const MAX_BLUR_LEVELS = 4; // level 0 = source, 1..3 = blurred pyramids
+
+function clamp01(value: number): number {
+  return value < 0 ? 0 : value > 1 ? 1 : value;
+}
+
+// Premultiplied-alpha box downsample by an integer block factor. Averaging in
+// premultiplied space keeps transparent pixels from bleeding color into edges.
+function downsamplePremultiplied(src: PortraitImage, factor: number): SmallLevel {
+  const dstW = Math.ceil(src.width / factor);
+  const dstH = Math.ceil(src.height / factor);
+  const out = new Uint8ClampedArray(dstW * dstH * 4);
+  const srcData = src.data;
+  for (let dy = 0; dy < dstH; dy++) {
+    const y0 = dy * factor;
+    const y1 = Math.min(src.height, y0 + factor);
+    for (let dx = 0; dx < dstW; dx++) {
+      const x0 = dx * factor;
+      const x1 = Math.min(src.width, x0 + factor);
+      let sr = 0;
+      let sg = 0;
+      let sb = 0;
+      let sa = 0;
+      let count = 0;
+      for (let y = y0; y < y1; y++) {
+        let o = (y * src.width + x0) * 4;
+        for (let x = x0; x < x1; x++) {
+          const a = srcData[o + 3] / 255;
+          sr += srcData[o] * a;
+          sg += srcData[o + 1] * a;
+          sb += srcData[o + 2] * a;
+          sa += a;
+          o += 4;
+          count++;
+        }
+      }
+      const outOff = (dy * dstW + dx) * 4;
+      out[outOff] = sr / count;
+      out[outOff + 1] = sg / count;
+      out[outOff + 2] = sb / count;
+      out[outOff + 3] = (sa / count) * 255;
+    }
+  }
+  return { data: out, width: dstW, height: dstH, factor };
+}
+
+// One clamped-edge box pass over premultiplied RGBA bytes, horizontally or
+// vertically. Sliding sums keep each pass O(pixels) regardless of radius.
+function boxPass(
+  src: Uint8ClampedArray,
+  width: number,
+  height: number,
+  radius: number,
+  horizontal: boolean
+): Uint8ClampedArray {
+  const out = new Uint8ClampedArray(src.length);
+  const window = radius * 2 + 1;
+  if (horizontal) {
+    for (let y = 0; y < height; y++) {
+      const row = y * width * 4;
+      for (let c = 0; c < 4; c++) {
+        let sum = 0;
+        for (let i = -radius; i <= radius; i++) {
+          const x = i < 0 ? 0 : i >= width ? width - 1 : i;
+          sum += src[row + x * 4 + c];
+        }
+        for (let x = 0; x < width; x++) {
+          out[row + x * 4 + c] = sum / window;
+          const dropX = x - radius < 0 ? 0 : x - radius;
+          const addX = x + radius + 1 >= width ? width - 1 : x + radius + 1;
+          sum += src[row + addX * 4 + c] - src[row + dropX * 4 + c];
+        }
+      }
+    }
+  } else {
+    const stride = width * 4;
+    for (let x = 0; x < width; x++) {
+      for (let c = 0; c < 4; c++) {
+        let sum = 0;
+        for (let i = -radius; i <= radius; i++) {
+          const y = i < 0 ? 0 : i >= height ? height - 1 : i;
+          sum += src[y * stride + x * 4 + c];
+        }
+        for (let y = 0; y < height; y++) {
+          out[y * stride + x * 4 + c] = sum / window;
+          const dropY = y - radius < 0 ? 0 : y - radius;
+          const addY = y + radius + 1 >= height ? height - 1 : y + radius + 1;
+          sum += src[addY * stride + x * 4 + c] - src[dropY * stride + x * 4 + c];
+        }
+      }
+    }
+  }
+  return out;
+}
+
+function blurLevel(level: SmallLevel, radius: number): SmallLevel {
+  let data = level.data;
+  // Two box iterations approximate a Gaussian closely enough for bokeh at
+  // small radii without a weighted kernel per pixel.
+  for (let pass = 0; pass < 2; pass++) {
+    data = boxPass(data, level.width, level.height, radius, true);
+    data = boxPass(data, level.width, level.height, radius, false);
+  }
+  return { ...level, data };
+}
+
+function depthRange(depth: DecodedDepth): { min: number; max: number } {
+  const scale = depth.scale;
+  if (
+    scale?.intMinValue !== undefined &&
+    scale.intMaxValue !== undefined &&
+    scale.intMaxValue > scale.intMinValue
+  ) {
+    return { min: scale.intMinValue, max: scale.intMaxValue };
+  }
+  return { min: 0, max: depth.bitDepth === 8 ? 255 : 65535 };
+}
+
+function normalizedSample(sample: number, min: number, max: number): number {
+  return clamp01((sample - min) / (max - min));
+}
+
+function defaultFocus(depth: DecodedDepth, min: number, max: number): number {
+  const hist = new Uint32Array(256);
+  const data = depth.data;
+  for (let i = 0; i < data.length; i++) {
+    const norm = normalizedSample(data[i], min, max);
+    const bin = Math.min(255, Math.floor(norm * 256));
+    hist[bin]++;
+  }
+  // The subject (in-focus plane) is assumed to be near the high-disparity
+  // end of the map; 90th percentile avoids letting a few nearest-pixel
+  // outliers drag the focus plane.
+  const target = data.length * 0.9;
+  let cum = 0;
+  let bin = 255;
+  for (let i = 0; i < 256; i++) {
+    cum += hist[i];
+    if (cum >= target) {
+      bin = i;
+      break;
+    }
+  }
+  return Math.min(1, (bin + 0.5) / 256);
+}
+
+// Bilinear depth lookup mapped from image pixel centers to depth pixel
+// coordinates; the map is low resolution, so bilinear upsampling avoids
+// stair-step blur bands.
+function sampleDepth(
+  depth: DecodedDepth,
+  min: number,
+  max: number,
+  imageW: number,
+  imageH: number,
+  x: number,
+  y: number
+): number {
+  const dw = depth.width;
+  const dh = depth.height;
+  const dx = ((x + 0.5) / imageW) * dw - 0.5;
+  const dy = ((y + 0.5) / imageH) * dh - 0.5;
+  const x0 = Math.max(0, Math.min(dw - 1, Math.floor(dx)));
+  const y0 = Math.max(0, Math.min(dh - 1, Math.floor(dy)));
+  const x1 = Math.min(dw - 1, x0 + 1);
+  const y1 = Math.min(dh - 1, y0 + 1);
+  const fx = clamp01(dx - Math.floor(dx));
+  const fy = clamp01(dy - Math.floor(dy));
+  const data = depth.data;
+  const v00 = normalizedSample(data[y0 * dw + x0], min, max);
+  const v10 = normalizedSample(data[y0 * dw + x1], min, max);
+  const v01 = normalizedSample(data[y1 * dw + x0], min, max);
+  const v11 = normalizedSample(data[y1 * dw + x1], min, max);
+  const top = v00 + (v10 - v00) * fx;
+  const bottom = v01 + (v11 - v01) * fx;
+  return top + (bottom - top) * fy;
+}
+
+// Bilinear sample of a blurred pyramidal level into a premultiplied scratch
+// buffer (`out[0..3]`).
+function sampleLevel(
+  level: SmallLevel,
+  x: number,
+  y: number,
+  out: Float32Array
+): void {
+  const dx = ((x + 0.5) / level.factor) - 0.5;
+  const dy = ((y + 0.5) / level.factor) - 0.5;
+  const x0 = Math.max(0, Math.min(level.width - 1, Math.floor(dx)));
+  const y0 = Math.max(0, Math.min(level.height - 1, Math.floor(dy)));
+  const x1 = Math.min(level.width - 1, x0 + 1);
+  const y1 = Math.min(level.height - 1, y0 + 1);
+  const fx = clamp01(dx - Math.floor(dx));
+  const fy = clamp01(dy - Math.floor(dy));
+  const d = level.data;
+  const o00 = (y0 * level.width + x0) * 4;
+  const o10 = (y0 * level.width + x1) * 4;
+  const o01 = (y1 * level.width + x0) * 4;
+  const o11 = (y1 * level.width + x1) * 4;
+  for (let c = 0; c < 4; c++) {
+    const top = d[o00 + c] + (d[o10 + c] - d[o00 + c]) * fx;
+    const bottom = d[o01 + c] + (d[o11 + c] - d[o01 + c]) * fx;
+    out[c] = top + (bottom - top) * fy;
+  }
+}
+
+/**
+ * Applies additive depth-driven background blur to an RGBA raster.
+ *
+ * `depth` is expected in the same stored-pixel orientation as `image`
+ * (container `irot`/`imir` transforms are already applied to the decoded
+ * primary; EXIF-only orientation and crop/resize are applied later by
+ * `renderAndEncode`, so this runs in stored pixels).
+ */
+export function applyPortraitBlur(
+  image: PortraitImage,
+  depth: DecodedDepth,
+  options: PortraitBlurOptions
+): Uint8ClampedArray {
+  const { width, height } = image;
+  if (
+    !Number.isInteger(width) ||
+    !Number.isInteger(height) ||
+    width <= 0 ||
+    height <= 0
+  ) {
+    throw new HeicConverterError('render_encode_failed', Messages.InvalidDimensions(width, height));
+  }
+  const expectedLength = width * height * 4;
+  if (image.data.length !== expectedLength) {
+    throw new HeicConverterError(
+      'render_encode_failed',
+      Messages.DataLengthMismatch(expectedLength, width, height, image.data.length)
+    );
+  }
+  const depthLength = depth.width * depth.height;
+  if (
+    !Number.isInteger(depth.width) ||
+    !Number.isInteger(depth.height) ||
+    depth.width <= 0 ||
+    depth.height <= 0 ||
+    depth.data.length !== depthLength
+  ) {
+    throw new HeicConverterError('render_encode_failed', Messages.PortraitDepthInvalid);
+  }
+  const aperture = options.aperture;
+  if (
+    typeof aperture !== 'number' ||
+    !Number.isFinite(aperture) ||
+    aperture < PORTRAIT_MIN_APERTURE ||
+    aperture > PORTRAIT_MAX_APERTURE
+  ) {
+    throw new HeicConverterError('invalid_input', Messages.PortraitInvalid(aperture));
+  }
+
+  // CoC strength grows monotonically as aperture widens; f/16 is the no-op
+  // endpoint (the stored image already contains whatever blur Apple baked in).
+  const strength = clamp01(
+    (1 / aperture - 1 / PORTRAIT_MAX_APERTURE) /
+      (1 / PORTRAIT_MIN_APERTURE - 1 / PORTRAIT_MAX_APERTURE)
+  );
+  if (strength <= 0) {
+    return new Uint8ClampedArray(image.data);
+  }
+
+  const maxRadius = Math.max(2, Math.min(width, height) * MAX_BLUR_RADIUS_FRACTION);
+  const step = maxRadius / (MAX_BLUR_LEVELS - 1);
+  const { min, max } = depthRange(depth);
+  const focus =
+    options.focus !== undefined ? clamp01(options.focus) : defaultFocus(depth, min, max);
+
+  // Build blurred pyramid levels for fixed CoC radii step, 2*step, 3*step.
+  const levels: SmallLevel[] = [];
+  for (let k = 1; k < MAX_BLUR_LEVELS; k++) {
+    const factor = 1 << k;
+    const radius = Math.max(1, Math.round((step * k) / factor));
+    levels.push(blurLevel(downsamplePremultiplied(image, factor), radius));
+  }
+
+  const out = new Uint8ClampedArray(expectedLength);
+  const src = image.data;
+  const p0 = new Float32Array(4);
+  const p1 = new Float32Array(4);
+  const maxAfter = MAX_BLUR_LEVELS - 1;
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const o = (y * width + x) * 4;
+      const disparity = sampleDepth(depth, min, max, width, height, x, y);
+      const radius = strength * Math.abs(disparity - focus) * maxRadius;
+      if (radius <= 0) {
+        out[o] = src[o];
+        out[o + 1] = src[o + 1];
+        out[o + 2] = src[o + 2];
+        out[o + 3] = src[o + 3];
+        continue;
+      }
+      // Levels array holds blurred pyramids for k=1..maxAfter; source (k=0)
+      // is read directly. Clamp to the last segment so a full-radius pixel
+      // blends to t=1 at the deepest pyramid level.
+      const pos = radius / step;
+      const k = Math.min(maxAfter - 1, Math.floor(pos));
+      const t = Math.min(1, pos - k);
+      if (k === 0) {
+        const a = src[o + 3];
+        const an = a / 255;
+        p0[0] = src[o] * an;
+        p0[1] = src[o + 1] * an;
+        p0[2] = src[o + 2] * an;
+        p0[3] = a;
+      } else {
+        sampleLevel(levels[k - 1], x, y, p0);
+      }
+      sampleLevel(levels[k], x, y, p1);
+      const pr = p0[0] + (p1[0] - p0[0]) * t;
+      const pg = p0[1] + (p1[1] - p0[1]) * t;
+      const pb = p0[2] + (p1[2] - p0[2]) * t;
+      const pa = p0[3] + (p1[3] - p0[3]) * t;
+      if (pa <= 0.5) {
+        out[o] = 0;
+        out[o + 1] = 0;
+        out[o + 2] = 0;
+        out[o + 3] = 0;
+      } else {
+        const scale = 255 / pa;
+        out[o] = Math.round(pr * scale);
+        out[o + 1] = Math.round(pg * scale);
+        out[o + 2] = Math.round(pb * scale);
+        out[o + 3] = Math.round(pa);
+      }
+    }
+  }
+  return out;
+}

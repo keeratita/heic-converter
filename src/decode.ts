@@ -4,7 +4,14 @@ import { HeicConverterError } from './errors';
 import { resolveInputBytes } from './input';
 import { progressGateFor } from './progress';
 import { throwIfAborted, validateDecodeOptions } from './validate';
-import type { DecodeAllOptions, DecodeOptions, DecodedImage, HeicInput, IHeicDecoder } from './types';
+import type {
+  DecodeAllOptions,
+  DecodeOptions,
+  DecodedDepth,
+  DecodedImage,
+  HeicInput,
+  IHeicDecoder,
+} from './types';
 
 /**
  * The shared initialize wrap for the raw-decode entry points (and
@@ -94,6 +101,58 @@ export async function decodeHeic(
     // releasing the withheld 100%.
     progress?.complete();
     return decoded;
+  } finally {
+    if (!injected) {
+      try {
+        decoder.free();
+      } catch {
+        // Best-effort cleanup; there is nothing actionable if free() fails.
+      }
+    }
+  }
+}
+
+/**
+ * Decodes the primary image's depth auxiliary image to raw samples, or
+ * returns `null` when the container has no depth channel.
+ *
+ * Mirrors {@link decodeHeic}'s validation/abort/progress/decoder-lifecycle
+ * contract. `data` holds stored samples (8-bit `Uint8Array` or 16-bit
+ * `Uint16Array`); `scale` / `representation` / `dMin` / `dMax` describe the
+ * value mapping and `simulatedAperture` is present when the depth item's XMP
+ * records it. An injected decoder must implement the optional `decodeDepth`
+ * method (`LibheifDecoder` does); one without it rejects with `invalid_input`.
+ *
+ * @param input HEIC image as a Blob (incl. File), ArrayBuffer, or ArrayBufferView.
+ * @param options Decode options (signal, progress, optional injected decoder).
+ * @returns The decoded depth map, or `null` when the file carries none.
+ */
+export async function decodeHeicDepth(
+  input: HeicInput,
+  options?: DecodeOptions
+): Promise<DecodedDepth | null> {
+  validateDecodeOptions(options);
+  const signal = options?.signal;
+  throwIfAborted(signal);
+
+  const buffer = await resolveInputBytes(input);
+  throwIfAborted(signal);
+
+  const injected = options?.decoder;
+  const decoder: IHeicDecoder = injected ?? new LibheifDecoder();
+  const progress = progressGateFor(options?.onProgress);
+  const decodeDepth = decoder.decodeDepth;
+  if (!decodeDepth) {
+    throw new HeicConverterError('invalid_input', Messages.DepthDecoderUnsupported);
+  }
+
+  try {
+    await initializeDecoder(decoder);
+    throwIfAborted(signal);
+    const depth = await decodeDepth.call(decoder, buffer, progress ? progress.report : undefined);
+    throwIfAborted(signal);
+    progress?.complete();
+    return depth;
   } finally {
     if (!injected) {
       try {

@@ -14,7 +14,7 @@
  * eager wrapper). Boxes are walked iteratively — no recursion, so no
  * depth-bomb surface — and every read is clamped to the buffer.
  */
-import type { HeicExifSummary, HeicInfo } from './inspect';
+import type { HeicDepthSummary, HeicExifSummary, HeicInfo } from './inspect';
 
 // `iinf` content formats counted as images for {@link HeicInfo.imageCount}.
 // Metadata items (`Exif`, `mime`, `url`, `tmap`) are not images and never
@@ -32,10 +32,33 @@ interface BoxRef {
 
 /** One entry per `ipco` child, in declaration order; ipma property numbers are 1-based. */
 interface Property {
-  kind: 'ispe' | 'other';
+  kind: 'ispe' | 'auxC' | 'pixi' | 'other';
   width: number;
   height: number;
+  auxType?: string;
+  bitDepth?: number;
 }
+
+interface ItemExtent {
+  offset: number;
+  length: number;
+}
+
+interface ItemLocation {
+  baseOffset: number;
+  extents: ItemExtent[];
+}
+
+// Auxiliary image types libheif recognizes as a depth channel (HEIF HEVC
+// auxiliary depth + MIAF auxiliary depth). Apple's Portrait disparity item
+// uses the HEVC URI; mattes/gain maps use other URIs and stay ignored.
+const DEPTH_AUX_TYPES = new Set([
+  'urn:mpeg:hevc:2015:auxid:2',
+  'urn:mpeg:mpegB:cicp:systems:auxiliary:depth',
+]);
+const MAX_DEPTH_XMP_BYTES = 64 * 1024;
+const MAX_ILOC_ITEMS = 4096;
+const MAX_ILOC_EXTENTS = 64;
 
 function u16(b: Uint8Array, o: number): number {
   return (b[o] << 8) | b[o + 1];
@@ -116,6 +139,7 @@ export function peekContainer(b: Uint8Array, brand: string): HeicInfo | null {
   const assoc = new Map<number, Set<number>>();
   const excluded = new Set<number>();
   const irefEntries: Array<{ type: string; from: number; tos: number[] }> = [];
+  const locations = new Map<number, ItemLocation>();
 
   eachBox(b, 0, b.length, (box) => {
     if (box.type === 'meta') {
@@ -187,6 +211,28 @@ export function peekContainer(b: Uint8Array, brand: string): HeicInfo | null {
                 });
                 return true;
               }
+              if (prop.type === 'auxC') {
+                // FullBox: version+flags, then a NUL-terminated aux type URI
+                // (subtypes follow, unused here). Bound the URI length.
+                if (prop.content + 4 > prop.end) return false;
+                let o = prop.content + 4;
+                const start = o;
+                while (o < prop.end && b[o] !== 0 && o - start < 256) o++;
+                if (o >= prop.end) return false;
+                let auxType = '';
+                for (let i = start; i < o; i++) auxType += String.fromCharCode(b[i]);
+                props.push({ kind: 'auxC', width: 0, height: 0, auxType });
+                return true;
+              }
+              if (prop.type === 'pixi') {
+                // FullBox: version+flags, num_channels u8, then one bits-per-
+                // channel byte each. Keep the first channel's bit depth.
+                if (prop.content + 5 > prop.end) return false;
+                const channels = b[prop.content + 4];
+                if (channels === 0 || prop.content + 5 + channels > prop.end) return false;
+                props.push({ kind: 'pixi', width: 0, height: 0, bitDepth: b[prop.content + 5] });
+                return true;
+              }
               props.push({ kind: 'other', width: 0, height: 0 });
               return true;
             });
@@ -241,6 +287,16 @@ export function peekContainer(b: Uint8Array, brand: string): HeicInfo | null {
           }
           irefEntries.push({ type: entryType, from, tos });
           o += entrySize;
+        }
+        return true;
+      }
+      case 'iloc': {
+        // Item locations are only needed to read the depth item's XMP. Parse
+        // defensively: a malformed iloc must not take down the whole peek —
+        // it simply leaves the depth summary without XMP fields.
+        const parsed = parseIloc(b, box);
+        if (parsed !== null) {
+          for (const [id, loc] of parsed) locations.set(id, loc);
         }
         return true;
       }
@@ -301,6 +357,8 @@ export function peekContainer(b: Uint8Array, brand: string): HeicInfo | null {
     if (IMAGE_ITEM_FORMATS.has(formats[i]) && !excluded.has(order[i])) imageCount++;
   }
 
+  const depthSummary = readDepthSummary(b, primaryId, irefEntries, items, props, assoc, locations);
+
   // One pass over the container collects the transform verdict (the same
   // whole-file fourcc scan the C++ wrapper runs, so peek and decode agree by
   // construction), the EXIF orientation candidate, and the metadata summary
@@ -350,8 +408,202 @@ export function peekContainer(b: Uint8Array, brand: string): HeicInfo | null {
     hasTransform,
     imageCount,
     hasGainMap: state.hasGainMap,
+    hasDepth: depthSummary !== null,
+    ...(depthSummary !== null ? { depth: depthSummary } : {}),
     brand,
   };
+}
+
+// Reads a big-endian unsigned integer of 0/4/8 bytes from iloc. Returns null
+// for unsupported widths or out-of-range/high-word-nonzero 8-byte values (a
+// peek cannot address beyond 4 GiB anyway).
+function readIlocUint(b: Uint8Array, at: number, size: number, end: number): number | null {
+  if (size === 0) return 0;
+  if (size === 4) {
+    if (at + 4 > end) return null;
+    return u32(b, at);
+  }
+  if (size === 8) {
+    if (at + 8 > end) return null;
+    if (u32(b, at) !== 0) return null;
+    return u32(b, at + 4);
+  }
+  return null;
+}
+
+function parseIloc(b: Uint8Array, box: BoxRef): Map<number, ItemLocation> | null {
+  if (box.content + 8 > box.end) return null;
+  const version = b[box.content];
+  if (version > 2) return null;
+  const sizes = u16(b, box.content + 4);
+  const offsetSize = (sizes >> 12) & 0xf;
+  const lengthSize = (sizes >> 8) & 0xf;
+  const baseOffsetSize = (sizes >> 4) & 0xf;
+  const indexSize = version === 1 || version === 2 ? sizes & 0xf : 0;
+  let o = box.content + 6;
+  let itemCount: number;
+  if (version < 2) {
+    // Payload >= 8 was established above; the 2-byte count fits.
+    itemCount = u16(b, o);
+    o += 2;
+  } else {
+    if (o + 4 > box.end) return null;
+    itemCount = u32(b, o);
+    o += 4;
+  }
+  if (itemCount > MAX_ILOC_ITEMS) return null;
+  const out = new Map<number, ItemLocation>();
+  for (let i = 0; i < itemCount; i++) {
+    let id: number;
+    if (version < 2) {
+      if (o + 2 > box.end) return null;
+      id = u16(b, o);
+      o += 2;
+    } else {
+      if (o + 4 > box.end) return null;
+      id = u32(b, o);
+      o += 4;
+    }
+    let constructionMethod = 0;
+    if (version >= 1) {
+      if (o + 2 > box.end) return null;
+      constructionMethod = u16(b, o) & 0xf;
+      o += 2;
+    }
+    if (o + 2 > box.end) return null;
+    o += 2; // data_reference_index
+    const baseOffset = readIlocUint(b, o, baseOffsetSize, box.end);
+    if (baseOffset === null) return null;
+    o += baseOffsetSize;
+    if (o + 2 > box.end) return null;
+    const extentCount = u16(b, o);
+    o += 2;
+    if (extentCount > MAX_ILOC_EXTENTS) return null;
+    const extents: ItemExtent[] = [];
+    for (let e = 0; e < extentCount; e++) {
+      if (indexSize > 0) {
+        if (readIlocUint(b, o, indexSize, box.end) === null) return null;
+        o += indexSize;
+      }
+      const offset = readIlocUint(b, o, offsetSize, box.end);
+      if (offset === null) return null;
+      o += offsetSize;
+      const length = readIlocUint(b, o, lengthSize, box.end);
+      if (length === null) return null;
+      o += lengthSize;
+      extents.push({ offset, length });
+    }
+    // Only construction_method 0 (file offsets) is readable from the input
+    // buffer; idat/other methods are omitted fail-safe.
+    if (constructionMethod === 0) out.set(id, { baseOffset, extents });
+  }
+  return out;
+}
+
+function findProperty(
+  props: Property[],
+  assoc: Map<number, Set<number>>,
+  itemId: number,
+  kind: Property['kind']
+): Property | undefined {
+  const set = assoc.get(itemId);
+  if (!set) return undefined;
+  for (const n of set) {
+    const prop = props[n - 1];
+    if (prop?.kind === kind) return prop;
+  }
+  return undefined;
+}
+
+function readIlocItem(b: Uint8Array, loc: ItemLocation): Uint8Array | null {
+  let total = 0;
+  for (const extent of loc.extents) {
+    total += extent.length;
+    if (total > MAX_DEPTH_XMP_BYTES) return null;
+  }
+  const out = new Uint8Array(total);
+  let outOff = 0;
+  for (const extent of loc.extents) {
+    const start = loc.baseOffset + extent.offset;
+    const end = start + extent.length;
+    if (start > b.length || end > b.length) return null;
+    out.set(b.subarray(start, end), outOff);
+    outOff += extent.length;
+  }
+  return out;
+}
+
+function readDepthXmpTag(text: string, tag: string): string | undefined {
+  const open = `<${tag}>`;
+  const i = text.indexOf(open);
+  if (i < 0) return undefined;
+  const start = i + open.length;
+  const j = text.indexOf(`</${tag}>`, start);
+  if (j < 0 || j - start > 128) return undefined;
+  return text.slice(start, j).trim();
+}
+
+function readDepthNumber(text: string, tag: string): number | undefined {
+  const raw = readDepthXmpTag(text, tag);
+  if (raw === undefined || raw.length === 0) return undefined;
+  const value = Number(raw);
+  return Number.isFinite(value) ? value : undefined;
+}
+
+// Builds the depth summary from the structurally linked aux item: an `auxl`
+// reference from an item carrying a depth `auxC` type to the primary, its
+// `ispe`/`pixi` properties, and only the XMP item whose `cdsc` points at that
+// depth item (decoy XMP attached to the primary/other items is ignored).
+function readDepthSummary(
+  b: Uint8Array,
+  primaryId: number,
+  irefEntries: Array<{ type: string; from: number; tos: number[] }>,
+  items: Map<number, string>,
+  props: Property[],
+  assoc: Map<number, Set<number>>,
+  locations: Map<number, ItemLocation>
+): HeicDepthSummary | null {
+  let depthId: number | null = null;
+  for (const entry of irefEntries) {
+    if (entry.type !== 'auxl' || !entry.tos.includes(primaryId)) continue;
+    const aux = findProperty(props, assoc, entry.from, 'auxC');
+    if (aux?.auxType !== undefined && DEPTH_AUX_TYPES.has(aux.auxType)) {
+      depthId = entry.from;
+      break;
+    }
+  }
+  if (depthId === null) return null;
+  const dims = findProperty(props, assoc, depthId, 'ispe');
+  if (dims === undefined || dims.width === 0 || dims.height === 0) return null;
+  const summary: HeicDepthSummary = { width: dims.width, height: dims.height };
+  const pixi = findProperty(props, assoc, depthId, 'pixi');
+  if (pixi?.bitDepth !== undefined) summary.bitDepth = pixi.bitDepth;
+
+  let xmpItemId: number | null = null;
+  for (const entry of irefEntries) {
+    if (entry.type === 'cdsc' && entry.tos.includes(depthId) && items.get(entry.from) === 'mime') {
+      xmpItemId = entry.from;
+      break;
+    }
+  }
+  const loc = xmpItemId === null ? undefined : locations.get(xmpItemId);
+  if (loc !== undefined) {
+    const bytes = readIlocItem(b, loc);
+    if (bytes !== null && bytes.length > 0) {
+      const text = new TextDecoder().decode(bytes);
+      const floatMin = readDepthNumber(text, 'apdi:FloatMinValue');
+      if (floatMin !== undefined) summary.floatMinValue = floatMin;
+      const floatMax = readDepthNumber(text, 'apdi:FloatMaxValue');
+      if (floatMax !== undefined) summary.floatMaxValue = floatMax;
+      const accuracy = readDepthXmpTag(text, 'depthData:Accuracy');
+      if (accuracy !== undefined && accuracy.length > 0) summary.accuracy = accuracy;
+      const aperture = readDepthNumber(text, 'depthBlurEffect:SimulatedAperture');
+      if (aperture !== undefined && aperture >= 0.5 && aperture <= 64) {
+        summary.simulatedAperture = aperture;
+      }
+    }
+  }
+  return summary;
 }
 
 /**

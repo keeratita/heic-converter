@@ -157,13 +157,19 @@ describe('convertHeicInWorker', () => {
       to: 'png',
       quality: 0.5,
       maxWidth: 800,
+      portrait: { aperture: 2.8 },
     });
 
     const worker = MockWorker.instances[0];
     expect(worker.posted).toHaveLength(1);
     const posted = worker.posted[0] as { input: Uint8Array; options: Record<string, unknown> };
     expect(posted.input).toBe(input);
-    expect(posted.options).toEqual({ to: 'png', quality: 0.5, maxWidth: 800 });
+    expect(posted.options).toEqual({
+      to: 'png',
+      quality: 0.5,
+      maxWidth: 800,
+      portrait: { aperture: 2.8 },
+    });
 
     worker.emit('message', { data: { type: 'result', ok: true, blob: new Blob() } });
     await promise;
@@ -1445,6 +1451,8 @@ describe('worker entry-point validation (main thread)', () => {
     ['non-string background', { background: 42 }, 'invalid_input'],
     ['empty background', { background: '' }, 'invalid_input'],
     ['non-boolean nativeDecode', { nativeDecode: 'yes' }, 'invalid_input'],
+    ['malformed portrait', { portrait: { aperture: 0.5 } }, 'invalid_input'],
+    ['non-object portrait', { portrait: 'portrait' }, 'invalid_input'],
     ['non-positive scale', { scale: 0 }, 'invalid_resize'],
     ['fractional maxConcurrentWorkers', { maxConcurrentWorkers: 1.5 }, 'invalid_concurrency'],
     ['negative timeoutMs', { timeoutMs: -5 }, 'invalid_input'],

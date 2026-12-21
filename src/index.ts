@@ -6,6 +6,7 @@ import type {
   ConvertResult,
   DecodeAllOptions,
   DecodeOptions,
+  DecodedDepth,
   DecodedImage,
   HeicInput,
   IHeicDecoder,
@@ -25,7 +26,10 @@ export type {
   CropOptions,
   DecodeAllOptions,
   DecodeOptions,
+  DecodedDepth,
   DecodedImage,
+  DepthRepresentation,
+  DepthScale,
   ExifEditOptions,
   ExifEdits,
   HeicInput,
@@ -44,7 +48,7 @@ export type {
   WorkerResultMessage,
   WorkerProgressMessage,
 } from './worker';
-export type { HeicInfo, HeicExifSummary } from './inspect';
+export type { HeicDepthSummary, HeicInfo, HeicExifSummary } from './inspect';
 
 // These two runtime constants are inlined (rather than imported from
 // `src/types.ts`) so the eager graph does not pull a shared constants chunk;
@@ -181,6 +185,21 @@ export class LibheifDecoder implements IHeicDecoder {
       throw new HeicConverterError('decode_failed', DECODER_FREED);
     }
     return impl.decodeAll(data, onProgress, signal);
+  }
+
+  /**
+   * Decodes the primary image's depth auxiliary channel into owned samples,
+   * or `null` when the container has no depth channel.
+   */
+  async decodeDepth(
+    data: Uint8Array,
+    onProgress?: (percent: number) => void
+  ): Promise<DecodedDepth | null> {
+    const impl = await this.connect();
+    if (!impl) {
+      throw new HeicConverterError('decode_failed', DECODER_FREED);
+    }
+    return impl.decodeDepth(data, onProgress);
   }
 
   /**
@@ -542,6 +561,38 @@ export function decodeHeic(
   options?: DecodeOptions
 ): Promise<DecodedImage> {
   return loadDecode().then((m) => m.decodeHeic(input, options));
+}
+
+/**
+ * Decodes the primary image's depth auxiliary channel (iPhone Portrait
+ * disparity/depth maps) without decoding the primary pixels, or resolves
+ * `null` when the container has no depth channel.
+ *
+ * The returned `DecodedDepth` carries raw stored samples (8-bit
+ * `Uint8Array` or 16-bit `Uint16Array`, stride padding stripped), libheif's
+ * representation info when present (`representation`, `dMin`/`dMax`,
+ * `zNear`/`zFar`), and the parsed `apdi`/`depthData` XMP `scale` plus
+ * `simulatedAperture` when the depth item records one. Files without a depth
+ * auxiliary item (or non-HEIC input) reject with typed errors exactly like
+ * {@link decodeHeic}: `invalid_input`, `decoder_init_failed`, `decode_failed`,
+ * `aborted`, or `progress_callback_failed`.
+ *
+ * The depth map is independent of the primary render: this entry point is
+ * available in browsers and Node (WASM-only), while re-rendering a Portrait
+ * effect belongs to the browser-only `portrait` conversion option.
+ *
+ * @param input HEIC image as a Blob (incl. File), ArrayBuffer, or ArrayBufferView
+ *   (typed array or DataView).
+ * @param options Decode options: `signal`, `onProgress`, and an optional
+ *   injected decoder implementing `decodeDepth` (the bundled `LibheifDecoder`
+ *   implements it).
+ * @returns The depth map, or `null` when the file has no depth channel.
+ */
+export function decodeHeicDepth(
+  input: HeicInput,
+  options?: DecodeOptions
+): Promise<DecodedDepth | null> {
+  return loadDecode().then((m) => m.decodeHeicDepth(input, options));
 }
 
 /**

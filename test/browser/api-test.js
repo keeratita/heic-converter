@@ -3,9 +3,15 @@ import {
   convertMany,
   convertHeicInWorker,
   convertManyInWorker,
+  getHeicInfo,
+  decodeHeicDepth,
 } from '/dist/index.mjs';
 
 const results = {};
+const cspViolations = [];
+document.addEventListener('securitypolicyviolation', (event) => {
+  cspViolations.push(`${event.violatedDirective}: ${event.blockedURI}`);
+});
 
 async function fetchFixture(name) {
   const res = await fetch(`/test/fixtures/${name}`);
@@ -239,6 +245,149 @@ async function runPooledBatchTest() {
   results.pooledBatch = true;
 }
 
+async function loadPixels(blob) {
+  const url = URL.createObjectURL(blob);
+  try {
+    const img = new Image();
+    await new Promise((resolve, reject) => {
+      img.onload = resolve;
+      img.onerror = () => reject(new Error('image failed to load'));
+      img.src = url;
+    });
+    const canvas = document.createElement('canvas');
+    canvas.width = img.naturalWidth;
+    canvas.height = img.naturalHeight;
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(img, 0, 0);
+    return ctx.getImageData(0, 0, canvas.width, canvas.height);
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+function pixelDiff(a, b) {
+  if (a.width !== b.width || a.height !== b.height) {
+    throw new Error(`pixel dimensions differ: ${a.width}x${a.height} vs ${b.width}x${b.height}`);
+  }
+  let changed = 0;
+  let total = 0;
+  for (let i = 0; i < a.data.length; i += 4) {
+    let pixelChanged = false;
+    for (let c = 0; c < 4; c++) {
+      const d = Math.abs(a.data[i + c] - b.data[i + c]);
+      if (d !== 0) pixelChanged = true;
+      total += d;
+    }
+    if (pixelChanged) changed++;
+  }
+  return { changed, total };
+}
+
+async function runPortraitTest() {
+  const portraitBlob = await fetchFixture('portrait-depth.heic');
+  const exampleBlob = await fetchFixture('example.heic');
+
+  const info = await getHeicInfo(portraitBlob);
+  if (
+    !info ||
+    info.hasDepth !== true ||
+    info.depth?.width !== 64 ||
+    info.depth?.height !== 64 ||
+    info.depth?.bitDepth !== 8 ||
+    info.depth?.floatMinValue !== 0.348389 ||
+    info.depth?.floatMaxValue !== 0.655762 ||
+    info.depth?.simulatedAperture !== 2.8
+  ) {
+    throw new Error(`portrait peek malformed: ${JSON.stringify(info?.depth)}`);
+  }
+  const plainInfo = await getHeicInfo(exampleBlob);
+  if (plainInfo?.hasDepth !== false || plainInfo?.depth !== undefined) {
+    throw new Error(`non-depth peek should report hasDepth false: ${JSON.stringify(plainInfo)}`);
+  }
+
+  const depth = await decodeHeicDepth(portraitBlob);
+  if (
+    !depth ||
+    depth.width !== 64 ||
+    depth.height !== 64 ||
+    depth.bitDepth !== 8 ||
+    depth.data.length !== 64 * 64 ||
+    depth.representation !== 'uniform-disparity' ||
+    depth.simulatedAperture !== 2.8 ||
+    depth.scale?.storedFormat !== 'L008' ||
+    depth.scale?.nativeFormat !== 'hdis'
+  ) {
+    throw new Error(`raw depth decode malformed: ${JSON.stringify(depth)}`);
+  }
+  if ((await decodeHeicDepth(exampleBlob)) !== null) {
+    throw new Error('decodeHeicDepth should resolve null for a no-depth file');
+  }
+
+  // Default conversion unchanged: explicit libheif reference and the f/16
+  // endpoint must both match the default (native-first falls back on Chromium).
+  const reference = await loadPixels(
+    await convertHeic(portraitBlob, { to: 'png', nativeDecode: false })
+  );
+  const dflt = await loadPixels(await convertHeic(portraitBlob, { to: 'png' }));
+  if (reference.width !== 128 || reference.height !== 128) {
+    throw new Error(`portrait primary output ${reference.width}x${reference.height}, expected 128x128`);
+  }
+  const defaultDiff = pixelDiff(reference, dflt);
+  if (defaultDiff.total !== 0 || defaultDiff.changed !== 0) {
+    throw new Error(`default conversion changed: ${defaultDiff.changed} pixels differ`);
+  }
+  const at16 = await loadPixels(
+    await convertHeic(portraitBlob, { to: 'png', portrait: { aperture: 16 } })
+  );
+  const diff16 = pixelDiff(reference, at16);
+  if (diff16.total !== 0 || diff16.changed !== 0) {
+    throw new Error(`f/16 portrait must be the stored raster, but ${diff16.changed} pixels differ`);
+  }
+
+  const at2 = await loadPixels(
+    await convertHeic(portraitBlob, { to: 'png', portrait: { aperture: 2 } })
+  );
+  const at14 = await loadPixels(
+    await convertHeic(portraitBlob, { to: 'png', portrait: { aperture: 1.4 } })
+  );
+  const diff2 = pixelDiff(reference, at2);
+  const diff14 = pixelDiff(reference, at14);
+  if (diff2.total === 0 || diff2.changed === 0) {
+    throw new Error('portrait aperture 2 did not change the raster');
+  }
+  if (diff14.total < diff2.total) {
+    throw new Error(`stronger blur should not reduce difference: f/1.4 ${diff14.total} < f/2 ${diff2.total}`);
+  }
+
+  const noDepthError = await convertHeic(exampleBlob, {
+    to: 'png',
+    portrait: { aperture: 2 },
+  }).then(
+    () => null,
+    (error) => error
+  );
+  if (!noDepthError || noDepthError.code !== 'no_depth') {
+    throw new Error(`no-depth portrait should reject no_depth, got ${noDepthError && noDepthError.code}`);
+  }
+  const badOption = await convertHeic(portraitBlob, {
+    to: 'png',
+    portrait: { aperture: 0.5 },
+  }).then(
+    () => null,
+    (error) => error
+  );
+  if (!badOption || badOption.code !== 'invalid_input') {
+    throw new Error(`invalid aperture should reject invalid_input, got ${badOption && badOption.code}`);
+  }
+
+  results.portrait = {
+    defaultUnchanged: true,
+    changedAt2: diff2.changed,
+    totalDiffAt2: diff2.total,
+    totalDiffAt14: diff14.total,
+  };
+}
+
 Promise.all([
   runResizeTest(),
   runBatchTest(),
@@ -255,7 +404,11 @@ Promise.all([
   // Last: `runWorkerReuseTest` patches `window.Worker`, so no other
   // conversion may be in flight while it counts boots.
   .then(() => runWorkerReuseTest())
+  // Last: exercises the lazy `portrait-*` chunk and must run sequentially so
+  // the harness can attribute the chunk request to this leg.
+  .then(() => runPortraitTest())
   .then(() => {
+    results.cspViolations = cspViolations;
     document.getElementById('results').textContent = JSON.stringify(results);
   })
   .catch((error) => {

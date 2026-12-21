@@ -1,6 +1,6 @@
 import { expect, vi } from 'vitest';
 import { HeicConverterError } from '../../../src/errors';
-import type { DecodedImage } from '../../../src/types';
+import type { DecodedDepth, DecodedImage } from '../../../src/types';
 import type { renderAndEncode } from '../../../src/render/canvas';
 
 /**
@@ -30,9 +30,15 @@ export type DecodeAllImpl = (
   signal?: AbortSignal
 ) => Promise<DecodedImage[]>;
 
+export type DecodeDepthImpl = (
+  data: Uint8Array,
+  onProgress?: (percent: number) => void
+) => Promise<DecodedDepth | null>;
+
 export interface MockDecoderInstance {
   initialize: ReturnType<typeof vi.fn>;
   decode: ReturnType<typeof vi.fn>;
+  decodeDepth: ReturnType<typeof vi.fn>;
   decodeAll: ReturnType<typeof vi.fn>;
   free: ReturnType<typeof vi.fn>;
 }
@@ -45,6 +51,7 @@ interface ConvertMockState {
   defaultDecodedImage: DecodedImage;
   decoderInstances: MockDecoderInstance[];
   decodeImpl: DecodeImpl | null;
+  decodeDepthImpl: DecodeDepthImpl | null;
   decodeAllImpl: DecodeAllImpl | null;
   initializeShouldThrow: boolean;
   initializeThrowValue: unknown;
@@ -68,6 +75,7 @@ export const mockState: ConvertMockState = {
   },
   decoderInstances: [],
   decodeImpl: null,
+  decodeDepthImpl: null,
   decodeAllImpl: null,
   initializeShouldThrow: false,
   initializeThrowValue: null,
@@ -93,6 +101,17 @@ export class MockLibheifDecoder {
       data: new Uint8ClampedArray(mockState.defaultDecodedImage.data),
     } satisfies DecodedImage;
   });
+  // The multi-image surface: default resolves two copies of the default
+  // image; suites override via `mockState.decodeAllImpl` (abort/failure/
+  // progress scenarios).
+  decodeDepth = vi.fn(
+    async (data: Uint8Array, onProgress?: (percent: number) => void) => {
+      if (mockState.decodeDepthImpl) {
+        return mockState.decodeDepthImpl(data, onProgress);
+      }
+      return null;
+    }
+  );
   // The multi-image surface: default resolves two copies of the default
   // image; suites override via `mockState.decodeAllImpl` (abort/failure/
   // progress scenarios).
@@ -190,6 +209,7 @@ export function resetConvertMocks(overrides?: {
   // Typed as the real signature so a mock that drifts from it fails here.
   renderAndEncode?: (...args: Parameters<typeof renderAndEncode>) => Promise<Blob>;
   decodeImpl?: DecodeImpl;
+  decodeDepthImpl?: DecodeDepthImpl;
   decodeAllImpl?: DecodeAllImpl;
   decodedImage?: DecodedImage;
 }): void {
@@ -200,6 +220,7 @@ export function resetConvertMocks(overrides?: {
   mockState.assertBackgroundColorMock.mockReset();
   mockState.decoderInstances.length = 0;
   mockState.decodeImpl = overrides?.decodeImpl ?? null;
+  mockState.decodeDepthImpl = overrides?.decodeDepthImpl ?? null;
   mockState.decodeAllImpl = overrides?.decodeAllImpl ?? null;
   mockState.initializeShouldThrow = false;
   mockState.initializeThrowValue = null;

@@ -28,6 +28,7 @@ import type {
   ConvertManyOptions,
   ConvertOptions,
   ConvertResult,
+  DecodedDepth,
   DecodedImage,
   HeicInput,
   IHeicDecoder,
@@ -305,6 +306,22 @@ export async function convertHeic<S extends OutputShape = 'blob'>(
       decoded = await initAndDecode(decoder);
     }
 
+    // Portrait needs the depth auxiliary channel from the same decoder before
+    // it is released; the depth plane is an owned copy that survives free().
+    // Decoded without progress events so the primary's withheld 100% gate
+    // stays monotonic.
+    let decodedDepth: DecodedDepth | null = null;
+    if (options?.portrait !== undefined) {
+      // validateConvertOptions already rejected an injected decoder without
+      // decodeDepth; the bundled LibheifDecoder always implements it.
+      const decodeDepth = decoder.decodeDepth!;
+      decodedDepth = await decodeDepth.call(decoder, buffer);
+      throwIfAborted(signal);
+      if (decodedDepth === null) {
+        throw new HeicConverterError('no_depth', Messages.NoDepthMap);
+      }
+    }
+
     // Pixel data is heap-independent (see LibheifDecoder), so freeing the
     // decoder here is safe.
     freeDecoder();
@@ -348,6 +365,46 @@ export async function convertHeic<S extends OutputShape = 'blob'>(
           // caller who asked to keep their metadata.
           notifyExifStripWithheld();
         }
+      }
+    }
+    throwIfAborted(signal);
+
+    // 4c. Portrait depth-driven blur runs on stored pixels before orientation,
+    // crop, resize, and encode, so the depth map stays aligned with the primary
+    // and the existing transform stage handles display geometry. The renderer
+    // is a lazy chunk loaded only when the option is requested.
+    if (options?.portrait !== undefined && decodedDepth !== null) {
+      let portraitModule: typeof import('./render/portrait');
+      try {
+        portraitModule = await import('./render/portrait');
+      } catch (cause) {
+        throw new HeicConverterError(
+          'module_load_failed',
+          /* v8 ignore next 1 -- hosts reject dynamic imports with Errors; the String(cause) arm is unreproducible */
+          Messages.PortraitChunkLoadFailed(cause instanceof Error ? cause.message : String(cause)),
+          { cause }
+        );
+      }
+      throwIfAborted(signal);
+      try {
+        const blurred = portraitModule.applyPortraitBlur(
+          { data: decoded.data, width: decoded.width, height: decoded.height },
+          decodedDepth,
+          { aperture: options.portrait.aperture }
+        );
+        decoded = { ...decoded, data: blurred };
+      } catch (error) {
+        if (error instanceof HeicConverterError) {
+          throw error;
+        }
+        throw new HeicConverterError(
+          'render_encode_failed',
+          Messages.RenderEncodeFailed(
+            format,
+            error instanceof Error ? error.message : String(error)
+          ),
+          { cause: error }
+        );
       }
     }
     throwIfAborted(signal);

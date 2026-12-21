@@ -20,7 +20,9 @@ import type { ConvertOptions, IHeicDecoder } from './types';
  * path.
  */
 export function nativeDecodeEligible(
-  options: Pick<ConvertOptions, 'nativeDecode' | 'preserveExif' | 'applyOrientation'> | undefined
+  options:
+    | Pick<ConvertOptions, 'nativeDecode' | 'preserveExif' | 'applyOrientation' | 'portrait'>
+    | undefined
 ): boolean {
   return (
     // Default-flip (N7): `undefined` behaves as `'auto'` — only an explicit
@@ -31,7 +33,10 @@ export function nativeDecodeEligible(
     // `false` value stays eligible — `!== false` would pin every default
     // conversion and defeat the native-first default.
     !options?.preserveExif &&
-    options?.applyOrientation !== false
+    options?.applyOrientation !== false &&
+    // Portrait rendering needs the depth auxiliary channel, which only the
+    // libheif path exposes; pin libheif whenever the option is requested.
+    options?.portrait === undefined
   );
 }
 
@@ -53,7 +58,10 @@ function nativeDecodeExplicitlySelected(
  */
 export function batchPoolEligible(
   options:
-    | Pick<ConvertOptions, 'decoder' | 'nativeDecode' | 'preserveExif' | 'applyOrientation'>
+    | Pick<
+        ConvertOptions,
+        'decoder' | 'nativeDecode' | 'preserveExif' | 'applyOrientation' | 'portrait'
+      >
     | undefined,
   reuseDecoders: boolean | undefined
 ): boolean {
@@ -98,7 +106,10 @@ export interface DecodeStrategy {
  * lazy chunk loads without a cached refusal; else a fresh `LibheifDecoder`.
  */
 export async function pickDecodeStrategy(
-  options?: Pick<ConvertOptions, 'decoder' | 'nativeDecode' | 'preserveExif' | 'applyOrientation'>
+  options?: Pick<
+    ConvertOptions,
+    'decoder' | 'nativeDecode' | 'preserveExif' | 'applyOrientation' | 'portrait'
+  >
 ): Promise<DecodeStrategy> {
   if (options?.decoder) {
     return { decoder: options.decoder, ownsDecoder: false, usingNative: false };

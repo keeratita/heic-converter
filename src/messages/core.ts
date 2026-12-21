@@ -144,6 +144,18 @@ export const Messages = {
     `${bytes} of ${budget} bytes (the container is adversarial or the collection is unusually large)`,
   DecodeFaulted: (bytes: number): string =>
     `Decoder faulted on a ${bytes}-byte image (out of memory, or a corrupted WebAssembly instance); retry — a faulted pooled decoder is discarded, not reused`,
+  DepthDecoderUnsupported:
+    'The provided decoder does not support depth decoding (decodeDepth is not implemented); use LibheifDecoder',
+  PortraitInvalid: (value: unknown): string =>
+    `portrait.aperture must be a finite number between 1.4 and 16, got: ${value}`,
+  PortraitRequiresDepthDecoder:
+    'portrait requires a decoder implementing decodeDepth (use LibheifDecoder); custom decoders without depth support cannot render Portrait effects',
+  NoDepthMap:
+    'portrait option requires a HEIC with a depth map, but the input has no depth channel',
+  PortraitDepthInvalid:
+    'portrait rendering requires a valid depth plane whose dimensions and data length match its stored samples',
+  PortraitChunkLoadFailed: (message: string): string =>
+    `Failed to load the Portrait renderer chunk (dist/portrait-*.mjs): ${message}`,
   ProgressCallbackThrew: (message: string): string =>
     `onProgress callback threw during decode: ${message}`,
 } as const;
