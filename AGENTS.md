@@ -25,10 +25,10 @@ Key design constraints:
 | `npm run check:scripts` | Enforce the dev-tree install-script allowlist in `build-scripts/install-scripts.json` — install hooks **and** reviewed npm aliases (`aliases`: alias → `name@exact-version`) — `-- --write` regenerates after review |
 | `npm run verify:provenance` | Post-publish check: SLSA provenance attestation, `gitHead`, registry-hosted tarball |
 | `npm test` / `test:watch` / `test:coverage` | Unit tests (Vitest, Node); coverage thresholds in `vitest.config.mjs` are 100% on all axes — unreachable guards carry `/* v8 ignore */` with a reason |
-| `npm run test:e2e` | Playwright browser E2E (CSP sandbox + GitHub Pages demo) — needs `npx playwright install chromium` once |
+| `npm run test:e2e` | Playwright browser E2E (GitHub Pages demo served under the strict CSP server + API/IIFE pages) — needs `npx playwright install chromium` once |
 | `npm run test:e2e:webkit` | WebKit native-decode E2E (`nativeDecode: 'auto'`: native success path on capable realms, fallback elsewhere; `-- --require-native` fails when the native path is not exercised) — needs `npx playwright install webkit` once |
 | `node test/browser/measure-n7.mjs` | One-shot native-first measurement gate (Chromium timing + Node chunk costs; prints PASS/FAIL per gate) — needs `npm run build` + `npx playwright install chromium` first |
-| `npm run sandbox` | Interactive CSP sandbox at `http://localhost:3000` (`test/browser/server.mjs`) |
+| `npm run sandbox` | Serve the GitHub Pages demo under the strict CSP at `http://localhost:3000` (`test/browser/server.mjs`; `/` and `/index.html` redirect to `/demo`) |
 | `npm run lint` | ESLint (also runs via `pre-commit`) |
 | `npm run typecheck` | `tsc --noEmit -p tsconfig.test.json` over `src/` **and** `test/` (`tsconfig.json` excludes `test/`) |
 | `npm run sonar` | SonarQube scanner |
@@ -89,11 +89,11 @@ build-scripts/
   release.mjs               # SemVer release automation
 test/
   unit/                     # Vitest unit tests (integration tests use the real WASM)
-  browser/                  # CSP sandbox + Playwright browser tests
+  browser/                  # CSP server + Playwright browser tests (demo at /demo/, API/IIFE/measure pages)
   fixtures/                 # Test HEIC images (incl. synthetic portrait-depth.heic + generator)
 docs/
   worker.js                 # Canonical worker script — README/API.md/JSDoc examples are pinned byte-equal to it (docs-sync.test.ts); served by the sandbox E2E and the Pages demo
-  index.html demo.js        # GitHub Pages demo (deployed by demo-pages.yml)
+  index.html demo.js        # GitHub Pages demo (deployed by demo-pages.yml; portrait depth controls via getHeicInfo + convertHeic, served locally at /demo/)
 ```
 
 ## Architecture & Key Facts

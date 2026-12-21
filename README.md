@@ -82,7 +82,7 @@ Try the browser demo here:
 
 https://keeratita.github.io/heic-converter/
 
-The demo is auto-deployed from the `main` branch by the GitHub Actions workflow in `.github/workflows/demo-pages.yml`.
+The demo is auto-deployed from the `main` branch by the GitHub Actions workflow in `.github/workflows/demo-pages.yml`. It detects a HEIC's depth auxiliary map via `getHeicInfo()` and exposes the optional portrait aperture blur controls (`portrait: { aperture }`), alongside format/quality/resize/worker options.
 
 ---
 
@@ -947,7 +947,7 @@ npm run typecheck   # tsc over src/ *and* test/ — tests are excluded from tsco
 
 ### Run Browser E2E Tests
 
-Real browser conversions against the CSP sandbox and the GitHub Pages demo (`docs/`). Build first — both servers serve `dist/`:
+Real browser conversions against the GitHub Pages demo (`docs/`), served locally under the strict CSP sandbox server. Build first — the server serves `dist/`:
 
 ```bash
 npm run build
@@ -964,15 +964,15 @@ npm run test:e2e:webkit          # add -- --require-native to fail when the nati
 
 CI runs the WebKit suite on a macOS runner with `--require-native`, so the native path is executed on every push to `main`, not just code-reviewed.
 
-### Run Interactive CSP Sandbox
+### Run Demo Locally (Strict CSP)
 
-To test the converter in a local browser running under a strict Content Security Policy, start the sandbox server:
+To test the converter (including the portrait depth controls) in a local browser running under a strict Content Security Policy, start the sandbox server:
 
 ```bash
 npm run sandbox
 ```
 
-Then navigate to: `http://localhost:3000`
+Then navigate to: `http://localhost:3000` — the root redirects to `/demo/`, serving the GitHub Pages demo under the strict CSP (`test/browser/server.mjs`).
 
 ### Release / Versioning
 

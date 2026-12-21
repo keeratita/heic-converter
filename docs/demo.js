@@ -1,4 +1,4 @@
-import { convertHeic, convertHeicInWorker } from './dist/index.mjs';
+import { convertHeic, convertHeicInWorker, getHeicInfo } from './dist/index.mjs';
 
 const dropzone = document.getElementById('dropzone');
 const fileInput = document.getElementById('fileInput');
@@ -11,6 +11,10 @@ const qualityEl = document.getElementById('quality');
 const qualityVal = document.getElementById('qualityVal');
 const maxWidthEl = document.getElementById('maxWidth');
 const workerEl = document.getElementById('worker');
+const portraitModeEl = document.getElementById('portraitMode');
+const portraitApertureEl = document.getElementById('portraitAperture');
+const portraitApertureVal = document.getElementById('portraitApertureVal');
+const portraitNoteEl = document.getElementById('portraitNote');
 const convertBtn = document.getElementById('convert');
 const cancelBtn = document.getElementById('cancel');
 const progressEl = document.getElementById('progress');
@@ -29,6 +33,9 @@ let objectUrl = null;
 // Monotonic run id: a new selection invalidates in-flight conversions, so
 // stale results never overwrite the current UI.
 let conversionId = 0;
+// Portrait controls are enabled only after the selected file is confirmed to
+// carry a depth auxiliary map (getHeicInfo is pure JS and needs no WASM boot).
+let portraitAvailable = false;
 
 function formatBytes(bytes) {
   if (bytes < 1024) return `${bytes} B`;
@@ -40,6 +47,41 @@ function formatBytes(bytes) {
 function setStatus(message, type = '') {
   statusEl.className = `status ${type}`.trim();
   statusEl.textContent = message;
+}
+
+function formatAperture(value) {
+  return `f/${Number(value).toFixed(1).replace(/\.0$/, '')}`;
+}
+
+function resetPortraitState(
+  note = 'Drop an iPhone Portrait HEIC with a depth map to add depth-driven background blur.'
+) {
+  portraitAvailable = false;
+  portraitModeEl.value = 'off';
+  portraitModeEl.disabled = true;
+  portraitApertureEl.disabled = true;
+  portraitNoteEl.textContent = note;
+}
+
+function applyPortraitInfo(info) {
+  if (!info?.hasDepth) {
+    resetPortraitState('No depth map in this file — portrait blur is unavailable.');
+    return;
+  }
+  portraitAvailable = true;
+  portraitModeEl.value = 'off';
+  portraitModeEl.disabled = false;
+  portraitApertureEl.disabled = true;
+  const depth = info.depth;
+  const details = [];
+  if (depth) {
+    details.push(`${depth.width}×${depth.height} depth map`);
+    if (depth.bitDepth) details.push(`${depth.bitDepth}-bit`);
+    if (depth.simulatedAperture) details.push(`simulated ${formatAperture(depth.simulatedAperture)}`);
+  }
+  portraitNoteEl.textContent =
+    `Depth map detected${details.length ? ` (${details.join(', ')})` : ''}. ` +
+    'Adds blur to the stored image — the phone\'s baked Portrait blur cannot be removed.';
 }
 
 function resetOutput() {
@@ -65,6 +107,9 @@ function setControlsEnabled(enabled) {
   qualityEl.disabled = !enabled;
   maxWidthEl.disabled = !enabled;
   workerEl.disabled = !enabled;
+  portraitModeEl.disabled = !enabled || !portraitAvailable;
+  portraitApertureEl.disabled =
+    !enabled || !portraitAvailable || portraitModeEl.value !== 'on';
   cancelBtn.hidden = enabled;
 }
 
@@ -107,6 +152,7 @@ async function setFile(file) {
     convertBtn.disabled = true;
     fileInput.value = ''; // allow re-selecting the same file later
     resetOutput();
+    resetPortraitState();
     setStatus(message, 'error');
   };
 
@@ -136,6 +182,15 @@ async function setFile(file) {
   metaSize.textContent = formatBytes(file.size);
   fileMeta.hidden = false;
   resetOutput();
+  convertBtn.disabled = true;
+  resetPortraitState('Checking for a depth map…');
+  setStatus('Reading file…');
+
+  const info = await getHeicInfo(file).catch(() => null);
+  if (id !== conversionId) {
+    return; // superseded while the depth map was being inspected
+  }
+  applyPortraitInfo(info);
   setControlsEnabled(true);
   setStatus('File ready. Choose output settings and convert.');
 }
@@ -179,6 +234,15 @@ qualityEl.addEventListener('input', () => {
   qualityVal.textContent = `${Math.round(Number(qualityEl.value) * 100)}%`;
 });
 
+portraitModeEl.addEventListener('change', () => {
+  portraitApertureEl.disabled =
+    !portraitAvailable || portraitModeEl.value !== 'on';
+});
+
+portraitApertureEl.addEventListener('input', () => {
+  portraitApertureVal.textContent = formatAperture(portraitApertureEl.value);
+});
+
 convertBtn.addEventListener('click', async () => {
   if (!selectedFile) return;
 
@@ -191,11 +255,13 @@ convertBtn.addEventListener('click', async () => {
   const quality = Number(qualityEl.value);
   const maxWidth = Number(maxWidthEl.value);
   const useWorker = workerEl.value === 'worker';
+  const usePortrait = portraitAvailable && portraitModeEl.value === 'on';
 
   const options = {
     to: format,
     quality,
     ...(maxWidth > 0 ? { maxWidth } : {}),
+    ...(usePortrait ? { portrait: { aperture: Number(portraitApertureEl.value) } } : {}),
     onProgress: (percent) => {
       // A stale conversion must not keep writing to the progress bar.
       if (id !== conversionId) {

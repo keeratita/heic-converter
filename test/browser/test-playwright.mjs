@@ -11,79 +11,89 @@ function fail(message) {
   throw new Error(`E2E assertion failed: ${message}`);
 }
 
-// CSP sandbox (`test/browser/index.html`): every conversion must produce a
-// real blob — requested format, valid resolution, non-zero size.
-async function runSandboxConversions(page) {
-  const runConversion = async (fileName, format, quality, expectedResolution) => {
-    console.log(`\n--- Sandbox: ${fileName} -> ${format.toUpperCase()} (quality=${quality ?? 'default'}) ---`);
-
-    await page.locator('#fileInput').setInputFiles(path.join(ROOT_DIR, 'test/fixtures', fileName));
-    await page.selectOption('#formatSelect', format);
-    if (quality !== undefined) {
-      await page.fill('#qualityRange', quality.toString());
-      await page.dispatchEvent('#qualityRange', 'input');
+// The standalone legacy sandbox page was removed: the server root and the
+// retired index path both redirect to the demo, which is still served under the
+// strict CSP. Check the redirect contract directly (no redirect following).
+async function assertRouteRedirects() {
+  for (const route of ['/', '/index.html']) {
+    const res = await fetch(`${BASE_URL}${route}`, { redirect: 'manual' });
+    if (res.status !== 302) {
+      fail(`${route}: expected 302 redirect, got ${res.status}`);
     }
-    await page.click('#clearLogsBtn');
-    await page.click('#convertBtn');
-
-    await page.waitForFunction(() => {
-      const lines = Array.from(document.querySelectorAll('#consoleOutput .log-success'));
-      return lines.some((line) => line.textContent && line.textContent.includes('Conversion successful!'));
-    }, { timeout: 30000 });
-
-    // `#outResolution` is written by `previewImage.onload` — a task after the
-    // success log, so wait for it instead of racing.
-    await page.waitForFunction(() => {
-      const m = /^(\d+)\s*x\s*(\d+)$/.exec(document.querySelector('#outResolution')?.textContent || '');
-      return m && Number(m[1]) > 0 && Number(m[2]) > 0;
-    }, { timeout: 10000 });
-
-    const outFormat = (await page.locator('#outFormat').textContent())?.trim();
-    const outResolution = (await page.locator('#outResolution').textContent())?.trim();
-    const outSize = (await page.locator('#outSize').textContent())?.trim();
-
-    const expectedFormat = { png: 'PNG', jpeg: 'JPEG', svg: 'SVG+XML' }[format];
-    if (outFormat !== expectedFormat) {
-      fail(`format: expected ${expectedFormat}, got ${outFormat}`);
+    const location = res.headers.get('location');
+    if (location !== '/demo') {
+      fail(`${route}: expected Location /demo, got ${location}`);
     }
+  }
+  const legacyJs = await fetch(`${BASE_URL}/sandbox.js`, { redirect: 'manual' });
+  if (legacyJs.status !== 404) {
+    fail(`/sandbox.js: legacy sandbox asset should be gone, got ${legacyJs.status}`);
+  }
+}
 
-    const match = /^(\d+)\s*x\s*(\d+)$/.exec(outResolution || '');
-    if (!match || Number(match[1]) <= 0 || Number(match[2]) <= 0) {
-      fail(`resolution: got "${outResolution}"`);
+function pixelDiff(a, b) {
+  if (a.width !== b.width || a.height !== b.height) {
+    fail(`pixel dimensions differ: ${a.width}x${a.height} vs ${b.width}x${b.height}`);
+  }
+  let changed = 0;
+  let total = 0;
+  for (let i = 0; i < a.data.length; i += 4) {
+    let pixelChanged = false;
+    for (let c = 0; c < 4; c++) {
+      const d = Math.abs(a.data[i + c] - b.data[i + c]);
+      if (d !== 0) pixelChanged = true;
+      total += d;
     }
+    if (pixelChanged) changed++;
+  }
+  return { changed, total };
+}
 
-    if (expectedResolution !== undefined) {
-      const [ew, eh] = expectedResolution.split('x').map((v) => Number(v.trim()));
-      if (Number(match?.[1]) !== ew || Number(match?.[2]) !== eh) {
-        fail(`orientation: expected output ${expectedResolution}, got "${outResolution}"`);
-      }
+function regionTotalDiff(a, b, predicate) {
+  let total = 0;
+  for (let y = 0; y < a.height; y++) {
+    for (let x = 0; x < a.width; x++) {
+      if (!predicate(x, y)) continue;
+      const o = (y * a.width + x) * 4;
+      for (let c = 0; c < 3; c++) total += Math.abs(a.data[o + c] - b.data[o + c]);
     }
+  }
+  return total;
+}
 
-    if (!outSize || outSize === '0 Bytes') {
-      fail(`size: got "${outSize}"`);
-    }
+async function selectDemoFixture(page, fileName) {
+  await page.locator('#fileInput').setInputFiles(path.join(ROOT_DIR, 'test/fixtures', fileName));
+  await page.waitForFunction(() =>
+    document.querySelector('#status')?.textContent?.includes('File ready'),
+  { timeout: 10000 });
+}
 
-    console.log(`✅ Sandbox ${format.toUpperCase()} OK: ${outFormat} | ${outResolution} | ${outSize}`);
-  };
+async function readPreviewPixels(page) {
+  return page.locator('#previewImg').evaluate((img) => {
+    const canvas = document.createElement('canvas');
+    canvas.width = img.naturalWidth;
+    canvas.height = img.naturalHeight;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('2d canvas unavailable');
+    ctx.drawImage(img, 0, 0);
+    const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+    return { width: canvas.width, height: canvas.height, data: Array.from(data) };
+  });
+}
 
-  await runConversion('colors-with-alpha.heic', 'png');
-  await runConversion('example.heic', 'jpeg', 0.5);
-  await runConversion('colors-no-alpha.heic', 'svg');
-  // Orientation regressions: the EXIF-only file must come out upright PORTRAIT
-  // (the canvas applies tag 274); the `irot` file guards double rotation —
-  // libheif's applied transform must never stack with the EXIF tag.
-  await runConversion('exif-orientation-6.heic', 'jpeg', undefined, '1200x1600');
-  await runConversion('irot-orientation-6.heic', 'png', undefined, '1200x1600');
+async function demoOutFormat(page) {
+  return (await page.locator('#outFormat').textContent())?.trim().toUpperCase();
 }
 
 // Run one conversion on the GitHub Pages demo and wait for it to settle.
-// Returns the rendered preview width for follow-up assertions.
+// Returns the rendered preview dimensions for follow-up assertions.
 async function convertOnDemo(page, { format, quality, maxWidth, worker } = {}) {
   if (format !== undefined) {
     await page.selectOption('#format', format);
   }
   if (quality !== undefined) {
     await page.fill('#quality', String(quality));
+    await page.dispatchEvent('#quality', 'input');
   }
   if (maxWidth !== undefined) {
     await page.selectOption('#maxWidth', String(maxWidth));
@@ -91,16 +101,34 @@ async function convertOnDemo(page, { format, quality, maxWidth, worker } = {}) {
   if (worker !== undefined) {
     await page.selectOption('#worker', worker);
   }
+  const previousHref = await page.locator('#download').getAttribute('href');
   await page.click('#convert');
 
-  await page.waitForFunction(() =>
-    document.querySelector('#status')?.textContent?.includes('Conversion complete.'), { timeout: 30000 });
+  // The output download link changes for every run (reset to `#`, then a new
+  // blob URL on success), so a stale "Conversion complete." from a previous
+  // run can never satisfy this wait.
+  await page.waitForFunction(
+    (oldHref) => {
+      const status = document.querySelector('#status')?.textContent || '';
+      const href = document.querySelector('#download')?.getAttribute('href') || '';
+      return (
+        status.includes('Conversion complete.') &&
+        href.startsWith('blob:') &&
+        href !== oldHref
+      );
+    },
+    previousHref,
+    { timeout: 30000 }
+  );
   // The preview `<img>` loads its blob URL asynchronously.
   await page.waitForFunction(() => {
     const img = document.querySelector('#previewImg');
     return img && img.naturalWidth > 0;
   }, { timeout: 10000 });
-  return page.locator('#previewImg').evaluate((img) => img.naturalWidth);
+  return page.locator('#previewImg').evaluate((img) => ({
+    width: img.naturalWidth,
+    height: img.naturalHeight,
+  }));
 }
 
 // GitHub Pages demo (`docs/`, the deployed asset set): asserts a real
@@ -137,6 +165,13 @@ async function runDemoConversions(page) {
     fail(`download href: expected blob: URL, got ${href}`);
   }
 
+  if (!(await page.locator('#portraitMode').isDisabled())) {
+    fail('portrait mode must be disabled for a file without a depth map');
+  }
+  const noDepthNote = (await page.locator('#portraitNote').textContent())?.trim() || '';
+  if (!noDepthNote.includes('No depth map')) {
+    fail(`portrait note for no-depth file: got "${noDepthNote}"`);
+  }
   console.log('✅ Demo PNG conversion OK: preview rendered, output meta + download wired');
 
   // Error path: dropping a non-HEIC file must clear the previous selection.
@@ -190,19 +225,19 @@ async function runDemoConversions(page) {
   }
   console.log('✅ Demo WebP conversion OK');
 
-  const resizedWidth = await convertOnDemo(page, { format: 'png', maxWidth: 400 });
-  if (resizedWidth <= 0 || resizedWidth > 400) {
-    fail(`resize: expected width <= 400, got ${resizedWidth}`);
+  const resized = await convertOnDemo(page, { format: 'png', maxWidth: 400 });
+  if (resized.width <= 0 || resized.width > 400) {
+    fail(`resize: expected width <= 400, got ${resized.width}`);
   }
-  console.log(`✅ Demo resize OK: output width ${resizedWidth}`);
+  console.log(`✅ Demo resize OK: output width ${resized.width}`);
 
   // Worker path — `maxWidth` stays at 400 from the previous step, so the
   // bound must hold through the worker too.
-  const workerWidth = await convertOnDemo(page, { worker: 'worker' });
-  if (workerWidth <= 0 || workerWidth > 400) {
-    fail(`worker: expected width <= 400, got ${workerWidth}`);
+  const workerDims = await convertOnDemo(page, { worker: 'worker' });
+  if (workerDims.width <= 0 || workerDims.width > 400) {
+    fail(`worker: expected width <= 400, got ${workerDims.width}`);
   }
-  console.log(`✅ Demo worker conversion OK: output width ${workerWidth}`);
+  console.log(`✅ Demo worker conversion OK: output width ${workerDims.width}`);
 
   // Cancel: a running conversion must surface the Cancel control and
   // cancelling must restore the form. A fast conversion may beat the click,
@@ -228,6 +263,97 @@ async function runDemoConversions(page) {
     fail('cancel control must be hidden again after cancelling');
   }
   console.log('✅ Demo cancel/recovery OK');
+
+  // Fixture coverage formerly exercised on the standalone sandbox page:
+  // alpha PNG, SVG, and EXIF-only/irot orientation under the same CSP. Each
+  // selection resets `maxWidth` explicitly to original size.
+  console.log('\n--- Demo (docs/): fixture + portrait coverage ---');
+
+  await selectDemoFixture(page, 'colors-with-alpha.heic');
+  const alphaDims = await convertOnDemo(page, { format: 'png', maxWidth: 0, worker: 'main' });
+  if (alphaDims.width <= 0 || alphaDims.height <= 0) {
+    fail(`alpha PNG: invalid dimensions ${alphaDims.width}x${alphaDims.height}`);
+  }
+  if ((await demoOutFormat(page)) !== 'PNG') {
+    fail(`alpha PNG: wrong output format ${await demoOutFormat(page)}`);
+  }
+
+  await selectDemoFixture(page, 'colors-no-alpha.heic');
+  const svgDims = await convertOnDemo(page, { format: 'svg', maxWidth: 0, worker: 'main' });
+  if (svgDims.width <= 0 || svgDims.height <= 0) {
+    fail(`SVG: invalid dimensions ${svgDims.width}x${svgDims.height}`);
+  }
+  if ((await demoOutFormat(page)) !== 'SVG+XML') {
+    fail(`SVG: expected SVG+XML, got ${await demoOutFormat(page)}`);
+  }
+
+  await selectDemoFixture(page, 'exif-orientation-6.heic');
+  const exifDims = await convertOnDemo(page, { format: 'jpeg', maxWidth: 0, worker: 'main' });
+  if (exifDims.width !== 1200 || exifDims.height !== 1600) {
+    fail(`EXIF orientation: expected 1200x1600, got ${exifDims.width}x${exifDims.height}`);
+  }
+
+  await selectDemoFixture(page, 'irot-orientation-6.heic');
+  const irotDims = await convertOnDemo(page, { format: 'png', maxWidth: 0, worker: 'main' });
+  if (irotDims.width !== 1200 || irotDims.height !== 1600) {
+    fail(`irot orientation: expected 1200x1600, got ${irotDims.width}x${irotDims.height}`);
+  }
+  console.log('✅ Demo alpha/SVG/orientation conversion OK under CSP');
+
+  // Portrait depth: detection enables the controls; off = stored raster;
+  // f/16 is pixel-identical; f/1.4 adds blur to the far stored-top band (the
+  // fixture's depth ramp is top far / bottom near) through the Web Worker.
+  await selectDemoFixture(page, 'portrait-depth.heic');
+  if (await page.locator('#portraitMode').isDisabled()) {
+    fail('portrait mode must be enabled for a file with a depth map');
+  }
+  const depthNote = (await page.locator('#portraitNote').textContent())?.trim() || '';
+  if (!depthNote.includes('Depth map detected')) {
+    fail(`portrait note for depth file: got "${depthNote}"`);
+  }
+  if (!(await page.locator('#portraitAperture').isDisabled())) {
+    fail('aperture slider must stay disabled while portrait mode is off');
+  }
+
+  await convertOnDemo(page, { format: 'png', maxWidth: 0, worker: 'main' });
+  const basePixels = await readPreviewPixels(page);
+
+  await page.selectOption('#portraitMode', 'on');
+  if (await page.locator('#portraitAperture').isDisabled()) {
+    fail('aperture slider must enable when portrait mode is on');
+  }
+  await page.fill('#portraitAperture', '16');
+  await page.dispatchEvent('#portraitAperture', 'input');
+  const at16Label = (await page.locator('#portraitApertureVal').textContent())?.trim();
+  if (at16Label !== 'f/16') {
+    fail(`aperture label at 16: expected f/16, got ${at16Label}`);
+  }
+  await convertOnDemo(page, { worker: 'worker' });
+  const at16Pixels = await readPreviewPixels(page);
+  const diff16 = pixelDiff(basePixels, at16Pixels);
+  if (diff16.total !== 0 || diff16.changed !== 0) {
+    fail(`portrait f/16 demo conversion changed pixels: ${diff16.changed} differ`);
+  }
+
+  await page.fill('#portraitAperture', '1.4');
+  await page.dispatchEvent('#portraitAperture', 'input');
+  const at14Label = (await page.locator('#portraitApertureVal').textContent())?.trim();
+  if (at14Label !== 'f/1.4') {
+    fail(`aperture label at 1.4: expected f/1.4, got ${at14Label}`);
+  }
+  const portraitDims = await convertOnDemo(page, { worker: 'worker' });
+  if (portraitDims.width !== 128 || portraitDims.height !== 128) {
+    fail(`portrait demo dimensions: expected 128x128, got ${portraitDims.width}x${portraitDims.height}`);
+  }
+  const at14Pixels = await readPreviewPixels(page);
+  const topDiff = regionTotalDiff(basePixels, at14Pixels, (_x, y) => y < 24);
+  const bottomDiff = regionTotalDiff(basePixels, at14Pixels, (_x, y) => y >= 72);
+  if (!(topDiff > 0 && topDiff > bottomDiff * 2)) {
+    fail(`portrait demo blur misaligned: top ${topDiff}, bottom ${bottomDiff}`);
+  }
+  console.log(
+    `✅ Demo portrait OK: depth detected, f/16 unchanged, f/1.4 blurred far band (top ${topDiff} > bottom ${bottomDiff}) via worker`
+  );
 }
 
 // API tests (`test/browser/api-test.html`): public APIs in a real browser —
@@ -368,6 +494,7 @@ async function runTest() {
   let browser = null;
   try {
     serverProcess = await startServerIfAbsent();
+    await assertRouteRedirects();
 
     browser = await chromium.launch({ headless: true });
     const page = await browser.newPage();
@@ -390,10 +517,13 @@ async function runTest() {
     console.log(`Navigating to ${BASE_URL}...`);
     await page.goto(BASE_URL);
 
-    // Fail fast if `:3000` is not our sandbox (e.g. an unrelated dev server).
-    await page.waitForSelector('#formatSelect', { timeout: 5000 });
+    // Fail fast if `:3000` is not our server (e.g. an unrelated dev server);
+    // the root redirect must land on the demo page.
+    await page.waitForSelector('#format', { timeout: 5000 });
+    if (!page.url().endsWith('/demo/')) {
+      fail(`root redirect: expected to land on /demo/, got ${page.url()}`);
+    }
 
-    await runSandboxConversions(page);
     await runDemoConversions(page);
     await runApiTests(page);
     await runIife(page);
