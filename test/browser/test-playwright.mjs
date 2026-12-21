@@ -297,7 +297,13 @@ async function runApiTests(page) {
   if (results.workerReuse !== 1) {
     fail(`worker reuse: expected 1 boot for 3 sequential pooled items, got ${JSON.stringify(results.workerReuse)}`);
   }
-  if (!results.portrait || !results.portrait.defaultUnchanged) {
+  if (
+    !results.portrait ||
+    !results.portrait.defaultUnchanged ||
+    !results.portrait.orientationComposed ||
+    !(results.portrait.irotLeft > 0) ||
+    !(results.portrait.imirBottom > 0)
+  ) {
     fail(`portrait: checks failed ${JSON.stringify(results.portrait)}`);
   }
   if (!Array.isArray(results.cspViolations) || results.cspViolations.length !== 0) {
@@ -311,7 +317,8 @@ async function runApiTests(page) {
     `✅ API tests OK: resize ${results.resize.width}x${results.resize.height}, batch ${results.batch}, ` +
       `worker ok, avif ${results.avif}, shapes ok, continueOnError ok, abort ok, ` +
       `crop ${results.crop.width}x${results.crop.height}, exif kept, worker-batch ok, pooled ok, ` +
-      `portrait ok (f/2 changed ${results.portrait.changedAt2} px; f/16 unchanged), CSP clean`
+      `portrait ok (f/2 changed ${results.portrait.changedAt2} px; f/16 unchanged; irot/imir aligned; ` +
+      `EXIF+crop/resize/background composed), CSP clean`
   );
 }
 

@@ -107,10 +107,27 @@ const DEFERRED_MODULES: Array<{ prefix: string; min: number }> = [
 const GLUE_MAX_BYTES = 14_000;
 const GLUE_MAX_GZ = 6_000;
 const WASM_MAX_GZ = 300_000;
-const FIRST_DECODE_MAX_GZ = 300_000;
+// First-decode payload (eager facade + static closure of convert-* + glue +
+// WASM, gzipped). The pre-Portrait baseline was 246,768 gz measured on node
+// 26.12.1; Portrait depth support grew it by an accepted 7,234 gz to 254,002
+// (measured on node 26.12.1): +2,999 gz WASM (the 80-byte DepthResult ABI and
+// libheif depth-channel handling in the single binary), +36 gz glue (two new
+// exports), and +4,199 gz in the shared lazy JS closure (wrapper depth decode
+// + XMP parser, validation/strategy/convert orchestration). The default
+// `decodeHeicDepth`/`portrait` APIs themselves stay dynamic; `portrait-*` is
+// asserted absent from the first-decode file set below. The 3,000 gz allowance
+// above the local measurement covers node/zlib-version drift for the ~635 KB
+// WASM (CI runs .nvmrc 26.8.1; the same WASM measured ~2.1 KB larger there).
+const PRE_PORTRAIT_FIRST_DECODE_GZ = 246_768;
+const ACCEPTED_PORTRAIT_FIRST_DECODE_GROWTH_GZ = 7_234;
+const NODE_ZLIB_DRIFT_ALLOWANCE_GZ = 3_000;
+const FIRST_DECODE_MAX_GZ =
+  PRE_PORTRAIT_FIRST_DECODE_GZ +
+  ACCEPTED_PORTRAIT_FIRST_DECODE_GROWTH_GZ +
+  NODE_ZLIB_DRIFT_ALLOWANCE_GZ; // 257,002
 // IIFE/CDN artifact ceilings. Measured 2026-12-21 after Portrait depth support
 // (`decodeHeicDepth`, depth-summary walker, lazy `portrait-*` renderer inlined):
-// 87,601 raw / 28,848 gz — every lazy module INLINED (esbuild IIFE cannot emit
+// 87,601 raw / 28,847 gz — every lazy module INLINED (esbuild IIFE cannot emit
 // chunk files). The headroom (~5% raw / ~7% gz) catches a module addition or a
 // lost minification; the artifact is a single-file CDN drop, so its ceilings are
 // deliberately looser than the per-chunk ones.
@@ -446,11 +463,18 @@ describe.skipIf(!isBuilt && !isCI)('bundle boundaries (requires npm run build)',
     // when native-first tries and falls back, so it is not part of this floor.
     const convertRuntime = staticGraph(chunkFile('convert'), ESM_DEP);
     const firstDecodeFiles = new Set([...eagerGraph().keys(), ...convertRuntime.keys()]);
+    expect(
+      firstDecodeFiles.has(chunkFile('portrait')),
+      'the Portrait renderer must stay out of the default first-decode closure'
+    ).toBe(false);
     const firstDecode =
       [...firstDecodeFiles].reduce((n, f) => n + gzOf(f), 0) + gzOf(glue) + gzOf('heic-decoder.wasm');
     expect(
       firstDecode,
-      `first-decode payload is ${firstDecode} gz (budget ${FIRST_DECODE_MAX_GZ})`
+      `first-decode payload is ${firstDecode} gz (budget ${FIRST_DECODE_MAX_GZ}: ` +
+        `${PRE_PORTRAIT_FIRST_DECODE_GZ} pre-Portrait baseline + ` +
+        `${ACCEPTED_PORTRAIT_FIRST_DECODE_GROWTH_GZ} accepted growth + ` +
+        `${NODE_ZLIB_DRIFT_ALLOWANCE_GZ} zlib drift)`
     ).toBeLessThan(FIRST_DECODE_MAX_GZ);
   });
 });

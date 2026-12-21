@@ -331,45 +331,7 @@ export async function convertHeic<S extends OutputShape = 'blob'>(
     // injection stage expect a boolean, so coerce once here.
     const preserveExif = options?.preserveExif === true || options?.preserveExif === 'safe';
 
-    // 4b. Apply EXIF rewrites/strips before render+inject. `'safe'` rides the
-    // same pre-pass with the `{ strip: ['gps', 'serial'] }` preset (merged in
-    // `resolveExifEdits`); a plain `preserveExif: true` without `exif` hits
-    // the same path with an empty spec and keeps the original block. The gate
-    // skips formats whose output never carries the block (`formatCarriesExif`
-    // — webp/svg/avif ignore EXIF), so they never pay the chunk fetch nor
-    // warn about it. STRIP requests fail CLOSED: when the machinery could not
-    // run (chunk fetch failed) or the strip could not be verified (malformed
-    // structure, hostile overlap, incomplete scan), injection is withheld —
-    // shipping no metadata beats shipping unstripped metadata. Set-only
-    // requests keep the documented degrade-to-unedited behavior.
-    let withholdExif = false;
-    if ((preserveExif || options?.exif !== undefined) && decoded.exif && formatCarriesExif(format)) {
-      const exifModule = await import('./render/exif').catch(() => null);
-      if (!exifModule) {
-        notifyExifChunkLoadFailure();
-        if (options?.preserveExif === 'safe' || (options?.exif?.strip?.length ?? 0) > 0) {
-          withholdExif = true;
-        }
-      } else {
-        const spec = exifModule.resolveExifEdits(options);
-        const result = exifModule.editExifBlock(decoded.exif, spec);
-        if (result.block !== decoded.exif) {
-          decoded = { ...decoded, exif: result.block };
-        }
-        if (!result.stripVerified) {
-          withholdExif = true;
-          // The chunk warning's principle applies to the structural path
-          // too: a withheld injection must not look like a file with no Exif
-          // item. stripVerified is false only for a requested strip (set-only
-          // requests are vacuously verified), so the warn never fires for a
-          // caller who asked to keep their metadata.
-          notifyExifStripWithheld();
-        }
-      }
-    }
-    throwIfAborted(signal);
-
-    // 4c. Portrait depth-driven blur runs on stored pixels before orientation,
+    // 4b. Portrait depth-driven blur runs on stored pixels before orientation,
     // crop, resize, and encode, so the depth map stays aligned with the primary
     // and the existing transform stage handles display geometry. The renderer
     // is a lazy chunk loaded only when the option is requested.
@@ -405,6 +367,44 @@ export async function convertHeic<S extends OutputShape = 'blob'>(
           ),
           { cause: error }
         );
+      }
+    }
+    throwIfAborted(signal);
+
+    // 4c. Apply EXIF rewrites/strips before render+inject. `'safe'` rides the
+    // same pre-pass with the `{ strip: ['gps', 'serial'] }` preset (merged in
+    // `resolveExifEdits`); a plain `preserveExif: true` without `exif` hits
+    // the same path with an empty spec and keeps the original block. The gate
+    // skips formats whose output never carries the block (`formatCarriesExif`
+    // — webp/svg/avif ignore EXIF), so they never pay the chunk fetch nor
+    // warn about it. STRIP requests fail CLOSED: when the machinery could not
+    // run (chunk fetch failed) or the strip could not be verified (malformed
+    // structure, hostile overlap, incomplete scan), injection is withheld —
+    // shipping no metadata beats shipping unstripped metadata. Set-only
+    // requests keep the documented degrade-to-unedited behavior.
+    let withholdExif = false;
+    if ((preserveExif || options?.exif !== undefined) && decoded.exif && formatCarriesExif(format)) {
+      const exifModule = await import('./render/exif').catch(() => null);
+      if (!exifModule) {
+        notifyExifChunkLoadFailure();
+        if (options?.preserveExif === 'safe' || (options?.exif?.strip?.length ?? 0) > 0) {
+          withholdExif = true;
+        }
+      } else {
+        const spec = exifModule.resolveExifEdits(options);
+        const result = exifModule.editExifBlock(decoded.exif, spec);
+        if (result.block !== decoded.exif) {
+          decoded = { ...decoded, exif: result.block };
+        }
+        if (!result.stripVerified) {
+          withholdExif = true;
+          // The chunk warning's principle applies to the structural path
+          // too: a withheld injection must not look like a file with no Exif
+          // item. stripVerified is false only for a requested strip (set-only
+          // requests are vacuously verified), so the warn never fires for a
+          // caller who asked to keep their metadata.
+          notifyExifStripWithheld();
+        }
       }
     }
     throwIfAborted(signal);

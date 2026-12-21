@@ -1,20 +1,26 @@
 /**
- * One-shot generator for the committed synthetic Portrait fixture
- * (`test/fixtures/portrait-depth.heic`).
+ * One-shot generator for the committed synthetic Portrait fixtures:
+ *
+ * - `portrait-depth.heic` — 128x128 RGB primary + 64x64 8-bit monochrome
+ *   depth aux item (`urn:mpeg:hevc:2015:auxid:2`) + hidden `mime` XMP item
+ *   linked to the depth item (`apdi` disparity scale, SimulatedAperture 2.8).
+ * - `portrait-depth-exif6.heic` — 128x96 stored primary with an EXIF item
+ *   (Orientation 6, Make/Model) + 64x48 depth aux; exercises EXIF-only
+ *   orientation and EXIF composition with portrait blur.
+ * - `portrait-depth-irot90.heic` — 128x96 stored primary and 64x48 depth item
+ *   both associated with one `irot` (90° CCW) property; exercises container
+ *   rotation alignment (decoded primary 96x128, depth 48x64).
+ * - `portrait-depth-imir.heic` — 128x96 primary and 64x48 depth item both
+ *   associated with one vertical `imir` property; exercises mirror alignment.
  *
  * Run with `node test/fixtures/make-portrait-fixtures.mjs` from the repo root.
  * Requires the host `heif-enc` (libheif 1.23.x, as with `multi-image.heic`).
- * The fixture is synthetic and privacy-free: a 128x128 RGB primary, a 64x64
- * 8-bit monochrome depth aux item (`urn:mpeg:hevc:2015:auxid:2`), and a hidden
- * `mime` XMP item linked to the depth item carrying Apple's `apdi` disparity
- * scale (`FloatMinValue 0.348389`, `FloatMaxValue 0.655762`) plus a
- * `depthBlurEffect:SimulatedAperture` of 2.8.
- *
- * The depth HEVC bitstream is produced by `heif-enc` from a grayscale PNG and
- * spliced into the primary container by this script: libheif's encoder cannot
- * write auxiliary images itself. Boxes are assembled explicitly (ftyp, meta
- * with pitm/iloc/iinf/iref/iprp, mdat) rather than by patching offsets in
- * place, so the generator is reproducible and auditable.
+ * Every fixture is synthetic and privacy-free: the depth HEVC bitstream is
+ * produced by `heif-enc` from a grayscale PNG and spliced into the primary
+ * container by this script: libheif's encoder cannot write auxiliary images
+ * itself. Boxes are assembled explicitly (ftyp, meta with pitm/iloc/iinf/iref/
+ * iprp, mdat) rather than by patching offsets in place, so the generator is
+ * reproducible and auditable.
  */
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -24,7 +30,6 @@ import { fileURLToPath } from 'node:url';
 import { deflateSync } from 'node:zlib';
 
 const here = dirname(fileURLToPath(import.meta.url));
-const outPath = join(here, 'portrait-depth.heic');
 
 // --- minimal PNG writer (8-bit RGB or grayscale) -------------------------
 const crcTable = new Uint32Array(256);
@@ -125,7 +130,7 @@ function sourceParts(file) {
   const iprp = findMetaChild(bytes, meta, 'iprp');
   const ipco = parseBoxes(bytes, iprp.content, iprp.end).find((b) => b.type === 'ipco');
   const props = parseBoxes(bytes, ipco.content, ipco.end)
-    .filter((p) => ['hvcC', 'colr', 'ispe', 'pixi'].includes(p.type))
+    .filter((p) => ['hvcC', 'colr', 'ispe', 'clap', 'pixi'].includes(p.type))
     .map((p) => bytes.subarray(p.off, p.end));
   const iinf = findMetaChild(bytes, meta, 'iinf');
   // The source is a single-item file; its infe carries the hvc1 item shape.
@@ -139,36 +144,8 @@ function sourceParts(file) {
   };
 }
 
-const tmp = mkdtempSync(join(tmpdir(), 'portrait-fixture-'));
-try {
-  const primaryPng = join(tmp, 'primary.png');
-  const depthPng = join(tmp, 'depth.png');
-  const primaryHeic = join(tmp, 'primary.heic');
-  const depthHeic = join(tmp, 'depth.heic');
-
-  // RGB primary: four colored quadrants with a high-frequency stripe pattern
-  // so the primary is unambiguously color (4:2:0) and non-flat.
-  writeFileSync(
-    primaryPng,
-    png(128, 128, 2, (x, y) => {
-      const qx = x < 64 ? 0 : 1;
-      const qy = y < 64 ? 0 : 1;
-      const stripe = (x + y) & 16 ? 230 : 25;
-      const base = qx === qy ? [220, 80, 40] : [40, 150, 220];
-      return base.map((v) => Math.round((v + stripe) / 2));
-    })
-  );
-  // 8-bit grayscale depth: top (far, disparity 0) to bottom (near, 255).
-  writeFileSync(depthPng, png(64, 64, 0, (_x, y) => Math.round((y / 63) * 255)));
-
-  execFileSync('heif-enc', ['-q', '50', primaryPng, '-o', primaryHeic], { stdio: 'ignore' });
-  execFileSync('heif-enc', ['-q', '50', depthPng, '-o', depthHeic], { stdio: 'ignore' });
-
-  const primary = sourceParts(primaryHeic);
-  const depth = sourceParts(depthHeic);
-
-  const xmp = Buffer.from(
-    `<?xpacket begin="\ufeff" id="W5M0MpCehiHzreSzNTczkc9d"?>
+const XMP = Buffer.from(
+  `<?xpacket begin="\ufeff" id="W5M0MpCehiHzreSzNTczkc9d"?>
 <x:xmpmeta xmlns:x="adobe:ns:meta/">
  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
   <rdf:Description rdf:about=""
@@ -190,134 +167,263 @@ try {
  </rdf:RDF>
 </x:xmpmeta>
 <?xpacket end="w"?>`,
-    'utf8'
-  );
+  'utf8'
+);
 
-  // Properties: primary [hvcC, colr, ispe, pixi], depth
-  // [hvcC, colr, ispe, pixi, auxC(SEI depth_representation_info)]. The SEI
-  // bytes encode uniform disparity with d-min 0.348389 / d-max 0.655762.
-  const sei = Buffer.from(
-    '000000110000000d4e01b109351d7b2600f3d3f020',
-    'hex'
-  );
-  const auxC = fullBox(
-    'auxC',
-    0,
-    0,
-    Buffer.concat([Buffer.from('urn:mpeg:hevc:2015:auxid:2\0', 'ascii'), sei])
-  );
-  const props = [...primary.props, ...depth.props, auxC];
-  const propIndex = (from, count, type) => {
-    for (let i = from; i < from + count; i++) {
-      if (props[i].toString('ascii', 4, 8) === type) return i + 1;
-    }
-    throw new Error(`missing property ${type}`);
+// SEI bytes encode uniform disparity with d-min 0.348389 / d-max 0.655762.
+const SEI = Buffer.from('000000110000000d4e01b109351d7b2600f3d3f020', 'hex');
+
+// HEIF Exif item payload: [BE offset to TIFF][Exif\0\0][TIFF]. Little-endian
+// TIFF IFD0 with Orientation, Make, and Model; used to exercise EXIF-only
+// orientation and metadata composition.
+function exifPayload(orientation, make, model) {
+  const makeB = Buffer.from(`${make}\0`, 'ascii');
+  const modelB = Buffer.from(`${model}\0`, 'ascii');
+  const entryCount = 3;
+  const ifdSize = 2 + entryCount * 12 + 4;
+  const dataStart = 8 + ifdSize;
+  const LE = {
+    u16: (v) => {
+      const b = Buffer.alloc(2);
+      b.writeUInt16LE(v);
+      return b;
+    },
+    u32: (v) => {
+      const b = Buffer.alloc(4);
+      b.writeUInt32LE(v);
+      return b;
+    },
   };
-  const pIdx = ['hvcC', 'colr', 'ispe', 'pixi'].map((t) => propIndex(0, primary.props.length, t));
-  const dIdx = ['hvcC', 'colr', 'ispe', 'pixi'].map((t) =>
-    propIndex(primary.props.length, depth.props.length, t)
-  );
-  const auxIdx = props.length; // 1-based index of auxC
-  const ipco = box('ipco', Buffer.concat(props));
-  const assoc = (id, entries) =>
-    Buffer.concat([
-      BE.u16(id),
-      Buffer.from([entries.length]),
-      Buffer.from(entries.map(([idx, essential]) => idx | (essential ? 0x80 : 0))),
-    ]);
-  const ipma = fullBox(
-    'ipma',
-    0,
-    0,
-    Buffer.concat([
-      BE.u32(2),
-      assoc(1, [
-        [pIdx[0], true],
-        [pIdx[1], false],
-        [pIdx[2], false],
-        [pIdx[3], false],
-      ]),
-      assoc(2, [
-        [dIdx[0], true],
-        [dIdx[1], false],
-        [dIdx[2], false],
-        [dIdx[3], false],
-        [auxIdx, true],
-      ]),
-    ])
-  );
-  const iprp = box('iprp', Buffer.concat([ipco, ipma]));
+  const entry = (tag, type, count, value) =>
+    Buffer.concat([LE.u16(tag), LE.u16(type), LE.u32(count), value]);
+  const inlineShort = (v) => Buffer.from([v & 0xff, (v >>> 8) & 0xff, 0, 0]);
+  const tiff = Buffer.concat([
+    Buffer.from([0x49, 0x49, 0x2a, 0x00, 0x08, 0x00, 0x00, 0x00]),
+    LE.u16(entryCount),
+    entry(0x010f, 2, makeB.length, LE.u32(dataStart)),
+    entry(0x0110, 2, modelB.length, LE.u32(dataStart + makeB.length)),
+    entry(0x0112, 3, 1, inlineShort(orientation)),
+    LE.u32(0),
+    makeB,
+    modelB,
+  ]);
+  return Buffer.concat([BE.u32(6), Buffer.from('Exif\0\0', 'ascii'), tiff]);
+}
 
-  const pitm = fullBox('pitm', 0, 0, BE.u16(1));
+const tmp = mkdtempSync(join(tmpdir(), 'portrait-fixture-'));
+try {
+  let seq = 0;
+  function buildFixture({
+    outPath,
+    primaryWidth,
+    primaryHeight,
+    depthWidth,
+    depthHeight,
+    transform,
+    exif,
+  }) {
+    const id = seq++;
+    const primaryPng = join(tmp, `${id}-primary.png`);
+    const depthPng = join(tmp, `${id}-depth.png`);
+    const primaryHeic = join(tmp, `${id}-primary.heic`);
+    const depthHeic = join(tmp, `${id}-depth.heic`);
 
-  const infeItem = (src, id, flags) => {
-    const b = Buffer.from(src);
-    b.writeUInt16BE(id, 12); // box 8 + fullbox 4 + item_ID u16 at 12
-    b[11] = flags & 0xff; // version 2 stays at byte 8; hidden = bit 0 of flags
-    return b;
-  };
-  const infePrimary = infeItem(primary.infe, 1, 0);
-  const infeDepth = infeItem(depth.infe, 2, 1);
-  const mimeName = Buffer.from('application/rdf+xml\0', 'ascii');
-  const infeXmp = box(
-    'infe',
-    Buffer.concat([
-      Buffer.from([2, 0, 0, 1]),
-      BE.u16(3),
-      BE.u16(0),
-      BE.ident('mime'),
-      Buffer.from([0]),
-      mimeName,
-    ])
-  );
-  const iinf = fullBox(
-    'iinf',
-    0,
-    0,
-    Buffer.concat([BE.u16(3), infePrimary, infeDepth, infeXmp])
-  );
-
-  const refEntry = (type, from, to) =>
-    Buffer.concat([BE.u32(12 + 2 * to.length), BE.ident(type), BE.u16(from), BE.u16(to.length), ...to.map(BE.u16)]);
-  const iref = fullBox(
-    'iref',
-    0,
-    0,
-    Buffer.concat([refEntry('auxl', 2, [1]), refEntry('cdsc', 3, [2])])
-  );
-
-  const buildIloc = (offsets) => {
-    const items = [1, 2, 3].map((id, i) => {
-      const len = [primary.payload.length, depth.payload.length, xmp.length][i];
-      return Buffer.concat([
-        BE.u16(id),
-        BE.u16(0), // data_reference_index
-        BE.u32(offsets[i]), // base_offset (4-byte base_offset_size)
-        BE.u16(1), // extent_count
-        BE.u32(0), // extent_offset
-        BE.u32(len), // extent_length
-      ]);
-    });
-    return fullBox('iloc', 0, 0, Buffer.concat([Buffer.from([0x44, 0x40]), BE.u16(3), ...items]));
-  };
-  const buildMeta = (offsets) =>
-    fullBox(
-      'meta',
-      0,
-      0,
-      Buffer.concat([primary.hdlr, pitm, buildIloc(offsets), iinf, iref, iprp])
+    // RGB primary: four colored quadrants with a high-frequency stripe
+    // pattern so the primary is unambiguously color (4:2:0) and non-flat.
+    writeFileSync(
+      primaryPng,
+      png(primaryWidth, primaryHeight, 2, (x, y) => {
+        const qx = x < primaryWidth / 2 ? 0 : 1;
+        const qy = y < primaryHeight / 2 ? 0 : 1;
+        const stripe = (x + y) & 16 ? 230 : 25;
+        const base = qx === qy ? [220, 80, 40] : [40, 150, 220];
+        return base.map((v) => Math.round((v + stripe) / 2));
+      })
+    );
+    // 8-bit grayscale depth: top (far, disparity 0) to bottom (near, 255).
+    writeFileSync(
+      depthPng,
+      png(depthWidth, depthHeight, 0, (_x, y) =>
+        Math.round((y / (depthHeight - 1)) * 255)
+      )
     );
 
-  const ftyp = box('ftyp', Buffer.concat([BE.ident('heic'), BE.u32(0), BE.ident('mif1heicmiaf')]));
-  const metaProbe = buildMeta([0, 0, 0]);
-  const payloadStart = ftyp.length + metaProbe.length + 8;
-  const offsets = [payloadStart, payloadStart + primary.payload.length, payloadStart + primary.payload.length + depth.payload.length];
-  const meta = buildMeta(offsets);
-  if (meta.length !== metaProbe.length) throw new Error('meta size drifted');
-  const mdat = box('mdat', Buffer.concat([primary.payload, depth.payload, xmp]));
-  const out = Buffer.concat([ftyp, meta, mdat]);
-  writeFileSync(outPath, out);
-  console.log(`wrote ${outPath} (${out.length} bytes)`);
+    execFileSync('heif-enc', ['-q', '50', primaryPng, '-o', primaryHeic], { stdio: 'ignore' });
+    execFileSync('heif-enc', ['-q', '50', depthPng, '-o', depthHeic], { stdio: 'ignore' });
+
+    const primary = sourceParts(primaryHeic);
+    const depth = sourceParts(depthHeic);
+    const xmp = XMP;
+    const exifBytes = exif ? exifPayload(exif.orientation, exif.make, exif.model) : null;
+
+    const auxC = fullBox(
+      'auxC',
+      0,
+      0,
+      Buffer.concat([Buffer.from('urn:mpeg:hevc:2015:auxid:2\0', 'ascii'), SEI])
+    );
+    const props = [...primary.props, ...depth.props, auxC];
+    const sharedAssoc = [];
+    if (transform) {
+      const payload = transform.type === 'irot' ? Buffer.from([transform.rotationCCW / 90]) : Buffer.from([transform.axis]);
+      props.push(box(transform.type, payload));
+      sharedAssoc.push([props.length, true]);
+    }
+    const pIdx = primary.props.map((prop, i) => [i + 1, prop.toString('ascii', 4, 8) === 'hvcC']);
+    const dIdx = depth.props.map((prop, i) => [
+      primary.props.length + i + 1,
+      prop.toString('ascii', 4, 8) === 'hvcC',
+    ]);
+    const auxIdx = primary.props.length + depth.props.length + 1; // 1-based auxC index
+    const ipco = box('ipco', Buffer.concat(props));
+    const assoc = (id2, entries) =>
+      Buffer.concat([
+        BE.u16(id2),
+        Buffer.from([entries.length]),
+        Buffer.from(entries.map(([idx, essential]) => idx | (essential ? 0x80 : 0))),
+      ]);
+    const ipma = fullBox(
+      'ipma',
+      0,
+      0,
+      Buffer.concat([
+        BE.u32(2),
+        assoc(1, [...pIdx, ...sharedAssoc]),
+        assoc(2, [...dIdx, [auxIdx, true], ...sharedAssoc]),
+      ])
+    );
+    const iprp = box('iprp', Buffer.concat([ipco, ipma]));
+
+    const pitm = fullBox('pitm', 0, 0, BE.u16(1));
+
+    const infeItem = (src, itemId, flags) => {
+      const b = Buffer.from(src);
+      b.writeUInt16BE(itemId, 12); // box 8 + fullbox 4 + item_ID u16 at 12
+      b[11] = flags & 0xff; // version 2 stays at byte 8; hidden = bit 0 of flags
+      return b;
+    };
+    const infePrimary = infeItem(primary.infe, 1, 0);
+    const infeDepth = infeItem(depth.infe, 2, 1);
+    const mimeName = Buffer.from('application/rdf+xml\0', 'ascii');
+    const infeXmp = box(
+      'infe',
+      Buffer.concat([
+        Buffer.from([2, 0, 0, 1]),
+        BE.u16(3),
+        BE.u16(0),
+        BE.ident('mime'),
+        Buffer.from([0]),
+        mimeName,
+      ])
+    );
+    const infeExif = exifBytes
+      ? box(
+          'infe',
+          Buffer.concat([
+            Buffer.from([2, 0, 0, 1]),
+            BE.u16(4),
+            BE.u16(0),
+            BE.ident('Exif'),
+            Buffer.from([0]),
+          ])
+        )
+      : null;
+    const iinf = fullBox(
+      'iinf',
+      0,
+      0,
+      Buffer.concat([
+        BE.u16(exifBytes ? 4 : 3),
+        infePrimary,
+        infeDepth,
+        infeXmp,
+        ...(infeExif ? [infeExif] : []),
+      ])
+    );
+
+    const refEntry = (type, from, to) =>
+      Buffer.concat([BE.u32(12 + 2 * to.length), BE.ident(type), BE.u16(from), BE.u16(to.length), ...to.map(BE.u16)]);
+    const iref = fullBox(
+      'iref',
+      0,
+      0,
+      Buffer.concat([
+        refEntry('auxl', 2, [1]),
+        refEntry('cdsc', 3, [2]),
+        ...(exifBytes ? [refEntry('cdsc', 4, [1])] : []),
+      ])
+    );
+
+    const payloads = [primary.payload, depth.payload, xmp, ...(exifBytes ? [exifBytes] : [])];
+    const buildIloc = (offsets) => {
+      const items = payloads.map((payload, i) =>
+        Buffer.concat([
+          BE.u16(i + 1),
+          BE.u16(0), // data_reference_index
+          BE.u32(offsets[i]), // base_offset (4-byte base_offset_size)
+          BE.u16(1), // extent_count
+          BE.u32(0), // extent_offset
+          BE.u32(payload.length), // extent_length
+        ])
+      );
+      return fullBox('iloc', 0, 0, Buffer.concat([Buffer.from([0x44, 0x40]), BE.u16(payloads.length), ...items]));
+    };
+    const buildMeta = (offsets) =>
+      fullBox(
+        'meta',
+        0,
+        0,
+        Buffer.concat([primary.hdlr, pitm, buildIloc(offsets), iinf, iref, iprp])
+      );
+
+    const ftyp = box('ftyp', Buffer.concat([BE.ident('heic'), BE.u32(0), BE.ident('mif1heicmiaf')]));
+    const metaProbe = buildMeta(payloads.map(() => 0));
+    const payloadStart = ftyp.length + metaProbe.length + 8;
+    const offsets = [];
+    let cursor = payloadStart;
+    for (const payload of payloads) {
+      offsets.push(cursor);
+      cursor += payload.length;
+    }
+    const meta = buildMeta(offsets);
+    if (meta.length !== metaProbe.length) throw new Error('meta size drifted');
+    const mdat = box('mdat', Buffer.concat(payloads));
+    const out = Buffer.concat([ftyp, meta, mdat]);
+    writeFileSync(outPath, out);
+    console.log(`wrote ${outPath} (${out.length} bytes)`);
+  }
+
+  buildFixture({
+    outPath: join(here, 'portrait-depth.heic'),
+    primaryWidth: 128,
+    primaryHeight: 128,
+    depthWidth: 64,
+    depthHeight: 64,
+  });
+  buildFixture({
+    outPath: join(here, 'portrait-depth-exif6.heic'),
+    primaryWidth: 128,
+    primaryHeight: 96,
+    depthWidth: 64,
+    depthHeight: 48,
+    exif: { orientation: 6, make: 'Synthetic', model: 'PortraitFixture' },
+  });
+  buildFixture({
+    outPath: join(here, 'portrait-depth-irot90.heic'),
+    primaryWidth: 128,
+    primaryHeight: 96,
+    depthWidth: 64,
+    depthHeight: 48,
+    transform: { type: 'irot', rotationCCW: 90 },
+  });
+  buildFixture({
+    outPath: join(here, 'portrait-depth-imir.heic'),
+    primaryWidth: 128,
+    primaryHeight: 96,
+    depthWidth: 64,
+    depthHeight: 48,
+    transform: { type: 'imir', axis: 0 }, // vertical mirror
+  });
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }

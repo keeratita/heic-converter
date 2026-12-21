@@ -85,6 +85,29 @@ const FIXTURE_GOLDENS: Record<string, FixtureGolden> = {
     exifBytes: 0,
     rgbaSha256: '8eb4917c7234d4b44557fa1949965f516e7d3ea4f63f6ef0bce3abced20e09ad',
   },
+  // Synthetic Portrait orientation variants (same generator): EXIF-only
+  // Orientation 6 with Make/Model; shared irot 90 CCW; shared vertical imir.
+  'portrait-depth-exif6.heic': {
+    width: 128,
+    height: 96,
+    orientation: 6,
+    exifBytes: 82,
+    rgbaSha256: 'dcfac61ea62b848459bc7320a7449281cd3acc94b561ea6899371aeb63c894ce',
+  },
+  'portrait-depth-irot90.heic': {
+    width: 96,
+    height: 128,
+    orientation: null,
+    exifBytes: 0,
+    rgbaSha256: '81a49ff4918504e85a60b96787e349f2bb7e1be17d5f00ff03f2790e081d1a79',
+  },
+  'portrait-depth-imir.heic': {
+    width: 128,
+    height: 96,
+    orientation: null,
+    exifBytes: 0,
+    rgbaSha256: '5a073ec1b0a3391031b452a99b44948ebcdfe2ffe5a36deda3f1d925b56f5351',
+  },
   // Real iPhone 17 Pro Max capture: 24.5 MP tiled HEVC grid + `tmap` gain map
   // + Apple UDR aux items. GPS IFD zeroed in place by `zero-gps.mjs` (pixels
   // unaffected — this row is the proof); provenance in test/fixtures/README.md.

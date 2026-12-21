@@ -283,6 +283,37 @@ function pixelDiff(a, b) {
   return { changed, total };
 }
 
+function regionTotalDiff(a, b, predicate) {
+  let total = 0;
+  for (let y = 0; y < a.height; y++) {
+    for (let x = 0; x < a.width; x++) {
+      if (!predicate(x, y)) continue;
+      const o = (y * a.width + x) * 4;
+      for (let c = 0; c < 3; c++) total += Math.abs(a.data[o + c] - b.data[o + c]);
+    }
+  }
+  return total;
+}
+
+function jpegExifOrientation(bytes) {
+  const marker = [0x45, 0x78, 0x69, 0x66, 0x00, 0x00]; // "Exif\0\0"
+  const at = bytes.findIndex((_, i) => marker.every((b, j) => bytes[i + j] === b));
+  if (at < 0) throw new Error('JPEG output is missing the APP1 Exif marker');
+  const le = bytes[at + 6] === 0x49;
+  const u16 = (o) => (le ? bytes[o] | (bytes[o + 1] << 8) : (bytes[o] << 8) | bytes[o + 1]);
+  const u32 = (o) =>
+    le
+      ? ((bytes[o + 3] << 24) | (bytes[o + 2] << 16) | (bytes[o + 1] << 8) | bytes[o]) >>> 0
+      : ((bytes[o] << 24) | (bytes[o + 1] << 16) | (bytes[o + 2] << 8) | bytes[o + 3]) >>> 0;
+  const ifd0 = at + 6 + u32(at + 10);
+  const count = u16(ifd0);
+  for (let i = 0; i < count; i++) {
+    const entry = ifd0 + 2 + i * 12;
+    if (u16(entry) === 0x0112) return u16(entry + 8);
+  }
+  throw new Error('JPEG output EXIF has no orientation tag');
+}
+
 async function runPortraitTest() {
   const portraitBlob = await fetchFixture('portrait-depth.heic');
   const exampleBlob = await fetchFixture('example.heic');
@@ -359,6 +390,70 @@ async function runPortraitTest() {
     throw new Error(`stronger blur should not reduce difference: f/1.4 ${diff14.total} < f/2 ${diff2.total}`);
   }
 
+  // EXIF-only orientation: stored 128x96 + orientation 6 => display 96x128.
+  // Crop (display pixels) -> 64x32, maxWidth 40 -> 40x20; portrait blur and
+  // EXIF injection compose with the transform; orientation tag normalizes 1.
+  const exifBlob = await fetchFixture('portrait-depth-exif6.heic');
+  const exifOut = await convertHeic(exifBlob, {
+    to: 'jpeg',
+    quality: 1,
+    portrait: { aperture: 1.4 },
+    preserveExif: true,
+    crop: { x: 0, y: 0, width: 64, height: 32 },
+    maxWidth: 40,
+    background: '#000000',
+  });
+  const exifSize = await loadImageSize(exifOut);
+  if (exifSize.width !== 40 || exifSize.height !== 20) {
+    throw new Error(`EXIF portrait crop/resize dims: got ${exifSize.width}x${exifSize.height}, expected 40x20`);
+  }
+  const exifOutBytes = new Uint8Array(await exifOut.arrayBuffer());
+  if (exifOutBytes[0] !== 0xff || exifOutBytes[1] !== 0xd8) {
+    throw new Error('EXIF portrait output is not a JPEG');
+  }
+  if (jpegExifOrientation(exifOutBytes) !== 1) {
+    throw new Error('EXIF portrait output did not normalize orientation to 1');
+  }
+
+  // Container irot 90: libheif rotates primary (96x128) and depth (48x64)
+  // together; the rotated far band is the left side, so blur must change the
+  // left columns far more than the near right columns.
+  const irotBlob = await fetchFixture('portrait-depth-irot90.heic');
+  const irotBase = await loadPixels(await convertHeic(irotBlob, { to: 'png', nativeDecode: false }));
+  if (irotBase.width !== 96 || irotBase.height !== 128) {
+    throw new Error(`irot portrait default dims: got ${irotBase.width}x${irotBase.height}, expected 96x128`);
+  }
+  const irot16 = await loadPixels(
+    await convertHeic(irotBlob, { to: 'png', portrait: { aperture: 16 } })
+  );
+  const irot16Diff = pixelDiff(irotBase, irot16);
+  if (irot16Diff.total !== 0) {
+    throw new Error(`irot portrait f/16 changed the raster (${irot16Diff.total})`);
+  }
+  const irotBlur = await loadPixels(
+    await convertHeic(irotBlob, { to: 'png', portrait: { aperture: 1.4 } })
+  );
+  const irotLeft = regionTotalDiff(irotBase, irotBlur, (x) => x < 24);
+  const irotRight = regionTotalDiff(irotBase, irotBlur, (x) => x >= 72);
+  if (!(irotLeft > 0 && irotLeft > irotRight * 2)) {
+    throw new Error(`irot portrait blur misaligned: left ${irotLeft}, right ${irotRight}`);
+  }
+
+  // Vertical imir: both primary and depth flip; the far band is the bottom.
+  const imirBlob = await fetchFixture('portrait-depth-imir.heic');
+  const imirBase = await loadPixels(await convertHeic(imirBlob, { to: 'png', nativeDecode: false }));
+  if (imirBase.width !== 128 || imirBase.height !== 96) {
+    throw new Error(`imir portrait default dims: got ${imirBase.width}x${imirBase.height}, expected 128x96`);
+  }
+  const imirBlur = await loadPixels(
+    await convertHeic(imirBlob, { to: 'png', portrait: { aperture: 1.4 } })
+  );
+  const imirTop = regionTotalDiff(imirBase, imirBlur, (_x, y) => y < 24);
+  const imirBottom = regionTotalDiff(imirBase, imirBlur, (_x, y) => y >= 63);
+  if (!(imirBottom > 0 && imirBottom > imirTop * 2)) {
+    throw new Error(`imir portrait blur misaligned: top ${imirTop}, bottom ${imirBottom}`);
+  }
+
   const noDepthError = await convertHeic(exampleBlob, {
     to: 'png',
     portrait: { aperture: 2 },
@@ -385,6 +480,11 @@ async function runPortraitTest() {
     changedAt2: diff2.changed,
     totalDiffAt2: diff2.total,
     totalDiffAt14: diff14.total,
+    orientationComposed: true,
+    irotLeft,
+    irotRight,
+    imirTop,
+    imirBottom,
   };
 }
 
