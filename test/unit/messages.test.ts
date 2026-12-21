@@ -80,6 +80,13 @@ describe('Messages', () => {
       expect(Messages.DecoderInitFailed('boom')).toContain('Failed to initialize HEIC decoder: boom');
       expect(Messages.DecoderInitFailed('boom')).toContain('wasm-unsafe-eval');
       expect(Messages.RenderEncodeFailed('png', 'oops')).toContain('as png: oops');
+      expect(Messages.PortraitInvalid(0.5, 1.4, 16)).toBe(
+        'portrait.aperture must be a finite number between 1.4 and 16, got: 0.5'
+      );
+      expect(Messages.PortraitRequiresDepthDecoder).toContain('decodeDepth');
+      expect(Messages.PortraitDepthInvalid(0, 1, 0, 2)).toContain('got 0x1');
+      expect(Messages.PortraitChunkLoadFailed('boom')).toContain('dist/portrait-*.mjs');
+      expect(Messages.NoDepthMap).toContain('depth map');
       expect(Messages.ConcurrencyInvalid(0, 64)).toContain('between 1 and 64, got: 0');
       expect(Messages.InputsMustBeArray).toBe('Inputs must be an array of HEIC images');
       expect(Messages.ConvertManyItemFailed(2, 3, 'nope')).toBe(
@@ -130,6 +137,11 @@ describe('Messages', () => {
       expect(Messages.DecodeInputAllocFailed(1024)).toContain('1024 bytes');
       expect(Messages.GlueApiMissing('_malloc, HEAPU8')).toContain('missing required APIs (_malloc, HEAPU8)');
       expect(Messages.GlueApiMissing('_malloc')).toContain('same release');
+      expect(Messages.DepthDecoderUnsupported).toContain('decodeDepth');
+      expect(Messages.DepthDecodeFailedWithDetail('bad depth', 6)).toBe(
+        'HEIC depth decoding failed: bad depth (input: 6 bytes)'
+      );
+      expect(Messages.DepthDecodeHeaderInvalid(2, 0, 7, 6)).toContain('2x0, bit depth 7');
     });
   });
 

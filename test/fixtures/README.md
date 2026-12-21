@@ -50,3 +50,48 @@ the pinned `rgbaSha256` is the durable proof the surgery moved no pixels.
   hostile corpus to a multi-image container; the file is small, so the suite
   runtime concern that kept the 2.9 MB iPhone fixture out of the mutation
   corpus does not apply here.
+
+## `portrait-depth.heic` and orientation variants
+
+- **Source:** generated locally 2026-12-21 by
+  `node test/fixtures/make-portrait-fixtures.mjs` using the host `heif-enc`
+  (libheif 1.23.4) plus explicit ISO-BMFF assembly. Synthetic only — no
+  camera sample is committed. Rerunning the generator reproduces every file
+  byte-identically.
+- **Why they exist:** the fixtures exercise iPhone-style depth channels and
+  the renderer's orientation/transform alignment:
+  - `portrait-depth.heic` — 128×128 primary + 64×64 depth: 4:2:0 RGB primary,
+    8-bit monochrome `auxl` depth item with `auxC urn:mpeg:hevc:2015:auxid:2`,
+    SEI depth-representation info (uniform disparity, d-min 0.348389 /
+    d-max 0.655762), and a hidden `mime` XMP item (`cdsc` → depth) carrying
+    Apple's `apdi` scale plus `depthBlurEffect:SimulatedAperture` 2.8. The
+    depth plane is a top-to-bottom grayscale ramp (top far 0 → bottom near
+    255); the primary is a colored quadrant/stripe pattern.
+  - `portrait-depth-exif6.heic` — 128×96 stored primary + 64×48 depth, with
+    an Exif item (`cdsc` → primary) carrying Orientation 6, Make `Synthetic`,
+    Model `PortraitFixture` and no `irot`/`imir`. Exercises EXIF-only
+    orientation (display 96×128 after the EXIF rotation), EXIF preservation/
+    editing, and crop/resize/background composition with portrait blur.
+  - `portrait-depth-irot90.heic` — 128×96 coded primary + 64×48 coded depth,
+    both associated with one `irot` 90° CCW property (libheif rotates both:
+    decoded primary 96×128, decoded depth 48×64, depth ramp left far 0 →
+    right near 255). Exercises `irot` depth alignment.
+  - `portrait-depth-imir.heic` — 128×96 primary + 64×48 depth, both
+    associated with one vertical `imir` property (decoded depth top near 255
+    → bottom far 0). Exercises mirror alignment.
+  The non-square depth item is coded 64×64 with a `clap` clean-aperture
+  property cropping to 64×48; the generator preserves `clap` alongside
+  `hvcC`/`colr`/`ispe`/`pixi`/`auxC` property associations.
+- **sha256 as committed:**
+  - `portrait-depth.heic`: `502a1dc042ec9e2ac81d84854d2573a3bd8fe7f9a5090e9cd0ab41b02a967060` (2349 bytes)
+  - `portrait-depth-exif6.heic`: `0a812959f28a98c0576f682e50ce95990fab938b7d54a51bdfbcefadf63ad7ab` (2426 bytes)
+  - `portrait-depth-irot90.heic`: `99b3a0b4b5411f6cc84185f4b8e712f179408b2a92658b83447589b41cbc1d00` (2298 bytes)
+  - `portrait-depth-imir.heic`: `f85af378119bdde7de777e0fcd7bb6cd3faa6140a39f60699253a74149f0468e` (2298 bytes)
+- **Decode pins:** `portrait-depth.heic` is in `FIXTURE_GOLDENS` (128×128
+  primary, no Exif item, `imageCount: 1`, 64×64 depth — see
+  `portrait-depth.test.ts`); orientation variants are pinned in
+  `portrait-orientation.test.ts` and `convert.portrait-compose.test.ts`
+  (EXIF-only 128×96/orientation 6/depth 64×48; irot90 96×128/depth 48×64;
+  imir 128×96/depth 64×48 with mirrored ramp).
+  Regenerate only with `heif-enc` 1.23.x; a different encoder version may
+  change the HEVC bitstream bytes.

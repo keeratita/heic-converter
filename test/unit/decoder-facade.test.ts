@@ -25,6 +25,14 @@ vi.mock('../../src/wasm/wrapper', () => {
       async decodeAll(data: Uint8Array): Promise<Array<{ width: number; height: number; data: Uint8ClampedArray }>> {
         return [{ width: data.length, height: 1, data: new Uint8ClampedArray(4) }];
       }
+      async decodeDepth(data: Uint8Array): Promise<{
+        width: number;
+        height: number;
+        bitDepth: 8;
+        data: Uint8Array;
+      }> {
+        return { width: data.length, height: 1, bitDepth: 8, data: new Uint8Array([data.length]) };
+      }
       free(): void {}
     },
   };
@@ -41,6 +49,22 @@ describe('LibheifDecoder lazy facade', () => {
     await expect(decoder.initialize()).resolves.toBeUndefined();
     await expect(decoder.decode(new Uint8Array([1, 2]))).resolves.toMatchObject({ width: 2, height: 1 });
     await expect(decoder.decodeAll(new Uint8Array([1, 2, 3]))).resolves.toHaveLength(1);
+    await expect(decoder.decodeDepth(new Uint8Array([1, 2, 3, 4]))).resolves.toMatchObject({
+      width: 4,
+      height: 1,
+      bitDepth: 8,
+    });
     decoder.free();
+  });
+
+  it('rejects decodeDepth when free() runs during the lazy chunk load', async () => {
+    state.fail = false;
+    const decoder = new LibheifDecoder();
+    const pending = decoder.decodeDepth(new Uint8Array([1, 2]));
+    decoder.free();
+    await expect(pending).rejects.toMatchObject({
+      code: 'decode_failed',
+      message: 'Decoder was freed before decoding completed; call initialize() again.',
+    });
   });
 });

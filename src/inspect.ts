@@ -38,6 +38,24 @@ const HEIF_BRANDS = new Set([
 ]);
 const AVIF_BRANDS = new Set(['avif', 'avis']);
 
+/** Depth-channel summary reported by {@link HeicInfo.depth}. */
+export interface HeicDepthSummary {
+  /** Coded width of the depth auxiliary item (`ispe`). */
+  width: number;
+  /** Coded height of the depth auxiliary item (`ispe`). */
+  height: number;
+  /** First channel's `pixi` bit depth, when declared (usually 8). */
+  bitDepth?: number;
+  /** `apdi:FloatMinValue` from the depth item's XMP, when present. */
+  floatMinValue?: number;
+  /** `apdi:FloatMaxValue` from the depth item's XMP, when present. */
+  floatMaxValue?: number;
+  /** `depthBlurEffect:SimulatedAperture` (f/0.5–64), when recorded. */
+  simulatedAperture?: number;
+  /** `depthData:Accuracy` (e.g. `"relative"`), when present. */
+  accuracy?: string;
+}
+
 /** What {@link getHeicInfo} reports about a HEIC/HEIF container. */
 export interface HeicInfo {
   /**
@@ -80,6 +98,21 @@ export interface HeicInfo {
    * highlights are not tone-mapped.
    */
   hasGainMap: boolean;
+  /**
+   * True when an auxiliary item with a depth `auxC` type
+   * (`urn:mpeg:hevc:2015:auxid:2` or MIAF depth) is linked to the primary
+   * image via `auxl`. iPhone Portrait photos carry this disparity map; its
+   * pixels are accessible through `decodeHeicDepth()`.
+   */
+  hasDepth: boolean;
+  /**
+   * Structural + metadata summary of the depth auxiliary item, present when
+   * {@link HeicInfo.hasDepth} is true and the item's `ispe` is readable and
+   * non-zero (zero/missing `ispe` still reports `hasDepth: true` with `depth`
+   * undefined). XMP-derived fields are optional and fail-safe (malformed XMP
+   * omits them, never fails the peek).
+   */
+  depth?: HeicDepthSummary;
   /**
    * Shooting-metadata summary read from the Exif item during the same
    * whole-buffer signature scan that produces {@link HeicInfo.orientation} —

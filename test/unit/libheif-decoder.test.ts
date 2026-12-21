@@ -35,6 +35,20 @@ const mockState = vi.hoisted(() => {
     exif?: Uint8Array;
   }
 
+  interface DepthSuccess {
+    width: number;
+    height: number;
+    bitDepth?: 8 | 16;
+    data?: Uint8Array | Uint16Array;
+    stride?: number;
+    representation?: number;
+    dMin?: number;
+    dMax?: number;
+    zNear?: number;
+    zFar?: number;
+    xmp?: Uint8Array;
+  }
+
   const state = {
     heap: new Uint8Array(INITIAL_HEAP),
     cursor: RESERVE,
@@ -55,6 +69,11 @@ const mockState = vi.hoisted(() => {
     imageCount: vi.fn(),
     heicDecodeAt: vi.fn(),
     defaultHeicDecodeAt: null as unknown as (ptr: number, len: number, index: number) => number, // real mock assigned below
+    depth: null as DepthSuccess | string | null,
+    depthNullPtr: false,
+    depthDecode: vi.fn(),
+    depthResultFree: vi.fn(),
+    defaultDepthDecode: null as unknown as (ptr: number, len: number) => number, // real mock assigned below
     module: {} as Record<string, unknown>,
     reset: (): void => undefined,
     defaultHeicDecode: null as unknown as (ptr: number, len: number) => number, // real mock assigned below
@@ -172,6 +191,79 @@ const mockState = vi.hoisted(() => {
     return state.lastResultPtr;
   };
 
+  const serializeDepthOutcome = (outcome: DepthSuccess | string | null): number => {
+    if (outcome === null) {
+      // No-depth success result: width 0, error 0.
+      const at = alloc(80);
+      new DataView(state.heap.buffer, at, 80).setInt32(0, 0, true);
+      new DataView(state.heap.buffer, at, 80).setInt32(12, -1, true);
+      return at;
+    }
+    if (typeof outcome === 'string') {
+      const msg = new TextEncoder().encode(outcome);
+      const at = alloc(80);
+      const msgAt = msg.length > 0 ? alloc(msg.length) : 0;
+      if (msg.length > 0) state.heap.set(msg, msgAt);
+      const view = new DataView(state.heap.buffer, at, 80);
+      view.setInt32(12, -1, true);
+      view.setUint32(36, msgAt, true);
+      view.setUint32(40, msg.length, true);
+      return at;
+    }
+    const bitDepth = outcome.bitDepth ?? 8;
+    const bytesPerSample = bitDepth / 8;
+    const rowBytes = outcome.width * bytesPerSample;
+    const stride = outcome.stride ?? rowBytes;
+    let plane = 0;
+    if (outcome.data && outcome.data.length > 0) {
+      plane = alloc(stride * outcome.height);
+      for (let y = 0; y < outcome.height; y++) {
+        for (let x = 0; x < outcome.width; x++) {
+          const value = outcome.data[y * outcome.width + x];
+          const at = plane + y * stride + x * bytesPerSample;
+          if (bitDepth === 16) {
+            new DataView(state.heap.buffer).setUint16(at, value, true);
+          } else {
+            state.heap[at] = value;
+          }
+        }
+      }
+    }
+    let xmp = 0;
+    let xmpLen = 0;
+    if (outcome.xmp && outcome.xmp.length > 0) {
+      xmp = alloc(outcome.xmp.length);
+      xmpLen = outcome.xmp.length;
+      state.heap.set(outcome.xmp, xmp);
+    }
+    const at = alloc(80);
+    const view = new DataView(state.heap.buffer, at, 80);
+    view.setInt32(0, outcome.width, true);
+    view.setInt32(4, outcome.height, true);
+    view.setInt32(8, bitDepth, true);
+    view.setInt32(12, outcome.representation ?? -1, true);
+    let flags = 0;
+    if (outcome.zNear !== undefined) flags |= 1;
+    if (outcome.zFar !== undefined) flags |= 2;
+    if (outcome.dMin !== undefined) flags |= 4;
+    if (outcome.dMax !== undefined) flags |= 8;
+    view.setUint32(16, flags, true);
+    view.setUint32(20, plane, true);
+    view.setUint32(24, stride, true);
+    view.setUint32(28, xmp, true);
+    view.setUint32(32, xmpLen, true);
+    if (outcome.dMin !== undefined) view.setFloat64(48, outcome.dMin, true);
+    if (outcome.dMax !== undefined) view.setFloat64(56, outcome.dMax, true);
+    if (outcome.zNear !== undefined) view.setFloat64(64, outcome.zNear, true);
+    if (outcome.zFar !== undefined) view.setFloat64(72, outcome.zFar, true);
+    return at;
+  };
+
+  const defaultDepthDecode = (): number => {
+    if (state.depthNullPtr) return 0;
+    return serializeDepthOutcome(state.depth);
+  };
+
   const defaultHeicDecode = (ptr: number, len: number): number => {
     const bytes = state.heap.slice(ptr, ptr + len);
     const outcome = state.decode(bytes, fireProgress) as Success | string | null | undefined;
@@ -201,13 +293,17 @@ const mockState = vi.hoisted(() => {
   state.imageCount = vi.fn(defaultImageCount);
   state.heicDecodeAt = vi.fn(defaultHeicDecodeAt);
   state.defaultHeicDecodeAt = defaultHeicDecodeAt;
+  state.depthDecode = vi.fn(defaultDepthDecode);
+  state.defaultDepthDecode = defaultDepthDecode;
   state.module = {
     _malloc: state.malloc,
     _free: state.free,
     _heic_decode: state.heicDecode,
+    _heic_decode_depth: state.depthDecode,
     _heic_image_count: state.imageCount,
     _heic_decode_at: state.heicDecodeAt,
     _heic_result_free: state.resultFree,
+    _heic_depth_result_free: state.depthResultFree,
     HEAPU8: state.heap,
     __progressCb: null,
   };
@@ -218,6 +314,8 @@ const mockState = vi.hoisted(() => {
     state.count = 1;
     state.multi = null;
     state.atProgress = null;
+    state.depth = null;
+    state.depthNullPtr = false;
     state.module.HEAPU8 = state.heap;
     state.module.__progressCb = null;
   };
@@ -249,6 +347,9 @@ describe('LibheifDecoder (mocked glue)', () => {
     mockState.state.heicDecodeAt.mockReset();
     mockState.state.heicDecodeAt.mockImplementation(mockState.state.defaultHeicDecodeAt);
     mockState.state.resultFree.mockReset();
+    mockState.state.depthDecode.mockReset();
+    mockState.state.depthDecode.mockImplementation(mockState.state.defaultDepthDecode);
+    mockState.state.depthResultFree.mockReset();
   });
 
   describe('Initialization', () => {
@@ -1483,5 +1584,260 @@ describe('LibheifDecoder (mocked glue) - exif reporting', () => {
   it('omits blocks too short to carry a marker plus a minimal TIFF header', async () => {
     expect((await decodeWithExif(new Uint8Array(13))).exif).toBeUndefined();
     expect((await decodeWithExif(new Uint8Array(14))).exif).toBeInstanceOf(Uint8Array);
+  });
+});
+
+describe('LibheifDecoder (mocked glue) - depth decoding', () => {
+  beforeEach(() => {
+    mockState.factory.mockReset();
+    mockState.factory.mockResolvedValue(mockState.state.module);
+    mockState.state.reset();
+    mockState.state.malloc.mockReset();
+    mockState.state.malloc.mockImplementation(() => INPUT_SLOT);
+    mockState.state.free.mockReset();
+    mockState.state.depthDecode.mockReset();
+    mockState.state.depthDecode.mockImplementation(mockState.state.defaultDepthDecode);
+    mockState.state.depthResultFree.mockReset();
+  });
+
+  const setup = async (): Promise<LibheifDecoder> => {
+    const decoder = new LibheifDecoder();
+    await decoder.initialize();
+    return decoder;
+  };
+
+  it('copies an 8-bit depth plane, stride-aware, plus representation and XMP fields', async () => {
+    mockState.state.depth = {
+      width: 3,
+      height: 2,
+      bitDepth: 8,
+      stride: 4,
+      data: new Uint8Array([1, 2, 3, 4, 5, 6]),
+      representation: 1,
+      zNear: 0.2,
+      zFar: 5,
+      dMin: 0.3,
+      dMax: 0.7,
+      xmp: new TextEncoder().encode(
+        '<apdi:FloatMinValue>0.3</apdi:FloatMinValue><apdi:FloatMaxValue>0.7</apdi:FloatMaxValue>' +
+          '<depthBlurEffect:SimulatedAperture>2.8</depthBlurEffect:SimulatedAperture>'
+      ),
+    };
+    const decoder = await setup();
+    const data = new Uint8Array([1, 2, 3, 4]);
+    const depth = await decoder.decodeDepth(data);
+    expect(depth).toEqual({
+      width: 3,
+      height: 2,
+      bitDepth: 8,
+      data: new Uint8Array([1, 2, 3, 4, 5, 6]),
+      representation: 'uniform-disparity',
+      zNear: 0.2,
+      zFar: 5,
+      dMin: 0.3,
+      dMax: 0.7,
+      scale: { floatMinValue: 0.3, floatMaxValue: 0.7 },
+      simulatedAperture: 2.8,
+    });
+    // Owned copy, not a heap view; result freed exactly once.
+    expect((depth!.data as Uint8Array).buffer).not.toBe(mockState.state.heap.buffer);
+    expect(mockState.state.depthResultFree).toHaveBeenCalledTimes(1);
+    expect(mockState.state.free).toHaveBeenCalledTimes(1);
+  });
+
+  it('copies 16-bit depth samples and maps every representation string', async () => {
+    for (const [rep, name] of [
+      [0, 'uniform-inverse-z'],
+      [1, 'uniform-disparity'],
+      [2, 'uniform-z'],
+      [3, 'nonuniform-disparity'],
+      [9, undefined],
+      [-1, undefined],
+    ] as const) {
+      mockState.state.heap = new Uint8Array(64 * 1024);
+      mockState.state.cursor = 256;
+      mockState.state.module.HEAPU8 = mockState.state.heap;
+      mockState.state.depth = {
+        width: 2,
+        height: 2,
+        bitDepth: 16,
+        stride: 6,
+        data: new Uint16Array([10, 20, 30, 40]),
+        representation: rep,
+      };
+      const decoder = await setup();
+      const depth = await decoder.decodeDepth(new Uint8Array([1]));
+      expect(depth!.bitDepth).toBe(16);
+      expect(depth!.data).toBeInstanceOf(Uint16Array);
+      expect(Array.from(depth!.data)).toEqual([10, 20, 30, 40]);
+      expect(depth!.representation).toBe(name);
+      expect(depth!.scale).toBeUndefined();
+      expect(depth!.simulatedAperture).toBeUndefined();
+    }
+  });
+
+  it('returns null for the empty no-depth result and frees it', async () => {
+    mockState.state.depth = null;
+    const decoder = await setup();
+    expect(await decoder.decodeDepth(new Uint8Array([1]))).toBeNull();
+    expect(mockState.state.depthResultFree).toHaveBeenCalledTimes(1);
+  });
+
+  it('maps depth error results to sanitized decode_failed and frees them', async () => {
+    mockState.state.depth = 'bad\u0001detail';
+    const decoder = await setup();
+    const error = await decoder.decodeDepth(new Uint8Array([1, 2])).catch((e) => e);
+    expect(error).toBeInstanceOf(HeicConverterError);
+    expect(error.code).toBe('decode_failed');
+    expect(error.message).toContain('bad detail');
+    expect(error.message).toContain('2 bytes');
+    expect(mockState.state.depthResultFree).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects invalid header dimensions/bit depth defensively', async () => {
+    mockState.state.depth = { width: 2, height: 0, data: new Uint8Array(0) };
+    const decoder = await setup();
+    await expect(decoder.decodeDepth(new Uint8Array([1]))).rejects.toMatchObject({
+      code: 'decode_failed',
+    });
+
+    mockState.state.depth = {
+      width: 2,
+      height: 2,
+      bitDepth: 32 as unknown as 8,
+      data: new Uint8Array(4),
+    };
+    const decoder2 = await setup();
+    await expect(decoder2.decodeDepth(new Uint8Array([1]))).rejects.toMatchObject({
+      code: 'decode_failed',
+    });
+  });
+
+  it('faults the instance on a null result and retires it', async () => {
+    mockState.state.depthNullPtr = true;
+    const decoder = await setup();
+    await expect(decoder.decodeDepth(new Uint8Array([1, 2, 3]))).rejects.toMatchObject({
+      code: 'decode_failed',
+    });
+    expect(isDecoderPoisoned(decoder)).toBe(true);
+  });
+
+  it('contains progress callback throws and still releases the result', async () => {
+    mockState.state.depth = {
+      width: 2,
+      height: 2,
+      data: new Uint8Array([1, 2, 3, 4]),
+    };
+    mockState.state.depthDecode.mockImplementation((ptr, len) => {
+      const cb = mockState.state.module.__progressCb as ((p: number) => void) | null;
+      cb?.(50);
+      return mockState.state.defaultDepthDecode(ptr, len);
+    });
+    const decoder = await setup();
+    const error = await decoder
+      .decodeDepth(new Uint8Array([1]), () => {
+        throw new Error('host boom');
+      })
+      .catch((e) => e);
+    expect(error).toMatchObject({ code: 'progress_callback_failed' });
+    expect(mockState.state.depthResultFree).toHaveBeenCalledTimes(1);
+    expect(mockState.state.free).toHaveBeenCalledTimes(1);
+  });
+
+  it('swallows cleanup faults after a successful copy', async () => {
+    mockState.state.depth = { width: 1, height: 1, data: new Uint8Array([9]) };
+    mockState.state.depthResultFree.mockImplementation(() => {
+      throw new Error('cleanup trap');
+    });
+    const decoder = await setup();
+    const depth = await decoder.decodeDepth(new Uint8Array([1]));
+    expect(depth?.data[0]).toBe(9);
+  });
+
+  it('reports the new depth exports as required glue APIs', async () => {
+    mockState.factory.mockResolvedValue({
+      ...mockState.state.module,
+      _heic_decode_depth: undefined,
+    });
+    const decoder = new LibheifDecoder();
+    await expect(decoder.initialize()).rejects.toMatchObject({
+      code: 'decoder_init_failed',
+      message: expect.stringContaining('_heic_decode_depth'),
+    });
+    mockState.factory.mockResolvedValue({
+      ...mockState.state.module,
+      _heic_depth_result_free: undefined,
+    });
+    const decoder2 = new LibheifDecoder();
+    await expect(decoder2.initialize()).rejects.toMatchObject({
+      code: 'decoder_init_failed',
+      message: expect.stringContaining('_heic_depth_result_free'),
+    });
+  });
+
+  it('reuses an already-initialized module for decodeDepth', async () => {
+    mockState.state.depth = { width: 1, height: 1, data: new Uint8Array([4]) };
+    const decoder = new LibheifDecoder();
+    await decoder.initialize();
+    await decoder.decodeDepth(new Uint8Array([1]));
+    expect(mockState.factory).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects when freed while the module is loading', async () => {
+    let resolveFactory: ((module: unknown) => void) | undefined;
+    mockState.factory.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveFactory = resolve;
+        })
+    );
+
+    const decoder = new LibheifDecoder();
+    const decoding = decoder.decodeDepth(new Uint8Array([1, 2]));
+    const settled = decoding.catch((e) => e);
+    await new Promise((r) => setTimeout(r, 0)); // let the glue import reach the factory
+
+    decoder.free(); // abandons the in-flight load
+    resolveFactory!(mockState.state.module);
+
+    const error = await settled;
+    expect(error.code).toBe('decode_failed');
+    expect(error.message).toContain('Decoder was freed before decoding completed');
+    expect(mockState.state.depthDecode).not.toHaveBeenCalled();
+  });
+
+  it('reports an allocation failure without freeing and covers the no-input cleanup branch', async () => {
+    mockState.state.malloc.mockReturnValue(0);
+    const decoder = await setup();
+    const error = await decoder.decodeDepth(new Uint8Array([1])).catch((e) => e);
+    expect(error.code).toBe('decode_failed');
+    expect(error.message).toContain('Failed to allocate');
+    expect(mockState.state.free).not.toHaveBeenCalled();
+  });
+
+  it('omits scale or simulatedAperture independently when only one is present in XMP', async () => {
+    mockState.state.depth = {
+      width: 1,
+      height: 1,
+      data: new Uint8Array([1]),
+      xmp: new TextEncoder().encode(
+        '<depthBlurEffect:SimulatedAperture>2.8</depthBlurEffect:SimulatedAperture>'
+      ),
+    };
+    const decoder = await setup();
+    const onlyAperture = await decoder.decodeDepth(new Uint8Array([1]));
+    expect(onlyAperture?.scale).toBeUndefined();
+    expect(onlyAperture?.simulatedAperture).toBe(2.8);
+
+    mockState.state.depth = {
+      width: 1,
+      height: 1,
+      data: new Uint8Array([1]),
+      xmp: new TextEncoder().encode('<apdi:FloatMinValue>0.4</apdi:FloatMinValue>'),
+    };
+    const decoder2 = await setup();
+    const onlyScale = await decoder2.decodeDepth(new Uint8Array([1]));
+    expect(onlyScale?.scale).toEqual({ floatMinValue: 0.4 });
+    expect(onlyScale?.simulatedAperture).toBeUndefined();
   });
 });

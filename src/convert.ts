@@ -28,6 +28,7 @@ import type {
   ConvertManyOptions,
   ConvertOptions,
   ConvertResult,
+  DecodedDepth,
   DecodedImage,
   HeicInput,
   IHeicDecoder,
@@ -223,6 +224,21 @@ export async function convertHeic<S extends OutputShape = 'blob'>(
 ): Promise<ConvertResult<S>> {
   // 1. Validate options first so invalid values fail before any I/O or decode.
   const format = options?.to ?? 'jpeg';
+  function rethrowRenderError(error: unknown): never {
+    // Pass library errors through unchanged so their specific code
+    // (invalid_crop, format_unsupported, ...) survives; wrap anything else.
+    if (error instanceof HeicConverterError) {
+      throw error;
+    }
+    throw new HeicConverterError(
+      'render_encode_failed',
+      Messages.RenderEncodeFailed(
+        format,
+        error instanceof Error ? error.message : String(error)
+      ),
+      { cause: error }
+    );
+  }
   validateConvertOptions(options);
   // Probe the environment before the expensive WASM load so the error names
   // the real cause (no canvas), and run the AVIF probe here too — unsupported
@@ -305,6 +321,26 @@ export async function convertHeic<S extends OutputShape = 'blob'>(
       decoded = await initAndDecode(decoder);
     }
 
+    // Cancellation during the primary decode must not pay for a depth decode
+    // (or let a depth error mask `aborted`).
+    throwIfAborted(signal);
+
+    // Portrait needs the depth auxiliary channel from the same decoder before
+    // it is released; the depth plane is an owned copy that survives free().
+    // Decoded without progress events so the primary's withheld 100% gate
+    // stays monotonic.
+    let decodedDepth: DecodedDepth | null = null;
+    if (options?.portrait !== undefined) {
+      // validateConvertOptions already rejected an injected decoder without
+      // decodeDepth; the bundled LibheifDecoder always implements it.
+      const decodeDepth = decoder.decodeDepth!;
+      decodedDepth = await decodeDepth.call(decoder, buffer);
+      throwIfAborted(signal);
+      if (decodedDepth === null) {
+        throw new HeicConverterError('no_depth', Messages.NoDepthMap);
+      }
+    }
+
     // Pixel data is heap-independent (see LibheifDecoder), so freeing the
     // decoder here is safe.
     freeDecoder();
@@ -314,7 +350,39 @@ export async function convertHeic<S extends OutputShape = 'blob'>(
     // injection stage expect a boolean, so coerce once here.
     const preserveExif = options?.preserveExif === true || options?.preserveExif === 'safe';
 
-    // 4b. Apply EXIF rewrites/strips before render+inject. `'safe'` rides the
+    // 4b. Portrait depth-driven blur runs on stored pixels before orientation,
+    // crop, resize, and encode, so the depth map stays aligned with the primary
+    // and the existing transform stage handles display geometry. The renderer
+    // is a lazy chunk loaded only when the option is requested.
+    if (options?.portrait !== undefined && decodedDepth !== null) {
+      let portraitModule: typeof import('./render/portrait');
+      try {
+        portraitModule = await import('./render/portrait');
+      } catch (cause) {
+        throw new HeicConverterError(
+          'module_load_failed',
+          /* v8 ignore next 1 -- hosts reject dynamic imports with Errors; the String(cause) arm is unreproducible */
+          Messages.PortraitChunkLoadFailed(cause instanceof Error ? cause.message : String(cause)),
+          { cause }
+        );
+      }
+      throwIfAborted(signal);
+      try {
+        const blurred = portraitModule.applyPortraitBlur(
+          { data: decoded.data, width: decoded.width, height: decoded.height },
+          decodedDepth,
+          // Only library-owned decoders hand us a disposable buffer; an injected
+          // decoder may retain and reuse its DecodedImage across calls.
+          { aperture: options.portrait.aperture, inPlace: ownsDecoder }
+        );
+        decoded = { ...decoded, data: blurred };
+      } catch (error) {
+        rethrowRenderError(error);
+      }
+    }
+    throwIfAborted(signal);
+
+    // 4c. Apply EXIF rewrites/strips before render+inject. `'safe'` rides the
     // same pre-pass with the `{ strip: ['gps', 'serial'] }` preset (merged in
     // `resolveExifEdits`); a plain `preserveExif: true` without `exif` hits
     // the same path with an empty spec and keeps the original block. The gate
@@ -381,19 +449,7 @@ export async function convertHeic<S extends OutputShape = 'blob'>(
         ...renderTail
       );
     } catch (error) {
-      // Pass library errors through unchanged so their specific code
-      // (invalid_crop, format_unsupported, ...) survives; wrap anything else.
-      if (error instanceof HeicConverterError) {
-        throw error;
-      }
-      throw new HeicConverterError(
-        'render_encode_failed',
-        Messages.RenderEncodeFailed(
-          format,
-          error instanceof Error ? error.message : String(error)
-        ),
-        { cause: error }
-      );
+      rethrowRenderError(error);
     }
     // Aborted conversions must not report completion: check cancellation
     // before releasing the withheld 100%.

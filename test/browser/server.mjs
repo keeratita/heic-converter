@@ -30,11 +30,9 @@ const MIME_TYPES = {
 // payload).
 const COMPRESSIBLE_EXTENSIONS = new Set(['.html', '.css', '.js', '.mjs', '.wasm', '.svg', '.json']);
 
-// Exact-match routes (URL path -> file on disk).
+// Exact-match routes (URL path -> file on disk). The legacy standalone
+// sandbox index page was removed; `/` and `/index.html` redirect to the demo.
 const EXACT_ROUTES = new Map([
-  ['/', path.join(__dirname, 'index.html')],
-  ['/index.html', path.join(__dirname, 'index.html')],
-  ['/sandbox.js', path.join(__dirname, 'sandbox.js')],
   ['/api-test.html', path.join(__dirname, 'api-test.html')],
   ['/api-test.js', path.join(__dirname, 'api-test.js')],
   ['/webkit-native.html', path.join(__dirname, 'webkit-native.html')],
@@ -42,6 +40,7 @@ const EXACT_ROUTES = new Map([
   // N7 measurement-gate harness (one-shot; `node test/browser/measure-n7.mjs`).
   ['/measure-n7.html', path.join(__dirname, 'measure-n7.html')],
   ['/measure-n7.js', path.join(__dirname, 'measure-n7.js')],
+  ['/measure-portrait.html', path.join(__dirname, 'measure-portrait.html')],
   // IIFE/CDN E2E (classic-script load of dist/index.iife.js under the sandbox CSP).
   ['/iife.html', path.join(__dirname, 'iife.html')],
   ['/iife-e2e.js', path.join(__dirname, 'iife-e2e.js')],
@@ -90,8 +89,13 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  // Canonicalize so the demo's relative assets resolve under `/demo/`
-  // (see the `/demo/` route note).
+  // Root and the retired legacy index both land on the demo. `/demo` then
+  // canonicalizes to `/demo/` so the demo's relative assets resolve under it.
+  if (reqUrl === '/' || reqUrl === '/index.html') {
+    res.writeHead(302, { Location: '/demo' });
+    res.end();
+    return;
+  }
   if (reqUrl === '/demo') {
     res.writeHead(302, { Location: '/demo/' });
     res.end();
@@ -194,6 +198,6 @@ const server = http.createServer((req, res) => {
 server.listen(PORT, '127.0.0.1', () => {
   console.log(`\n🚀 CSP Sandbox Server running at: http://localhost:${PORT}`);
   console.log(`🔒 Content-Security-Policy is active.`);
-  console.log(`📂 Serving sandbox from: test/browser/index.html`);
+  console.log(`📂 Serving the demo from docs/index.html at /demo/ (root redirects there)`);
   console.log(`Press Ctrl+C to stop.\n`);
 });

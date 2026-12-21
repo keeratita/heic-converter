@@ -23,8 +23,10 @@ const isCI = !!process.env.CI;
 // module (convert, inspect, livp, decode, the real WASM wrapper) sits behind a
 // dynamic import, so the eager graph is only the exported wrapper functions,
 // the lazy LibheifDecoder facade, constants, and the error class. Measured
-// 2026-12-21: ESM 2,357 B raw / 1,064 gz, CJS 2,607 B raw / 1,055 gz — more
-// than 10× smaller than the pre-refactor 31,220/33,276 B raw and
+// 2026-12-21 pre-Portrait: ESM 2,357 B raw / 1,064 gz, CJS 2,607 B raw /
+// 1,055 gz; after Portrait depth (`decodeHeicDepth` facade method + types,
+// no eager implementation): ESM 2,282 B raw / 877 gz, CJS 2,419 B / 878 gz —
+// more than 10× smaller than the pre-refactor 31,220/33,276 B raw and
 // 11,470/11,505 gz (the 10× test: budget ≤ 33,500 / 10 and gzip ≤ 1,150).
 // `EAGER_GZ_BUDGET_BYTES` pins the gzip axis too; the raw budget alone would
 // let a whitespace-friendly refactor hide a gzip regression.
@@ -61,6 +63,9 @@ const DEFERRED_MODULES: Array<{ prefix: string; min: number }> = [
   // The budget search is tiny (~270 B raw) — a floor above the sub-200 B
   // hoist-stub size, below the real chunk, with room for the ±30 B build jitter.
   { prefix: 'encode-budget', min: 220 },
+  // The Portrait depth-blur renderer (~4.2 KB raw) is fetched only when
+  // `portrait` is requested.
+  { prefix: 'portrait', min: DEFERRED_CHUNK_MIN_BYTES },
 ];
 
 // Deliberately loose (~15-20%): catches a dropped build flag, not version drift
@@ -102,14 +107,33 @@ const DEFERRED_MODULES: Array<{ prefix: string; min: number }> = [
 const GLUE_MAX_BYTES = 14_000;
 const GLUE_MAX_GZ = 6_000;
 const WASM_MAX_GZ = 300_000;
-const FIRST_DECODE_MAX_GZ = 300_000;
-// IIFE/CDN artifact ceilings. Measured 2026-12-19: 69,657 raw / 23,551 gz —
-// every lazy module INLINED (esbuild IIFE cannot emit chunk files). The
-// headroom (~7.7% raw / ~10% gz) catches a module addition or a lost
-// minification; the artifact is a single-file CDN drop, so its ceilings are
+// First-decode payload (eager facade + static closure of convert-* + glue +
+// WASM, gzipped). The pre-Portrait baseline was 246,768 gz measured on node
+// 26.12.1; Portrait depth support plus review hardening grew it by an accepted
+// 7,830 gz to 254,598 (measured on node 26.12.1): +3,464 gz WASM (the 80-byte
+// DepthResult ABI, libheif depth-channel handling, and security hardening in
+// the single binary), +35 gz glue (two new exports), and +4,331 gz in the
+// shared lazy JS closure (wrapper depth decode + XMP parser,
+// validation/strategy/convert orchestration). The default
+// `decodeHeicDepth`/`portrait` APIs themselves stay dynamic; `portrait-*` is
+// asserted absent from the first-decode file set below. The 3,000 gz allowance
+// above the local measurement covers node/zlib-version drift for the ~635 KB
+// WASM (CI runs .nvmrc 26.8.1; the same WASM measured ~2.1 KB larger there).
+const PRE_PORTRAIT_FIRST_DECODE_GZ = 246_768;
+const ACCEPTED_PORTRAIT_FIRST_DECODE_GROWTH_GZ = 7_830;
+const NODE_ZLIB_DRIFT_ALLOWANCE_GZ = 3_000;
+const FIRST_DECODE_MAX_GZ =
+  PRE_PORTRAIT_FIRST_DECODE_GZ +
+  ACCEPTED_PORTRAIT_FIRST_DECODE_GROWTH_GZ +
+  NODE_ZLIB_DRIFT_ALLOWANCE_GZ; // 257,598
+// IIFE/CDN artifact ceilings. Measured 2026-12-21 after Portrait depth support
+// (`decodeHeicDepth`, depth-summary walker, lazy `portrait-*` renderer inlined):
+// 87,601 raw / 28,847 gz — every lazy module INLINED (esbuild IIFE cannot emit
+// chunk files). The headroom (~5% raw / ~7% gz) catches a module addition or a
+// lost minification; the artifact is a single-file CDN drop, so its ceilings are
 // deliberately looser than the per-chunk ones.
-const IIFE_MAX_BYTES = 75_000;
-const IIFE_MAX_GZ = 26_000;
+const IIFE_MAX_BYTES = 92_000;
+const IIFE_MAX_GZ = 31_000;
 
 function chunkFile(prefix: string, ext = '.mjs'): string {
   // tsup chunk names are `<prefix>-<8-char hash><ext>`; pin the hash shape so
@@ -440,11 +464,18 @@ describe.skipIf(!isBuilt && !isCI)('bundle boundaries (requires npm run build)',
     // when native-first tries and falls back, so it is not part of this floor.
     const convertRuntime = staticGraph(chunkFile('convert'), ESM_DEP);
     const firstDecodeFiles = new Set([...eagerGraph().keys(), ...convertRuntime.keys()]);
+    expect(
+      firstDecodeFiles.has(chunkFile('portrait')),
+      'the Portrait renderer must stay out of the default first-decode closure'
+    ).toBe(false);
     const firstDecode =
       [...firstDecodeFiles].reduce((n, f) => n + gzOf(f), 0) + gzOf(glue) + gzOf('heic-decoder.wasm');
     expect(
       firstDecode,
-      `first-decode payload is ${firstDecode} gz (budget ${FIRST_DECODE_MAX_GZ})`
+      `first-decode payload is ${firstDecode} gz (budget ${FIRST_DECODE_MAX_GZ}: ` +
+        `${PRE_PORTRAIT_FIRST_DECODE_GZ} pre-Portrait baseline + ` +
+        `${ACCEPTED_PORTRAIT_FIRST_DECODE_GROWTH_GZ} accepted growth + ` +
+        `${NODE_ZLIB_DRIFT_ALLOWANCE_GZ} zlib drift)`
     ).toBeLessThan(FIRST_DECODE_MAX_GZ);
   });
 });

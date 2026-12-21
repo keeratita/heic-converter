@@ -27,6 +27,7 @@ import {
   convertManyInWorker,
   decodeHeic,
   decodeHeicAll,
+  decodeHeicDepth,
   getHeicInfo,
   heicFromLivp,
   isHeic,
@@ -66,8 +67,9 @@ describe('public entry chunk-load failures', () => {
     await expectModuleLoadFailure(heicFromLivp(INPUT), 'livp');
   });
 
-  it('maps the raw-decode module failure for both raw-decode entry points', async () => {
+  it('maps the raw-decode module failure for the raw-decode entry points', async () => {
     await expectModuleLoadFailure(decodeHeic(INPUT), 'decode');
     await expectModuleLoadFailure(decodeHeicAll(INPUT), 'decode');
+    await expectModuleLoadFailure(decodeHeicDepth(INPUT), 'decode');
   });
 });

@@ -256,6 +256,11 @@
             line-height: 1.5;
         }
 
+        .portrait-note {
+            margin-top: 8px;
+            margin-bottom: 0;
+        }
+
         /* Visually hidden but still rendered: Safari refuses to open the
            picker for display:none inputs, and role=button clicks are treated
            as untrusted gestures on WebKit. */
@@ -354,6 +359,28 @@
                     </select>
                 </div>
             </div>
+
+            <div class="row">
+                <div>
+                    <label for="portraitMode">Portrait depth blur</label>
+                    <select id="portraitMode" disabled aria-describedby="portraitHelp portraitNote">
+                        <option value="off" selected>Off (stored image)</option>
+                        <option value="on">Add depth-driven blur</option>
+                    </select>
+                </div>
+                <div>
+                    <label for="portraitAperture">Target aperture: <span id="portraitApertureVal">f/2.8</span></label>
+                    <input id="portraitAperture" type="range" min="1.4" max="16" step="0.1" value="2.8" disabled
+                        aria-valuetext="f/2.8" aria-describedby="portraitHelp portraitNote">
+                </div>
+            </div>
+            <p id="portraitHelp" class="foot portrait-note">
+                Lower f-numbers add more blur; f/16 leaves the stored image unchanged. Blur already baked into the photo
+                cannot be reduced.
+            </p>
+            <p id="portraitNote" class="foot portrait-note" aria-live="polite">
+                Drop an iPhone Portrait HEIC with a depth map to add depth-driven background blur.
+            </p>
 
             <div class="row single-col">
                 <button id="convert" disabled>Convert image</button>

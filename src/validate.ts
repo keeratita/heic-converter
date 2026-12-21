@@ -1,7 +1,7 @@
 import { Messages } from './messages/core';
 import { HeicConverterError } from './errors';
 import { SUPPORTED_FORMATS } from './types';
-import type { CropOptions, ExifEditOptions, ImageFormat, ResizeOptions } from './types';
+import type { CropOptions, ExifEditOptions, IHeicDecoder, ImageFormat, PortraitOptions, ResizeOptions } from './types';
 
 /**
  * Option validators shared by `index.ts` (`convertHeic`/`convertMany`) and
@@ -21,6 +21,10 @@ import type { CropOptions, ExifEditOptions, ImageFormat, ResizeOptions } from '.
  */
 export const MAX_BATCH_CONCURRENCY = 64;
 
+/** Portrait simulated f-stop range accepted by `portrait.aperture`. */
+export const PORTRAIT_MIN_APERTURE = 1.4;
+export const PORTRAIT_MAX_APERTURE = 16;
+
 /** Validates every per-conversion option shared by all four entry points. */
 export function validateConvertOptions(options?: {
   to?: ImageFormat;
@@ -35,6 +39,8 @@ export function validateConvertOptions(options?: {
   colorSpace?: 'srgb' | 'display-p3';
   background?: string;
   exif?: ExifEditOptions;
+  portrait?: PortraitOptions;
+  decoder?: IHeicDecoder | null;
   maxWidth?: number;
   maxHeight?: number;
   scale?: number;
@@ -61,6 +67,7 @@ export function validateConvertOptions(options?: {
   validateNativeDecode(options?.nativeDecode);
   validateColorSpace(options?.colorSpace);
   validateBackground(options?.background);
+  validatePortrait(options?.portrait, options?.decoder);
   // `validateResize` no-ops when no knob is set — a "does any knob exist"
   // pre-check would duplicate that knowledge at every call site.
   validateResize(options);
@@ -172,6 +179,49 @@ function validateBackground(value: unknown): void {
   if (value !== undefined && (typeof value !== 'string' || value.length === 0)) {
     throw new HeicConverterError('invalid_input', Messages.BackgroundInvalid(value));
   }
+}
+
+/**
+ * Shared depth-capability check for the injected-decoder paths: `null` and
+ * `undefined` mean "no injected decoder" (a fresh LibheifDecoder is used);
+ * any other decoder must implement `decodeDepth`. Kept here so
+ * `validateConvertOptions` (portrait) and `decodeHeicDepth` enforce the same
+ * rule before any input I/O.
+ */
+export function validateDepthCapableDecoder(
+  decoder: IHeicDecoder | null | undefined,
+  message: string
+): void {
+  if (decoder != null && typeof decoder.decodeDepth !== 'function') {
+    throw new HeicConverterError('invalid_input', message);
+  }
+}
+
+// Validates the whole `portrait` object up front (before input I/O): a plain
+// object with a finite numeric aperture inside the simulated f-stop range.
+function validatePortrait(value: unknown, decoder: IHeicDecoder | null | undefined): void {
+  if (value === undefined) return;
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new HeicConverterError(
+      'invalid_input',
+      Messages.PortraitInvalid(value, PORTRAIT_MIN_APERTURE, PORTRAIT_MAX_APERTURE)
+    );
+  }
+  const aperture = (value as { aperture?: unknown }).aperture;
+  if (
+    typeof aperture !== 'number' ||
+    !Number.isFinite(aperture) ||
+    aperture < PORTRAIT_MIN_APERTURE ||
+    aperture > PORTRAIT_MAX_APERTURE
+  ) {
+    throw new HeicConverterError(
+      'invalid_input',
+      Messages.PortraitInvalid(aperture, PORTRAIT_MIN_APERTURE, PORTRAIT_MAX_APERTURE)
+    );
+  }
+  // An injected decoder must implement depth decoding; the bundled
+  // LibheifDecoder does, the native strategy is pinned away for portrait.
+  validateDepthCapableDecoder(decoder, Messages.PortraitRequiresDepthDecoder);
 }
 
 // Structural signal check so a non-AbortSignal value fails fast with

@@ -4,8 +4,9 @@
 // src/render/canvas.ts and the wrapper contract in src/wasm/wrapper.ts.
 //
 // Raw C ABI — no embind (the build links without --bind): the exported
-// surface is heic_decode / heic_image_count / heic_decode_at /
-// heic_result_free below plus _malloc/_free from the
+// surface is heic_decode / heic_decode_depth / heic_image_count /
+// heic_decode_at / heic_result_free / heic_depth_result_free below plus
+// _malloc/_free from the
 // allocator. embind's typeinfo/marshalling tables in the module and its
 // runtime in the glue measured 13.7 KB gz combined at the pinned flags, so
 // the JS side reads the fixed-layout DecodeResult header through a DataView
@@ -34,12 +35,70 @@ namespace {
 // this file — keep the declarations in sync or that test fails.
 const int kMaxDecodeDimension = 16384;
 const uint64_t kMaxDecodePixels = 64ULL * 1024 * 1024;
+// Depth maps are low-resolution by nature (iPhone Portrait disparity maps are
+// ~0.4 MP); a tighter cap than the primary keeps a crafted auxiliary item from
+// allocating a 64 MP plane before JS can reject it. 16 MP * 2 B = 32 MB max.
+const uint64_t kMaxDepthPixels = 16ULL * 1024 * 1024;
+// Depth XMP is a small RDF block; refuse oversized metadata items before copying
+// (same fail-safe posture as kMaxExifParseBytes).
+const size_t kMaxDepthXmpBytes = 64 * 1024;
 
 // Orientation reading is metadata-only work; refuse to parse absurdly large
 // Exif blocks (normal ones are a few KB).
 const size_t kMaxExifParseBytes = 4 * 1024 * 1024;
 // Defensive cap: enough blocks for any real file, bounds a crafted count.
 const int kMaxMetadataBlocks = 64;
+
+// Temporarily tightens one libheif context security limit and restores it on
+// scope exit, so a future early return can never leak the tighter cap into
+// the rest of the decode or teardown.
+class ScopedSecurityLimit {
+public:
+    ScopedSecurityLimit(heif_security_limits* limits,
+                        uint64_t heif_security_limits::*field,
+                        uint64_t value)
+        : limits_(limits), field_(field), saved_(limits ? limits->*field : 0) {
+        if (limits_) {
+            limits_->*field = value;
+        }
+    }
+
+    ~ScopedSecurityLimit() {
+        if (limits_) {
+            limits_->*field_ = saved_;
+        }
+    }
+
+    ScopedSecurityLimit(const ScopedSecurityLimit&) = delete;
+    ScopedSecurityLimit& operator=(const ScopedSecurityLimit&) = delete;
+
+    void update(uint64_t value) {
+        if (limits_) {
+            limits_->*field_ = value;
+        }
+    }
+
+private:
+    heif_security_limits* limits_;
+    uint64_t heif_security_limits::*field_;
+    uint64_t saved_;
+};
+
+// Frees info, then the depth handle before the primary; nullable so
+// partial-failure paths share one cleanup.
+void release_depth_handles(const heif_depth_representation_info* info,
+                           heif_image_handle* depth_handle,
+                           heif_image_handle* primary) {
+    if (info != nullptr) {
+        heif_depth_representation_info_free(info);
+    }
+    if (depth_handle != nullptr) {
+        heif_image_handle_release(depth_handle);
+    }
+    if (primary != nullptr) {
+        heif_image_handle_release(primary);
+    }
+}
 
 std::string heif_error_to_string(const heif_error& err) {
     std::string msg = "Error code " + std::to_string(err.code) +
@@ -285,7 +344,76 @@ static_assert(offsetof(DecodeResult, width) == 0, "layout");
 static_assert(offsetof(DecodeResult, error_len) == 32, "layout");
 static_assert(sizeof(DecodeResult) == 52, "layout");
 
+// JS-visible header of the depth decode result: 80 bytes, read through a
+// DataView in src/wasm/wrapper.ts. width === 0 with error === 0 means the
+// primary image has no depth channel; width === 0 with error !== 0 is a typed
+// decode failure. Private ownership fields follow the header and are released
+// only by heic_depth_result_free.
+struct DepthResult {
+    int32_t width;          // 0 => no depth (error == 0) or error detail (error != 0)
+    int32_t height;
+    int32_t bit_depth;      // storage bits per sample: 8 or 16
+    int32_t representation; // heif_depth_representation_type enum, or -1 when absent
+    uint32_t flags;         // bit 0 z_near, 1 z_far, 2 d_min, 3 d_max present
+    uint32_t plane;         // raw monochrome samples: `height` rows of `stride` bytes
+    uint32_t stride;
+    uint32_t xmp;           // depth-item XMP bytes, or 0
+    uint32_t xmp_len;
+    uint32_t error;         // utf8 detail bytes, or 0
+    uint32_t error_len;
+    uint32_t reserved;      // pad header to 8-byte alignment for the doubles
+    double d_min;
+    double d_max;
+    double z_near;
+    double z_far;
+    // Private state — released by heic_depth_result_free, never read by JS:
+    heif_image* img;
+    heif_context* ctx;
+    std::vector<uint8_t>* xmp_store;
+    std::vector<char>* error_store;
+};
+
+static_assert(offsetof(DepthResult, width) == 0, "depth layout");
+static_assert(offsetof(DepthResult, plane) == 20, "depth layout");
+static_assert(offsetof(DepthResult, error_len) == 40, "depth layout");
+static_assert(offsetof(DepthResult, d_min) == 48, "depth layout");
+static_assert(offsetof(DepthResult, z_far) == 72, "depth layout");
+static_assert(offsetof(DepthResult, img) == 80, "depth layout");
+
 namespace {
+
+DepthResult* make_depth_empty() {
+    DepthResult* r = new DepthResult();
+    r->width = 0;
+    r->height = 0;
+    r->bit_depth = 0;
+    r->representation = -1;
+    r->flags = 0;
+    r->plane = 0;
+    r->stride = 0;
+    r->xmp = 0;
+    r->xmp_len = 0;
+    r->error = 0;
+    r->error_len = 0;
+    r->reserved = 0;
+    r->d_min = 0.0;
+    r->d_max = 0.0;
+    r->z_near = 0.0;
+    r->z_far = 0.0;
+    r->img = nullptr;
+    r->ctx = nullptr;
+    r->xmp_store = nullptr;
+    r->error_store = nullptr;
+    return r;
+}
+
+DepthResult* make_depth_error(const std::string& message) {
+    DepthResult* r = make_depth_empty();
+    r->error_store = new std::vector<char>(message.begin(), message.end());
+    r->error = r->error_store->empty() ? 0 : (uint32_t)(uintptr_t)r->error_store->data();
+    r->error_len = (uint32_t)r->error_store->size();
+    return r;
+}
 
 DecodeResult* make_error(const std::string& message) {
     DecodeResult* r = new DecodeResult();
@@ -361,13 +489,9 @@ std::vector<heif_item_id> top_level_ids_with_primary_first(heif_context* ctx) {
     return ids;
 }
 
-// Decodes one image handle to completion: progress plumbing, the
-// orientation/EXIF policy, the dimension caps, and the owned-copy result.
-// Shared by heic_decode (primary) and heic_decode_at (indexed) so the
-// per-image contract exists once. On failure the context is freed here; on
-// success the context rides inside the result and heic_result_free ends it.
-DecodeResult* decode_image_from_handle(heif_context* ctx, heif_image_handle* handle,
-                                       const uint8_t* bytes, size_t len) {
+// Progress-callback decoding options shared by the primary and depth decode
+// paths so the progress plumbing exists once.
+heif_decoding_options* make_progress_options() {
     g_max_progress = 0;
     heif_decoding_options* options = heif_decoding_options_alloc();
     options->start_progress = [](enum heif_progress_step, int max_progress, void*) {
@@ -380,6 +504,29 @@ DecodeResult* decode_image_from_handle(heif_context* ctx, heif_image_handle* han
     };
     options->progress_user_data = nullptr;
     call_js_progress(0.0);
+    return options;
+}
+
+std::string depth_dimension_error(int width, int height) {
+    return "Depth image dimensions " + std::to_string(width) + "x" + std::to_string(height) +
+           " exceed the supported limits (" + std::to_string(kMaxDecodeDimension) +
+           "px per side, " + std::to_string(kMaxDepthPixels / (1024 * 1024)) + "MP total)";
+}
+
+bool depth_dimensions_exceed_limits(int width, int height) {
+    return width > kMaxDecodeDimension || height > kMaxDecodeDimension ||
+           (width > 0 && height > 0 &&
+            (uint64_t)width * (uint64_t)height > kMaxDepthPixels);
+}
+
+// Decodes one image handle to completion: progress plumbing, the
+// orientation/EXIF policy, the dimension caps, and the owned-copy result.
+// Shared by heic_decode (primary) and heic_decode_at (indexed) so the
+// per-image contract exists once. On failure the context is freed here; on
+// success the context rides inside the result and heic_result_free ends it.
+DecodeResult* decode_image_from_handle(heif_context* ctx, heif_image_handle* handle,
+                                       const uint8_t* bytes, size_t len) {
+    heif_decoding_options* options = make_progress_options();
 
     heif_image* img = nullptr;
     heif_error err = heif_decode_image(handle, &img, heif_colorspace_RGB, heif_chroma_interleaved_RGBA, options);
@@ -411,6 +558,14 @@ DecodeResult* decode_image_from_handle(heif_context* ctx, heif_image_handle* han
             n_blocks = kMaxMetadataBlocks;
         }
         if (n_blocks > 0) {
+            // `get_metadata_size` eagerly materializes the item before returning
+            // its size and keeps it attached to the context until free. Lower
+            // the per-block limit to the REMAINING aggregate budget so repeated
+            // extents/blocks cannot retain up to 64 × 4 GB before our cap runs.
+            heif_security_limits* limits = heif_context_get_security_limits(ctx);
+            ScopedSecurityLimit exif_block_limit(
+                limits, &heif_security_limits::max_memory_block_size, kMaxExifParseBytes);
+            uint64_t exif_budget = kMaxExifParseBytes;
             std::vector<heif_item_id> ids((size_t)n_blocks);
             int got = heif_image_handle_get_list_of_metadata_block_IDs(
                 handle, "Exif", ids.data(), n_blocks);
@@ -418,8 +573,18 @@ DecodeResult* decode_image_from_handle(heif_context* ctx, heif_image_handle* han
                 if (!exif_block.empty() && (pending_transform || orientation != 1)) {
                     break; // have everything we came for
                 }
+                if (exif_budget < 8) {
+                    break; // no room for a valid Exif block
+                }
+                exif_block_limit.update(exif_budget);
                 size_t msize = heif_image_handle_get_metadata_size(handle, ids[i]);
-                if (msize < 8 || msize > kMaxExifParseBytes) {
+                if (msize == 0 || msize > exif_budget) {
+                    continue;
+                }
+                // The loaded block stays resident in the context even when we
+                // skip it below; charge it against the aggregate budget.
+                exif_budget -= msize;
+                if (msize < 8) {
                     continue;
                 }
                 std::vector<uint8_t> buf(msize);
@@ -519,6 +684,203 @@ DecodeResult* decode_raw(const uint8_t* bytes, size_t len) {
     return decode_image_from_handle(ctx, handle, bytes, len);
 }
 
+
+// Decodes the primary image's depth channel (the HEIF depth auxiliary image
+// that libheif recognizes via auxC urn:mpeg:hevc:2015:auxid:2 or the MIAF
+// depth URI). No depth channel is a successful empty result (width 0,
+// error 0); only a real parse/decode/cap failure carries error detail. The
+// depth item's XMP metadata (attached via cdsc) is copied too; malformed or
+// oversized metadata is ignored, never fatal.
+DepthResult* decode_depth_raw(const uint8_t* bytes, size_t len) {
+    if (bytes == nullptr || len == 0) {
+        return make_depth_error("Empty decode input");
+    }
+    std::string err;
+    heif_context* ctx = parse_context(bytes, len, &err);
+    if (ctx == nullptr) {
+        return make_depth_error(err);
+    }
+    heif_image_handle* primary = nullptr;
+    heif_error herr = heif_context_get_primary_image_handle(ctx, &primary);
+    if (herr.code != heif_error_Ok) {
+        heif_context_free(ctx);
+        return make_depth_error(heif_error_to_string(herr));
+    }
+    if (!heif_image_handle_has_depth_image(primary)) {
+        heif_image_handle_release(primary);
+        heif_context_free(ctx);
+        return make_depth_empty();
+    }
+    const int n_depth = heif_image_handle_get_number_of_depth_images(primary);
+    if (n_depth <= 0) {
+        heif_image_handle_release(primary);
+        heif_context_free(ctx);
+        return make_depth_empty();
+    }
+    std::vector<heif_item_id> depth_ids((size_t)n_depth);
+    const int got_depth =
+        heif_image_handle_get_list_of_depth_image_IDs(primary, depth_ids.data(), n_depth);
+    if (got_depth <= 0) {
+        heif_image_handle_release(primary);
+        heif_context_free(ctx);
+        return make_depth_empty();
+    }
+    const heif_item_id depth_id = depth_ids[0];
+
+    // Representation info comes from the auxC SEI subtype (d-min/d-max,
+    // representation type); copy it before releasing the handle.
+    int32_t representation = -1;
+    uint32_t flags = 0;
+    double d_min = 0.0;
+    double d_max = 0.0;
+    double z_near = 0.0;
+    double z_far = 0.0;
+    const heif_depth_representation_info* info = nullptr;
+    if (heif_image_handle_get_depth_image_representation_info(primary, depth_id, &info) &&
+        info != nullptr) {
+        if (info->has_z_near) {
+            flags |= 1;
+            z_near = info->z_near;
+        }
+        if (info->has_z_far) {
+            flags |= 2;
+            z_far = info->z_far;
+        }
+        if (info->has_d_min) {
+            flags |= 4;
+            d_min = info->d_min;
+        }
+        if (info->has_d_max) {
+            flags |= 8;
+            d_max = info->d_max;
+        }
+        representation = (int32_t)info->depth_representation_type;
+    }
+
+    heif_image_handle* depth_handle = nullptr;
+    herr = heif_image_handle_get_depth_image_handle(primary, depth_id, &depth_handle);
+    if (herr.code != heif_error_Ok) {
+        release_depth_handles(info, nullptr, primary);
+        heif_context_free(ctx);
+        return make_depth_error(heif_error_to_string(herr));
+    }
+
+    // Reject over-cap signalled dimensions before decoding allocates a plane.
+    // The post-decode check below remains authoritative (signalled sizes can lie).
+    const int signalled_width = heif_image_handle_get_width(depth_handle);
+    const int signalled_height = heif_image_handle_get_height(depth_handle);
+    if (depth_dimensions_exceed_limits(signalled_width, signalled_height)) {
+        release_depth_handles(info, depth_handle, primary);
+        heif_context_free(ctx);
+        return make_depth_error(depth_dimension_error(signalled_width, signalled_height));
+    }
+
+    // XMP is a `mime` metadata block attached to the depth item via `cdsc`
+    // (not the primary's own XMP). Bounded and fail-safe. libheif's metadata
+    // getter eagerly materializes the item before returning its size, so lower
+    // the context's per-block limit to the XMP cap for the duration of the
+    // metadata loop: an oversized item is refused before it allocates.
+    std::vector<uint8_t> xmp_bytes;
+    heif_security_limits* limits = heif_context_get_security_limits(ctx);
+    {
+        ScopedSecurityLimit xmp_block_limit(
+            limits, &heif_security_limits::max_memory_block_size, kMaxDepthXmpBytes);
+        int n_blocks = heif_image_handle_get_number_of_metadata_blocks(depth_handle, "mime");
+        if (n_blocks > kMaxMetadataBlocks) {
+            n_blocks = kMaxMetadataBlocks;
+        }
+        if (n_blocks > 0) {
+            std::vector<heif_item_id> meta_ids((size_t)n_blocks);
+            const int got_meta = heif_image_handle_get_list_of_metadata_block_IDs(
+                depth_handle, "mime", meta_ids.data(), n_blocks);
+            for (int i = 0; i < got_meta && xmp_bytes.empty(); ++i) {
+                const char* content_type =
+                    heif_image_handle_get_metadata_content_type(depth_handle, meta_ids[(size_t)i]);
+                if (content_type == nullptr ||
+                    std::strcmp(content_type, "application/rdf+xml") != 0) {
+                    continue;
+                }
+                const size_t msize =
+                    heif_image_handle_get_metadata_size(depth_handle, meta_ids[(size_t)i]);
+                if (msize == 0 || msize > kMaxDepthXmpBytes) {
+                    continue;
+                }
+                std::vector<uint8_t> buf(msize);
+                if (heif_image_handle_get_metadata(depth_handle, meta_ids[(size_t)i],
+                                                   buf.data())
+                        .code == heif_error_Ok) {
+                    xmp_bytes = std::move(buf);
+                }
+            }
+        }
+    }
+
+    heif_decoding_options* options = make_progress_options();
+    heif_image* img = nullptr;
+    {
+        // Tighten the context's pixel budget for the depth decode itself so a
+        // codec cannot allocate more than the depth cap even if the bitstream
+        // lies about dimensions; the guard restores it immediately after.
+        ScopedSecurityLimit depth_pixel_limit(
+            limits, &heif_security_limits::max_image_size_pixels, kMaxDepthPixels);
+        herr = heif_decode_image(depth_handle, &img, heif_colorspace_monochrome,
+                                 heif_chroma_monochrome, options);
+    }
+    heif_decoding_options_free(options);
+    release_depth_handles(info, depth_handle, primary);
+    if (herr.code != heif_error_Ok) {
+        if (img != nullptr) {
+            heif_image_release(img);
+        }
+        heif_context_free(ctx);
+        return make_depth_error(heif_error_to_string(herr));
+    }
+
+    const int width = heif_image_get_width(img, heif_channel_Y);
+    const int height = heif_image_get_height(img, heif_channel_Y);
+    if (width <= 0 || height <= 0 || depth_dimensions_exceed_limits(width, height)) {
+        heif_image_release(img);
+        heif_context_free(ctx);
+        return make_depth_error(depth_dimension_error(width, height));
+    }
+    const int storage_bits = heif_image_get_bits_per_pixel(img, heif_channel_Y);
+    if (storage_bits != 8 && storage_bits != 16) {
+        heif_image_release(img);
+        heif_context_free(ctx);
+        return make_depth_error("Unsupported depth image bit depth " + std::to_string(storage_bits));
+    }
+    int stride = 0;
+    const uint8_t* p = heif_image_get_plane_readonly(img, heif_channel_Y, &stride);
+    const uint64_t row_bytes = (uint64_t)width * (uint64_t)(storage_bits / 8);
+    if (p == nullptr || stride < (int)row_bytes) {
+        heif_image_release(img);
+        heif_context_free(ctx);
+        return make_depth_error("Failed to access decoded depth pixel plane");
+    }
+    call_js_progress(100.0);
+
+    DepthResult* r = make_depth_empty();
+    r->width = width;
+    r->height = height;
+    r->bit_depth = storage_bits;
+    r->representation = representation;
+    r->flags = flags;
+    r->d_min = d_min;
+    r->d_max = d_max;
+    r->z_near = z_near;
+    r->z_far = z_far;
+    r->plane = (uint32_t)(uintptr_t)p;
+    r->stride = (uint32_t)stride;
+    r->img = img;
+    r->ctx = ctx;
+    if (!xmp_bytes.empty()) {
+        r->xmp_store = new std::vector<uint8_t>(std::move(xmp_bytes));
+        r->xmp = (uint32_t)(uintptr_t)r->xmp_store->data();
+        r->xmp_len = (uint32_t)r->xmp_store->size();
+    }
+    return r;
+}
+
 } // namespace
 
 extern "C" {
@@ -588,6 +950,34 @@ DecodeResult* heic_decode_at(uintptr_t heap_ptr, uint32_t len, int32_t index) {
         return make_error(heif_error_to_string(err_handle));
     }
     return decode_image_from_handle(ctx, handle, ptr, static_cast<size_t>(len));
+}
+
+// Depth decode entry point: same heap upload protocol as heic_decode.
+// Returns a heap pointer to DepthResult, or 0 when even the allocation failed
+// (a module fault). The caller MUST call heic_depth_result_free exactly once
+// after copying the plane/XMP. A container with no depth channel yields an
+// empty success result (width 0, error 0).
+DepthResult* heic_decode_depth(uintptr_t heap_ptr, uint32_t len) {
+    const uint8_t* ptr = reinterpret_cast<const uint8_t*>(heap_ptr);
+    if (heap_ptr == 0 || ptr == nullptr || len == 0) {
+        return make_depth_error("Empty decode input");
+    }
+    return decode_depth_raw(ptr, static_cast<size_t>(len));
+}
+
+void heic_depth_result_free(DepthResult* r) {
+    if (r == nullptr) {
+        return;
+    }
+    if (r->img) {
+        heif_image_release(r->img);
+    }
+    if (r->ctx) {
+        heif_context_free(r->ctx);
+    }
+    delete r->xmp_store;
+    delete r->error_store;
+    delete r;
 }
 
 void heic_result_free(DecodeResult* r) {
