@@ -105,6 +105,47 @@ describe('convertHeic - portrait option', () => {
       convertHeic(INPUT, { portrait: { aperture: 2 }, decoder })
     ).rejects.toMatchObject({ code: 'invalid_input' });
     expect(initialize).not.toHaveBeenCalled();
+
+    const nonFunction = {
+      initialize,
+      decode: vi.fn(),
+      decodeDepth: 'not-a-function',
+      free: vi.fn(),
+    } as unknown as IHeicDecoder;
+    await expect(
+      convertHeic(INPUT, { portrait: { aperture: 2 }, decoder: nonFunction })
+    ).rejects.toMatchObject({ code: 'invalid_input' });
+    expect(initialize).not.toHaveBeenCalled();
+  });
+
+  it('treats a null decoder as absent for portrait instead of throwing TypeError', async () => {
+    mockState.decodeDepthImpl = async () => DEPTH;
+    mockState.decodeImpl = async () => ({
+      width: 2,
+      height: 2,
+      data: new Uint8ClampedArray(16),
+    });
+    await expect(
+      convertHeic(INPUT, {
+        portrait: { aperture: 2 },
+        decoder: null as unknown as IHeicDecoder,
+      })
+    ).resolves.toBeInstanceOf(Blob);
+    expect(mockState.decoderInstances).toHaveLength(1);
+  });
+
+  it('aborts during primary decode without launching the depth decode', async () => {
+    const controller = new AbortController();
+    mockState.decodeImpl = async () => {
+      controller.abort();
+      return { width: 2, height: 2, data: new Uint8ClampedArray(16) };
+    };
+    await expect(
+      convertHeic(INPUT, { portrait: { aperture: 2 }, signal: controller.signal })
+    ).rejects.toMatchObject({ code: 'aborted' });
+    expect(mockState.decoderInstances[0].decodeDepth).not.toHaveBeenCalled();
+    expect(portraitMock.apply).not.toHaveBeenCalled();
+    expect(mockState.decoderInstances[0].free).toHaveBeenCalledTimes(1);
   });
 
   it('decodes depth and applies the renderer before renderAndEncode, pinning libheif', async () => {
@@ -128,7 +169,7 @@ describe('convertHeic - portrait option', () => {
     expect(portraitMock.apply).toHaveBeenCalledWith(
       expect.objectContaining({ width: 2, height: 2 }),
       DEPTH,
-      { aperture: 2.8 }
+      { aperture: 2.8, inPlace: true }
     );
     expect(mockState.renderAndEncodeMock).toHaveBeenCalledTimes(1);
     const rendered = mockState.renderAndEncodeMock.mock.calls[0][0] as DecodedImage;
@@ -230,9 +271,32 @@ describe('convertHeic - portrait option', () => {
     expect(portraitMock.apply).toHaveBeenCalledWith(
       { data: expect.any(Uint8ClampedArray), width: 2, height: 2 },
       fakeDepth,
-      { aperture: 3 }
+      { aperture: 3, inPlace: false }
     );
     expect(decoder.free).not.toHaveBeenCalled();
+  });
+
+  it('never hands an injected decoder\'s pixel buffer to the in-place renderer path', async () => {
+    const retained = new Uint8ClampedArray(16);
+    retained.fill(7);
+    const decoder = {
+      initialize: vi.fn().mockResolvedValue(undefined),
+      decode: vi.fn().mockResolvedValue({ width: 2, height: 2, data: retained }),
+      decodeDepth: vi.fn().mockResolvedValue({
+        width: 1,
+        height: 1,
+        bitDepth: 8,
+        data: new Uint8Array([9]),
+      }),
+      free: vi.fn(),
+    };
+    await convertHeic(INPUT, { portrait: { aperture: 2 }, decoder });
+    expect(portraitMock.apply).toHaveBeenCalledWith(
+      expect.objectContaining({ data: retained, width: 2, height: 2 }),
+      expect.anything(),
+      { aperture: 2, inPlace: false }
+    );
+    expect(Array.from(retained)).toEqual(Array(16).fill(7));
   });
 
   it('pools libheif decoders for portrait batches even with explicit nativeDecode', async () => {

@@ -109,22 +109,23 @@ const GLUE_MAX_GZ = 6_000;
 const WASM_MAX_GZ = 300_000;
 // First-decode payload (eager facade + static closure of convert-* + glue +
 // WASM, gzipped). The pre-Portrait baseline was 246,768 gz measured on node
-// 26.12.1; Portrait depth support grew it by an accepted 7,234 gz to 254,002
-// (measured on node 26.12.1): +2,999 gz WASM (the 80-byte DepthResult ABI and
-// libheif depth-channel handling in the single binary), +36 gz glue (two new
-// exports), and +4,199 gz in the shared lazy JS closure (wrapper depth decode
-// + XMP parser, validation/strategy/convert orchestration). The default
+// 26.12.1; Portrait depth support plus review hardening grew it by an accepted
+// 7,830 gz to 254,598 (measured on node 26.12.1): +3,464 gz WASM (the 80-byte
+// DepthResult ABI, libheif depth-channel handling, and security hardening in
+// the single binary), +35 gz glue (two new exports), and +4,331 gz in the
+// shared lazy JS closure (wrapper depth decode + XMP parser,
+// validation/strategy/convert orchestration). The default
 // `decodeHeicDepth`/`portrait` APIs themselves stay dynamic; `portrait-*` is
 // asserted absent from the first-decode file set below. The 3,000 gz allowance
 // above the local measurement covers node/zlib-version drift for the ~635 KB
 // WASM (CI runs .nvmrc 26.8.1; the same WASM measured ~2.1 KB larger there).
 const PRE_PORTRAIT_FIRST_DECODE_GZ = 246_768;
-const ACCEPTED_PORTRAIT_FIRST_DECODE_GROWTH_GZ = 7_234;
+const ACCEPTED_PORTRAIT_FIRST_DECODE_GROWTH_GZ = 7_830;
 const NODE_ZLIB_DRIFT_ALLOWANCE_GZ = 3_000;
 const FIRST_DECODE_MAX_GZ =
   PRE_PORTRAIT_FIRST_DECODE_GZ +
   ACCEPTED_PORTRAIT_FIRST_DECODE_GROWTH_GZ +
-  NODE_ZLIB_DRIFT_ALLOWANCE_GZ; // 257,002
+  NODE_ZLIB_DRIFT_ALLOWANCE_GZ; // 257,598
 // IIFE/CDN artifact ceilings. Measured 2026-12-21 after Portrait depth support
 // (`decodeHeicDepth`, depth-summary walker, lazy `portrait-*` renderer inlined):
 // 87,601 raw / 28,847 gz — every lazy module INLINED (esbuild IIFE cannot emit

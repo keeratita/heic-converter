@@ -308,8 +308,20 @@ async function runDemoConversions(page) {
     fail('portrait mode must be enabled for a file with a depth map');
   }
   const depthNote = (await page.locator('#portraitNote').textContent())?.trim() || '';
-  if (!depthNote.includes('Depth map detected')) {
+  if (!depthNote || depthNote.includes('No depth map') || depthNote.includes('Could not')) {
     fail(`portrait note for depth file: got "${depthNote}"`);
+  }
+  const helpText = (await page.locator('#portraitHelp').textContent())?.trim() || '';
+  if (!helpText) {
+    fail('portrait helper copy must be present');
+  }
+  if (
+    (await page.locator('#portraitMode').getAttribute('aria-describedby')) !==
+      'portraitHelp portraitNote' ||
+    (await page.locator('#portraitAperture').getAttribute('aria-describedby')) !==
+      'portraitHelp portraitNote'
+  ) {
+    fail('portrait controls must be described by the helper and status notes');
   }
   if (!(await page.locator('#portraitAperture').isDisabled())) {
     fail('aperture slider must stay disabled while portrait mode is off');
@@ -325,8 +337,9 @@ async function runDemoConversions(page) {
   await page.fill('#portraitAperture', '16');
   await page.dispatchEvent('#portraitAperture', 'input');
   const at16Label = (await page.locator('#portraitApertureVal').textContent())?.trim();
-  if (at16Label !== 'f/16') {
-    fail(`aperture label at 16: expected f/16, got ${at16Label}`);
+  const at16Aria = await page.locator('#portraitAperture').getAttribute('aria-valuetext');
+  if (at16Label !== 'f/16' || at16Aria !== 'f/16') {
+    fail(`aperture label at 16: expected f/16, got ${at16Label} / aria ${at16Aria}`);
   }
   await convertOnDemo(page, { worker: 'worker' });
   const at16Pixels = await readPreviewPixels(page);
@@ -338,8 +351,9 @@ async function runDemoConversions(page) {
   await page.fill('#portraitAperture', '1.4');
   await page.dispatchEvent('#portraitAperture', 'input');
   const at14Label = (await page.locator('#portraitApertureVal').textContent())?.trim();
-  if (at14Label !== 'f/1.4') {
-    fail(`aperture label at 1.4: expected f/1.4, got ${at14Label}`);
+  const at14Aria = await page.locator('#portraitAperture').getAttribute('aria-valuetext');
+  if (at14Label !== 'f/1.4' || at14Aria !== 'f/1.4') {
+    fail(`aperture label at 1.4: expected f/1.4, got ${at14Label} / aria ${at14Aria}`);
   }
   const portraitDims = await convertOnDemo(page, { worker: 'worker' });
   if (portraitDims.width !== 128 || portraitDims.height !== 128) {
@@ -354,6 +368,160 @@ async function runDemoConversions(page) {
   console.log(
     `✅ Demo portrait OK: depth detected, f/16 unchanged, f/1.4 blurred far band (top ${topDiff} > bottom ${bottomDiff}) via worker`
   );
+
+  // Inspection failure path on a fresh page (module caches are per page):
+  // aborting the inspect chunk must keep conversion usable and show an
+  // inspection-error note, not the misleading "No depth map" verdict.
+  const browser = page.context().browser();
+  if (!browser) fail('inspection-failure page: browser handle unavailable');
+  const failedInspectContext = await browser.newContext();
+  const failedInspectPage = await failedInspectContext.newPage();
+  try {
+    await failedInspectPage.route('**/demo/dist/inspect-*.mjs', (route) => route.abort());
+    const warnings = [];
+    failedInspectPage.on('console', (msg) => {
+      if (msg.type() === 'warning') warnings.push(msg.text());
+    });
+    await failedInspectPage.goto(`${BASE_URL}/demo/`);
+    await selectDemoFixture(failedInspectPage, 'portrait-depth.heic');
+    const failureNote = (await failedInspectPage.locator('#portraitNote').textContent())?.trim() || '';
+    if (
+      !failureNote ||
+      failureNote.includes('No depth map') ||
+      !failureNote.includes('portrait blur is unavailable') ||
+      !failureNote.includes('Reload')
+    ) {
+      fail(`inspection failure note: got "${failureNote}"`);
+    }
+    if (await failedInspectPage.locator('#convert').isDisabled()) {
+      fail('conversion must remain enabled when depth inspection fails');
+    }
+    if (
+      !(await failedInspectPage.locator('#portraitMode').isDisabled()) ||
+      !(await failedInspectPage.locator('#portraitAperture').isDisabled())
+    ) {
+      fail('portrait controls must remain disabled when depth inspection fails');
+    }
+    const failedDims = await convertOnDemo(failedInspectPage, {
+      format: 'png',
+      maxWidth: 0,
+      worker: 'main',
+    });
+    if (failedDims.width <= 0 || failedDims.height <= 0) {
+      fail(`conversion after failed inspection produced ${failedDims.width}x${failedDims.height}`);
+    }
+    if (!warnings.some((line) => line.includes('depth inspection failed'))) {
+      fail(`inspection failure must emit a console warning, got ${JSON.stringify(warnings)}`);
+    }
+    // Persistent asset failure: a second file selection must not spam the warning.
+    await selectDemoFixture(failedInspectPage, 'example.heic');
+    const inspectWarnings = warnings.filter((line) => line.includes('depth inspection failed'));
+    if (inspectWarnings.length !== 1) {
+      fail(`inspection failure warning must log once, got ${JSON.stringify(inspectWarnings)}`);
+    }
+  } finally {
+    await failedInspectContext.close();
+  }
+  console.log(
+    '✅ Demo inspection-failure path OK: warning + distinct note, conversion works, portrait disabled'
+  );
+
+  // Walker-chunk failure (inspect-* loads, inspect-walker-* fetch aborts) must
+  // show the reload-guidance branch, not the no-depth verdict.
+  const failedWalkerContext = await browser.newContext();
+  const failedWalkerPage = await failedWalkerContext.newPage();
+  try {
+    await failedWalkerPage.route('**/demo/dist/inspect-walker-*.mjs', (route) => route.abort());
+    await failedWalkerPage.goto(`${BASE_URL}/demo/`);
+    await selectDemoFixture(failedWalkerPage, 'portrait-depth.heic');
+    const walkerNote = (await failedWalkerPage.locator('#portraitNote').textContent())?.trim() || '';
+    if (
+      !walkerNote ||
+      walkerNote.includes('No depth map') ||
+      !walkerNote.includes('portrait blur is unavailable') ||
+      !walkerNote.includes('Reload')
+    ) {
+      fail(`walker failure note: got "${walkerNote}"`);
+    }
+  } finally {
+    await failedWalkerContext.close();
+  }
+  console.log('✅ Demo walker-chunk failure path OK: reload guidance + distinct note');
+
+  // Malformed HEIC-branded bytes: header passes, peek returns null, and the
+  // UI shows the unreadable-depth-info state rather than "No depth map".
+  const malformedContext = await browser.newContext();
+  const malformedPage = await malformedContext.newPage();
+  try {
+    await malformedPage.goto(`${BASE_URL}/demo/`);
+    const malformedHeic = Buffer.alloc(20);
+    malformedHeic.writeUInt32BE(20, 0);
+    malformedHeic.write('ftyp', 4, 'ascii');
+    malformedHeic.write('heic', 8, 'ascii');
+    malformedHeic.write('heic', 16, 'ascii');
+    await malformedPage.locator('#fileInput').setInputFiles({
+      name: 'malformed.heic',
+      mimeType: 'image/heic',
+      buffer: malformedHeic,
+    });
+    await malformedPage.waitForFunction(
+      () => document.querySelector('#status')?.textContent?.includes('File ready'),
+      { timeout: 10000 }
+    );
+    const malformedNote = (await malformedPage.locator('#portraitNote').textContent())?.trim() || '';
+    if (
+      !malformedNote.includes('Could not read') ||
+      malformedNote.includes('No depth map') ||
+      malformedNote.includes('Reload')
+    ) {
+      fail(`malformed-container note: got "${malformedNote}"`);
+    }
+    if (!(await malformedPage.locator('#portraitMode').isDisabled())) {
+      fail('portrait mode must stay disabled for an unreadable container');
+    }
+  } finally {
+    await malformedContext.close();
+  }
+  console.log('✅ Demo unreadable-container path OK: distinct "Could not read" note');
+
+  // Portrait renderer chunk failure: conversion failure strips the stack,
+  // shows reload guidance, logs the full error, and recovers with portrait off.
+  const failedPortraitContext = await browser.newContext();
+  const failedPortraitPage = await failedPortraitContext.newPage();
+  try {
+    await failedPortraitPage.route('**/demo/dist/portrait-*.mjs', (route) => route.abort());
+    await failedPortraitPage.goto(`${BASE_URL}/demo/`);
+    await selectDemoFixture(failedPortraitPage, 'portrait-depth.heic');
+    await failedPortraitPage.selectOption('#portraitMode', 'on');
+    await failedPortraitPage.selectOption('#worker', 'worker');
+    await failedPortraitPage.click('#convert');
+    await failedPortraitPage.waitForFunction(
+      () => document.querySelector('#status')?.textContent?.includes('Conversion failed'),
+      { timeout: 15000 }
+    );
+    const failedStatus = (await failedPortraitPage.locator('#status').textContent())?.trim() || '';
+    if (
+      !failedStatus.includes('A required code file could not be loaded.') ||
+      !failedStatus.includes('Reload the page')
+    ) {
+      fail(`portrait chunk failure status: got "${failedStatus}"`);
+    }
+    if (/\n\s*at\s/.test(failedStatus)) {
+      fail(`portrait chunk failure status must not include a stack trace: "${failedStatus}"`);
+    }
+    await failedPortraitPage.selectOption('#portraitMode', 'off');
+    const recovered = await convertOnDemo(failedPortraitPage, {
+      format: 'png',
+      maxWidth: 0,
+      worker: 'worker',
+    });
+    if (recovered.width <= 0 || recovered.height <= 0) {
+      fail(`conversion after portrait chunk failure produced ${recovered.width}x${recovered.height}`);
+    }
+  } finally {
+    await failedPortraitContext.close();
+  }
+  console.log('✅ Demo portrait chunk failure path OK: friendly guidance + stack stripped + recovery');
 }
 
 // API tests (`test/browser/api-test.html`): public APIs in a real browser —
@@ -432,6 +600,11 @@ async function runApiTests(page) {
   ) {
     fail(`portrait: checks failed ${JSON.stringify(results.portrait)}`);
   }
+  if (results.portrait.portraitChunksBefore !== 0) {
+    fail(
+      `portrait: lazy renderer chunk loaded before portrait was requested (${results.portrait.portraitChunksBefore})`
+    );
+  }
   if (!Array.isArray(results.cspViolations) || results.cspViolations.length !== 0) {
     fail(`CSP violations during API tests: ${JSON.stringify(results.cspViolations)}`);
   }
@@ -475,6 +648,7 @@ async function runIife(page) {
   if (!text.includes('zero-config ok')) fail('iife: zero-config conversion did not report ok');
   if (!text.includes('injection ok')) fail('iife: decoder-injection conversion did not report ok');
   if (!text.includes('wasm-proof ok')) fail('iife: wasm-proof leg did not report ok');
+  if (!text.includes('portrait ok')) fail('iife: portrait leg did not report ok');
   // The wasm-proof leg forces the libheif path: the binary must have been
   // fetched, and every fetch must resolve to the artifact's sibling.
   if (wasmRequests.length === 0) {
@@ -485,7 +659,7 @@ async function runIife(page) {
     fail(`iife: wasm fetched from non-sibling URLs: ${offSibling.join(', ')}`);
   }
   console.log(
-    `✅ IIFE checks OK: sibling wasm resolution (${wasmRequests.length} fetch(es), all /dist/heic-decoder.wasm) + injection override`
+    `✅ IIFE checks OK: sibling wasm resolution (${wasmRequests.length} fetch(es), all /dist/heic-decoder.wasm) + injection override + portrait renderer`
   );
 }
 

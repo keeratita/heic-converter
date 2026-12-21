@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { DecodedImage } from '../../src/types';
+import { meanRgbDiff } from './helpers/pixel-diff';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FIXTURE_DIR = path.join(__dirname, '../fixtures');
@@ -49,26 +50,6 @@ describe.skipIf(!hasWasm && !isCI)('portrait composition with orientation, crop/
     } finally {
       decoder.free();
     }
-  }
-
-  function meanRgbDiff(
-    a: Uint8ClampedArray,
-    b: Uint8ClampedArray,
-    width: number,
-    predicate: (x: number, y: number) => boolean
-  ): number {
-    let sum = 0;
-    let count = 0;
-    const height = a.length / (width * 4);
-    for (let y = 0; y < height; y++) {
-      for (let x = 0; x < width; x++) {
-        if (!predicate(x, y)) continue;
-        const o = (y * width + x) * 4;
-        for (let c = 0; c < 3; c++) sum += Math.abs(a[o + c] - b[o + c]);
-        count += 3;
-      }
-    }
-    return sum / count;
   }
 
   it('composes EXIF-only orientation with portrait blur, exif editing, crop/resize, background and colorSpace', async () => {

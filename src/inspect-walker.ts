@@ -59,6 +59,10 @@ const DEPTH_AUX_TYPES = new Set([
 const MAX_DEPTH_XMP_BYTES = 64 * 1024;
 const MAX_ILOC_ITEMS = 4096;
 const MAX_ILOC_EXTENTS = 64;
+// Aggregate extent budget for the single retained iloc box: zero-width
+// offsets/lengths make each extent cost zero input bytes, so per-item caps
+// alone let a tiny box allocate hundreds of thousands of extent objects.
+const MAX_ILOC_TOTAL_EXTENTS = 4096;
 
 function u16(b: Uint8Array, o: number): number {
   return (b[o] << 8) | b[o + 1];
@@ -128,6 +132,7 @@ export function peekContainer(b: Uint8Array, brand: string): HeicInfo | null {
     meta: null as BoxRef | null,
     pitmId: null as number | null,
     hasGainMap: false,
+    ilocSeen: false,
   };
   const items = new Map<number, string>();
   const order: number[] = [];
@@ -293,7 +298,11 @@ export function peekContainer(b: Uint8Array, brand: string): HeicInfo | null {
       case 'iloc': {
         // Item locations are only needed to read the depth item's XMP. Parse
         // defensively: a malformed iloc must not take down the whole peek —
-        // it simply leaves the depth summary without XMP fields.
+        // it simply leaves the depth summary without XMP fields. Only the
+        // first iloc box is authoritative: repeated boxes would otherwise let
+        // unique item IDs accumulate without bound.
+        if (state.ilocSeen) return true;
+        state.ilocSeen = true;
         const parsed = parseIloc(b, box);
         if (parsed !== null) {
           for (const [id, loc] of parsed) locations.set(id, loc);
@@ -357,7 +366,7 @@ export function peekContainer(b: Uint8Array, brand: string): HeicInfo | null {
     if (IMAGE_ITEM_FORMATS.has(formats[i]) && !excluded.has(order[i])) imageCount++;
   }
 
-  const depthSummary = readDepthSummary(b, primaryId, irefEntries, items, props, assoc, locations);
+  const depthInfo = readDepthSummary(b, primaryId, irefEntries, items, props, assoc, locations);
 
   // One pass over the container collects the transform verdict (the same
   // whole-file fourcc scan the C++ wrapper runs, so peek and decode agree by
@@ -408,8 +417,8 @@ export function peekContainer(b: Uint8Array, brand: string): HeicInfo | null {
     hasTransform,
     imageCount,
     hasGainMap: state.hasGainMap,
-    hasDepth: depthSummary !== null,
-    ...(depthSummary !== null ? { depth: depthSummary } : {}),
+    hasDepth: depthInfo.hasDepth,
+    ...(depthInfo.depth !== undefined ? { depth: depthInfo.depth } : {}),
     brand,
   };
 }
@@ -453,6 +462,7 @@ function parseIloc(b: Uint8Array, box: BoxRef): Map<number, ItemLocation> | null
   }
   if (itemCount > MAX_ILOC_ITEMS) return null;
   const out = new Map<number, ItemLocation>();
+  let totalExtents = 0;
   for (let i = 0; i < itemCount; i++) {
     let id: number;
     if (version < 2) {
@@ -479,6 +489,8 @@ function parseIloc(b: Uint8Array, box: BoxRef): Map<number, ItemLocation> | null
     const extentCount = u16(b, o);
     o += 2;
     if (extentCount > MAX_ILOC_EXTENTS) return null;
+    totalExtents += extentCount;
+    if (totalExtents > MAX_ILOC_TOTAL_EXTENTS) return null;
     const extents: ItemExtent[] = [];
     for (let e = 0; e < extentCount; e++) {
       if (indexSize > 0) {
@@ -491,7 +503,9 @@ function parseIloc(b: Uint8Array, box: BoxRef): Map<number, ItemLocation> | null
       const length = readIlocUint(b, o, lengthSize, box.end);
       if (length === null) return null;
       o += lengthSize;
-      extents.push({ offset, length });
+      // Zero-length extents contribute no bytes; skipping the object keeps a
+      // compact zero-width extent field from amplifying memory.
+      if (length > 0) extents.push({ offset, length });
     }
     // Only construction_method 0 (file offsets) is readable from the input
     // buffer; idat/other methods are omitted fail-safe.
@@ -533,13 +547,19 @@ function readIlocItem(b: Uint8Array, loc: ItemLocation): Uint8Array | null {
   return out;
 }
 
+// Deliberately self-contained (no `./depth-xmp` import): sharing the parser
+// would add a shared chunk request to the peek path, and the walker is meant
+// to stay one chunk. Behavioral parity and the shared caps are pinned against
+// `depth-xmp.ts`/`main.cpp` by `depth-xmp-parity.test.ts`.
+const MAX_DEPTH_XMP_TAG_BYTES = 128;
+
 function readDepthXmpTag(text: string, tag: string): string | undefined {
   const open = `<${tag}>`;
   const i = text.indexOf(open);
   if (i < 0) return undefined;
   const start = i + open.length;
   const j = text.indexOf(`</${tag}>`, start);
-  if (j < 0 || j - start > 128) return undefined;
+  if (j < 0 || j - start > MAX_DEPTH_XMP_TAG_BYTES) return undefined;
   return text.slice(start, j).trim();
 }
 
@@ -562,7 +582,7 @@ function readDepthSummary(
   props: Property[],
   assoc: Map<number, Set<number>>,
   locations: Map<number, ItemLocation>
-): HeicDepthSummary | null {
+): { hasDepth: boolean; depth?: HeicDepthSummary } {
   let depthId: number | null = null;
   for (const entry of irefEntries) {
     if (entry.type !== 'auxl' || !entry.tos.includes(primaryId)) continue;
@@ -572,9 +592,13 @@ function readDepthSummary(
       break;
     }
   }
-  if (depthId === null) return null;
+  if (depthId === null) return { hasDepth: false };
+  // `hasDepth` is the structural verdict (linked depth auxiliary item); the
+  // summary object needs a readable non-zero ispe and is omitted otherwise.
   const dims = findProperty(props, assoc, depthId, 'ispe');
-  if (dims === undefined || dims.width === 0 || dims.height === 0) return null;
+  if (dims === undefined || dims.width === 0 || dims.height === 0) {
+    return { hasDepth: true };
+  }
   const summary: HeicDepthSummary = { width: dims.width, height: dims.height };
   const pixi = findProperty(props, assoc, depthId, 'pixi');
   if (pixi?.bitDepth !== undefined) summary.bitDepth = pixi.bitDepth;
@@ -603,7 +627,7 @@ function readDepthSummary(
       }
     }
   }
-  return summary;
+  return { hasDepth: true, depth: summary };
 }
 
 /**

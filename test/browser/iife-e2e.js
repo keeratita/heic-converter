@@ -7,6 +7,10 @@
  *    load-time `document.currentScript` capture.
  * 2. Decoder-injection override: `new HeicConverter.LibheifDecoder({ locateFile })`
  *    — the documented custom-hosting escape hatch.
+ * 3. Wasm-proof leg: `nativeDecode: false` forces the libheif WASM path using
+ *    the sibling binary.
+ * 4. Portrait renderer leg: portrait options exercise the inlined renderer
+ *    chunk (f/16 stored vs f/1.4 blurred differ).
  */
 /* global HeicConverter */
 (async () => {
@@ -66,6 +70,33 @@
     }
     lines.push(`wasm-proof ok type=${forced.type} size=${forced.size}`);
     out.dataset.wasmLegDone = 'true';
+
+    // 4. Portrait renderer leg: the IIFE inlines the lazy renderer chunk, so
+    //    a depth-bearing fixture must convert with portrait options too.
+    const portraitResponse = await fetch('/test/fixtures/portrait-depth.heic');
+    if (!portraitResponse.ok) {
+      throw new Error(`portrait fixture fetch failed: ${portraitResponse.status}`);
+    }
+    const portraitBytes = new Uint8Array(await portraitResponse.arrayBuffer());
+    const stored = await HeicConverter.convertHeic(portraitBytes, {
+      to: 'png',
+      nativeDecode: false,
+      portrait: { aperture: 16 },
+    });
+    const blurred = await HeicConverter.convertHeic(portraitBytes, {
+      to: 'png',
+      nativeDecode: false,
+      portrait: { aperture: 1.4 },
+    });
+    if (stored.type !== 'image/png' || blurred.type !== 'image/png' || stored.size === 0 || blurred.size === 0) {
+      throw new Error(`portrait IIFE conversion produced ${stored.type}/${stored.size} and ${blurred.type}/${blurred.size}`);
+    }
+    const storedBytes = new Uint8Array(await stored.arrayBuffer());
+    const blurredBytes = new Uint8Array(await blurred.arrayBuffer());
+    if (storedBytes.length === blurredBytes.length && storedBytes.every((b, i) => b === blurredBytes[i])) {
+      throw new Error('portrait IIFE conversion: f/16 and f/1.4 outputs are identical');
+    }
+    lines.push(`portrait ok stored=${stored.size} blurred=${blurred.size}`);
 
     finish(null);
   } catch (error) {

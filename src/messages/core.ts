@@ -144,16 +144,25 @@ export const Messages = {
     `${bytes} of ${budget} bytes (the container is adversarial or the collection is unusually large)`,
   DecodeFaulted: (bytes: number): string =>
     `Decoder faulted on a ${bytes}-byte image (out of memory, or a corrupted WebAssembly instance); retry — a faulted pooled decoder is discarded, not reused`,
+  DepthDecodeFailedWithDetail: (detail: string, bytes: number): string =>
+    `HEIC depth decoding failed: ${detail} (input: ${bytes} bytes)`,
+  DepthDecodeHeaderInvalid: (
+    width: number,
+    height: number,
+    bitDepth: number,
+    bytes: number
+  ): string =>
+    `HEIC depth decode returned an invalid header (${width}x${height}, bit depth ${bitDepth}; input: ${bytes} bytes)`,
   DepthDecoderUnsupported:
     'The provided decoder does not support depth decoding (decodeDepth is not implemented); use LibheifDecoder',
-  PortraitInvalid: (value: unknown): string =>
-    `portrait.aperture must be a finite number between 1.4 and 16, got: ${value}`,
+  PortraitInvalid: (value: unknown, min: number, max: number): string =>
+    `portrait.aperture must be a finite number between ${min} and ${max}, got: ${value}`,
   PortraitRequiresDepthDecoder:
     'portrait requires a decoder implementing decodeDepth (use LibheifDecoder); custom decoders without depth support cannot render Portrait effects',
   NoDepthMap:
     'portrait option requires a HEIC with a depth map, but the input has no depth channel',
-  PortraitDepthInvalid:
-    'portrait rendering requires a valid depth plane whose dimensions and data length match its stored samples',
+  PortraitDepthInvalid: (width: number, height: number, expected: number, actual: number): string =>
+    `portrait depth plane must have positive integer dimensions and matching data length: got ${width}x${height}, expected ${expected} samples, got ${actual}`,
   PortraitChunkLoadFailed: (message: string): string =>
     `Failed to load the Portrait renderer chunk (dist/portrait-*.mjs): ${message}`,
   ProgressCallbackThrew: (message: string): string =>

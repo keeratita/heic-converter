@@ -315,6 +315,9 @@ function jpegExifOrientation(bytes) {
 }
 
 async function runPortraitTest() {
+  const portraitChunksBefore = performance
+    .getEntriesByType('resource')
+    .filter((entry) => /\/dist\/portrait-[^/]+\.mjs$/.test(entry.name)).length;
   const portraitBlob = await fetchFixture('portrait-depth.heic');
   const exampleBlob = await fetchFixture('example.heic');
 
@@ -477,6 +480,7 @@ async function runPortraitTest() {
 
   results.portrait = {
     defaultUnchanged: true,
+    portraitChunksBefore,
     changedAt2: diff2.changed,
     totalDiffAt2: diff2.total,
     totalDiffAt14: diff14.total,

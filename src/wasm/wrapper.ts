@@ -53,6 +53,10 @@ const RESULT_ERROR_LEN = 32; // Uint32
 // d_min/d_max/z_near/z_far at 48/56/64/72). width === 0 with error_len === 0
 // means the container has no depth channel.
 const DEPTH_HEADER_BYTES = 80;
+const DEPTH_FLAG_Z_NEAR = 1;
+const DEPTH_FLAG_Z_FAR = 2;
+const DEPTH_FLAG_D_MIN = 4;
+const DEPTH_FLAG_D_MAX = 8;
 const DEPTH_WIDTH = 0;
 const DEPTH_HEIGHT = 4;
 const DEPTH_BIT_DEPTH = 8;
@@ -216,6 +220,50 @@ export class LibheifDecoder implements IHeicDecoder {
     data: Uint8Array,
     onProgress?: (percent: number) => void
   ): Promise<DecodedImage> {
+    return this.runNativeDecode(
+      data,
+      onProgress,
+      'heic_decode',
+      (module, inputPtr, len) => module._heic_decode(inputPtr, len),
+      (module, resultPtr) => module._heic_result_free(resultPtr),
+      (module, resultPtr, len) => this.readResult(module, resultPtr, len)
+    );
+  }
+
+  /**
+   * Decodes the primary image's depth auxiliary channel into an owned
+   * `DecodedDepth`, or `null` when the container has no depth channel.
+   * Progress/cancellation boundaries and cleanup mirror `decode()`: the
+   * result is released exactly once after copying, and a trap faults the
+   * instance through the same typed-error path.
+   */
+  async decodeDepth(
+    data: Uint8Array,
+    onProgress?: (percent: number) => void
+  ): Promise<DecodedDepth | null> {
+    return this.runNativeDecode(
+      data,
+      onProgress,
+      'heic_decode_depth',
+      (module, inputPtr, len) => module._heic_decode_depth(inputPtr, len),
+      (module, resultPtr) => module._heic_depth_result_free(resultPtr),
+      (module, resultPtr, len) => this.readDepthResult(module, resultPtr, len)
+    );
+  }
+
+  // Shared single-call C-ABI protocol: module readiness, progress-throw
+  // containment and save/restore, null-result fault, typed error wrapping,
+  // guarded cleanup in the faulted-arena order, and post-success progress
+  // errors. `decode()` and `decodeDepth()` differ only in the export names,
+  // release function, and result reader.
+  private async runNativeDecode<T>(
+    data: Uint8Array,
+    onProgress: ((percent: number) => void) | undefined,
+    callName: string,
+    invoke: (module: HeicDecoderModule, inputPtr: number, len: number) => number,
+    release: (module: HeicDecoderModule, resultPtr: number) => void,
+    read: (module: HeicDecoderModule, resultPtr: number, dataLen: number) => T
+  ): Promise<T> {
     if (!this.module) {
       await this.initialize();
     }
@@ -246,7 +294,7 @@ export class LibheifDecoder implements IHeicDecoder {
         }
       : null;
 
-    let decoded: DecodedImage;
+    let decoded: T;
     let inputPtr = 0;
     let resultPtr = 0;
     try {
@@ -260,7 +308,7 @@ export class LibheifDecoder implements IHeicDecoder {
       const previousProgressCb = module.__progressCb ?? null;
       module.__progressCb = wrappedProgress;
       try {
-        resultPtr = module._heic_decode(inputPtr, uploaded.input.byteLength);
+        resultPtr = invoke(module, inputPtr, uploaded.input.byteLength);
       } finally {
         module.__progressCb = previousProgressCb;
       }
@@ -269,9 +317,9 @@ export class LibheifDecoder implements IHeicDecoder {
         // C++ returns 0 only when even the result allocation failed — a
         // broken module, same class as a trap. TypeError (not a
         // `HeicConverterError`) so the fault path below takes it.
-        throw new TypeError('heic_decode returned a null result');
+        throw new TypeError(`${callName} returned a null result`);
       }
-      decoded = this.readResult(module, resultPtr, data.byteLength);
+      decoded = read(module, resultPtr, data.byteLength);
     } catch (error) {
       throw this.typedDecodeFailure(error, data.byteLength);
     } finally {
@@ -281,81 +329,7 @@ export class LibheifDecoder implements IHeicDecoder {
       // never replace the typed error in flight.
       try {
         if (resultPtr !== 0) {
-          module._heic_result_free(resultPtr);
-        }
-        if (inputPtr !== 0) {
-          module._free(inputPtr);
-        }
-      } catch {
-        // The module faulted; markFaulted above already retired it.
-      }
-    }
-
-    if (progressErrorSeen) {
-      // Decode succeeded but the host callback threw — report it with cause.
-      throw progressCallbackError(progressError);
-    }
-
-    return decoded;
-  }
-
-  /**
-   * Decodes the primary image's depth auxiliary channel into an owned
-   * `DecodedDepth`, or `null` when the container has no depth channel.
-   * Progress/cancellation boundaries and cleanup mirror `decode()`: the
-   * result is released exactly once after copying, and a trap faults the
-   * instance through the same typed-error path.
-   */
-  async decodeDepth(
-    data: Uint8Array,
-    onProgress?: (percent: number) => void
-  ): Promise<DecodedDepth | null> {
-    if (!this.module) {
-      await this.initialize();
-    }
-    const module = this.module;
-    if (!module) {
-      throw new HeicConverterError('decode_failed', Messages.DecoderFreedDuringDecode);
-    }
-
-    let progressErrorSeen = false;
-    let progressError: unknown;
-    const wrappedProgress = onProgress
-      ? (percent: number): void => {
-          try {
-            onProgress(clampPercent(percent));
-          } catch (error) {
-            progressErrorSeen = true;
-            progressError = error;
-            module.__progressCb = null;
-          }
-        }
-      : null;
-
-    let decoded: DecodedDepth | null;
-    let inputPtr = 0;
-    let resultPtr = 0;
-    try {
-      const uploaded = this.uploadInput(module, data);
-      inputPtr = uploaded.inputPtr;
-      const previousProgressCb = module.__progressCb ?? null;
-      module.__progressCb = wrappedProgress;
-      try {
-        resultPtr = module._heic_decode_depth(inputPtr, uploaded.input.byteLength);
-      } finally {
-        module.__progressCb = previousProgressCb;
-      }
-      if (resultPtr === 0) {
-        throw new TypeError('heic_decode_depth returned a null result');
-      }
-      decoded = this.readDepthResult(module, resultPtr, data.byteLength);
-    } catch (error) {
-      throw this.typedDecodeFailure(error, data.byteLength);
-    } finally {
-      module.__progressCb = null;
-      try {
-        if (resultPtr !== 0) {
-          module._heic_depth_result_free(resultPtr);
+          release(module, resultPtr);
         }
         if (inputPtr !== 0) {
           module._free(inputPtr);
@@ -366,6 +340,7 @@ export class LibheifDecoder implements IHeicDecoder {
     }
 
     if (progressErrorSeen) {
+      // Decode succeeded but the host callback threw — report it with cause.
       throw progressCallbackError(progressError);
     }
     return decoded;
@@ -394,13 +369,16 @@ export class LibheifDecoder implements IHeicDecoder {
       // the C++ `make_depth_error` encoding.
       throw new HeicConverterError(
         'decode_failed',
-        Messages.DecodeFailedWithDetail(sanitizeDecoderDetail(detail), dataByteLength)
+        Messages.DepthDecodeFailedWithDetail(sanitizeDecoderDetail(detail), dataByteLength)
       );
     }
     const height = header.getInt32(DEPTH_HEIGHT, true);
     const bitDepth = header.getInt32(DEPTH_BIT_DEPTH, true);
     if (height <= 0 || (bitDepth !== 8 && bitDepth !== 16)) {
-      throw new HeicConverterError('decode_failed', Messages.DecodeFailed(dataByteLength));
+      throw new HeicConverterError(
+        'decode_failed',
+        Messages.DepthDecodeHeaderInvalid(width, height, bitDepth, dataByteLength)
+      );
     }
     const plane = header.getUint32(DEPTH_PLANE, true);
     const stride = header.getUint32(DEPTH_STRIDE, true);
@@ -430,10 +408,10 @@ export class LibheifDecoder implements IHeicDecoder {
     const representation = rep >= 0 && rep <= 3 ? representations[rep] : undefined;
     if (representation !== undefined) decoded.representation = representation;
     const flags = header.getUint32(DEPTH_FLAGS, true);
-    if ((flags & 1) !== 0) decoded.zNear = header.getFloat64(DEPTH_Z_NEAR, true);
-    if ((flags & 2) !== 0) decoded.zFar = header.getFloat64(DEPTH_Z_FAR, true);
-    if ((flags & 4) !== 0) decoded.dMin = header.getFloat64(DEPTH_D_MIN, true);
-    if ((flags & 8) !== 0) decoded.dMax = header.getFloat64(DEPTH_D_MAX, true);
+    if ((flags & DEPTH_FLAG_Z_NEAR) !== 0) decoded.zNear = header.getFloat64(DEPTH_Z_NEAR, true);
+    if ((flags & DEPTH_FLAG_Z_FAR) !== 0) decoded.zFar = header.getFloat64(DEPTH_Z_FAR, true);
+    if ((flags & DEPTH_FLAG_D_MIN) !== 0) decoded.dMin = header.getFloat64(DEPTH_D_MIN, true);
+    if ((flags & DEPTH_FLAG_D_MAX) !== 0) decoded.dMax = header.getFloat64(DEPTH_D_MAX, true);
 
     const xmpPtr = header.getUint32(DEPTH_XMP, true);
     const xmpLen = header.getUint32(DEPTH_XMP_LEN, true);

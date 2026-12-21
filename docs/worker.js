@@ -34,6 +34,7 @@ self.onmessage = async (event) => {
       blob instanceof ArrayBuffer ? [blob] : []
     );
   } catch (error) {
-    self.postMessage({ id, type: 'result', ok: false, error: error?.stack ?? error?.message ?? String(error) });
+    console.error('[converter.worker.js] conversion failed', error);
+    self.postMessage({ id, type: 'result', ok: false, error: error?.message ?? String(error) });
   }
 };

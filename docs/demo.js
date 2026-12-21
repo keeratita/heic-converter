@@ -36,6 +36,9 @@ let conversionId = 0;
 // Portrait controls are enabled only after the selected file is confirmed to
 // carry a depth auxiliary map (getHeicInfo is pure JS and needs no WASM boot).
 let portraitAvailable = false;
+// Avoid repeating the same inspection-failure warning on every file selection;
+// reset once inspection succeeds again.
+let lastInspectWarningKey = null;
 
 function formatBytes(bytes) {
   if (bytes < 1024) return `${bytes} B`;
@@ -53,6 +56,12 @@ function formatAperture(value) {
   return `f/${Number(value).toFixed(1).replace(/\.0$/, '')}`;
 }
 
+function setApertureText(value) {
+  const label = formatAperture(value);
+  portraitApertureVal.textContent = label;
+  portraitApertureEl.setAttribute('aria-valuetext', label);
+}
+
 function resetPortraitState(
   note = 'Drop an iPhone Portrait HEIC with a depth map to add depth-driven background blur.'
 ) {
@@ -63,8 +72,45 @@ function resetPortraitState(
   portraitNoteEl.textContent = note;
 }
 
-function applyPortraitInfo(info) {
-  if (!info?.hasDepth) {
+function formatConversionError(error) {
+  const raw = error instanceof Error ? error.message : 'Unknown conversion error';
+  const firstLine = raw.split('\n', 1)[0].trim() || 'Unknown conversion error';
+  const code =
+    error && typeof error === 'object' && 'code' in error ? error.code : undefined;
+  const chunkLoad =
+    code === 'module_load_failed' ||
+    code === 'max_bytes_load_failed' ||
+    code === 'worker_load_failed' ||
+    /Failed to load .*chunk/i.test(firstLine);
+  return chunkLoad
+    ? 'A required code file could not be loaded. Reload the page if assets were incomplete, then retry.'
+    : firstLine;
+}
+
+function applyPortraitInfo(info, inspectError) {
+  if (inspectError != null) {
+    const warningKey = inspectError.code ?? 'unknown';
+    if (lastInspectWarningKey !== warningKey) {
+      console.warn('[heic-converter] depth inspection failed', inspectError);
+      lastInspectWarningKey = warningKey;
+    }
+    const loadFailure =
+      inspectError.code === 'module_load_failed' || inspectError.code === 'inspect_load_failed';
+    resetPortraitState(
+      loadFailure
+        ? 'Could not load the depth-inspection code — portrait blur is unavailable. Reload if the page assets were incomplete.'
+        : 'Could not inspect this file for a depth map — portrait blur is unavailable.'
+    );
+    return;
+  }
+  lastInspectWarningKey = null;
+  if (info === null) {
+    resetPortraitState(
+      'Could not read this file\'s depth information — portrait blur is unavailable.'
+    );
+    return;
+  }
+  if (!info.hasDepth) {
     resetPortraitState('No depth map in this file — portrait blur is unavailable.');
     return;
   }
@@ -77,11 +123,12 @@ function applyPortraitInfo(info) {
   if (depth) {
     details.push(`${depth.width}×${depth.height} depth map`);
     if (depth.bitDepth) details.push(`${depth.bitDepth}-bit`);
-    if (depth.simulatedAperture) details.push(`simulated ${formatAperture(depth.simulatedAperture)}`);
+    if (depth.simulatedAperture) {
+      details.push(`recorded ${formatAperture(depth.simulatedAperture)} on the phone`);
+    }
   }
   portraitNoteEl.textContent =
-    `Depth map detected${details.length ? ` (${details.join(', ')})` : ''}. ` +
-    'Adds blur to the stored image — the phone\'s baked Portrait blur cannot be removed.';
+    `Depth map detected${details.length ? ` (${details.join(', ')})` : ''}.`;
 }
 
 function resetOutput() {
@@ -186,11 +233,17 @@ async function setFile(file) {
   resetPortraitState('Checking for a depth map…');
   setStatus('Reading file…');
 
-  const info = await getHeicInfo(file).catch(() => null);
+  let info = null;
+  let inspectError = null;
+  try {
+    info = await getHeicInfo(file);
+  } catch (error) {
+    inspectError = error;
+  }
   if (id !== conversionId) {
     return; // superseded while the depth map was being inspected
   }
-  applyPortraitInfo(info);
+  applyPortraitInfo(info, inspectError);
   setControlsEnabled(true);
   setStatus('File ready. Choose output settings and convert.');
 }
@@ -240,7 +293,7 @@ portraitModeEl.addEventListener('change', () => {
 });
 
 portraitApertureEl.addEventListener('input', () => {
-  portraitApertureVal.textContent = formatAperture(portraitApertureEl.value);
+  setApertureText(portraitApertureEl.value);
 });
 
 convertBtn.addEventListener('click', async () => {
@@ -319,9 +372,7 @@ convertBtn.addEventListener('click', async () => {
     // Keep the full error (including cause chain) for debugging — it stays
     // local to the page.
     console.error('[heic-converter] conversion failed', error);
-    const message =
-      error instanceof Error ? error.message : 'Unknown conversion error';
-    setStatus(`Conversion failed: ${message}`, 'error');
+    setStatus(`Conversion failed: ${formatConversionError(error)}`, 'error');
     progressEl.style.width = '0%';
   } finally {
     if (id === conversionId) {

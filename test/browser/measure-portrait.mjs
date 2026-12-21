@@ -9,8 +9,11 @@
  *
  * Measures `applyPortraitBlur` in Chromium on a synthetic 3024×4032 RGBA
  * raster with a 576×768 8-bit disparity map (the real iPhone Portrait map
- * size). Gate: median added time ≤ 1,000 ms on the dev machine. Prints the
- * median, min/max, and heap delta; exits non-zero on failure.
+ * size). Runs on a blank script-less page (no concurrent API suite), warms
+ * up once, then times three runs of the in-place production path
+ * (`inPlace: true`, the mode `convertHeic` uses for owned decoders) on a
+ * fresh copy prepared outside the timer. Gate: median added time ≤ 1,000 ms
+ * on the dev machine. Prints median and min/max; exits non-zero on failure.
  */
 import { chromium } from 'playwright';
 import { readdirSync } from 'node:fs';
@@ -35,7 +38,7 @@ async function main() {
   try {
     browser = await chromium.launch({ headless: true });
     const page = await browser.newPage();
-    await page.goto(`${BASE_URL}/api-test.html`, { waitUntil: 'load' });
+    await page.goto(`${BASE_URL}/measure-portrait.html`, { waitUntil: 'load' });
     const result = await page.evaluate(
       async ({ chunk, runs }) => {
         const mod = await import(`/dist/${chunk}`);
@@ -70,17 +73,32 @@ async function main() {
           dMax: 0.655762,
           scale: { intMinValue: 0, intMaxValue: 255, floatMinValue: 0.348389, floatMaxValue: 0.655762 },
         };
-        const image = { data, width, height };
+        // Warm up JIT/caches outside the timed runs on a disposable copy and
+        // verify the renderer actually changes pixels (a no-op cannot pass).
+        const warm = data.slice();
+        const warmOut = mod.applyPortraitBlur({ data: warm, width, height }, depth, {
+          aperture: 2.8,
+          inPlace: true,
+        });
+        if (warmOut !== warm) throw new Error('in-place renderer returned a fresh buffer');
+        let changed = false;
+        for (let i = 0; i < warm.length; i += 4) {
+          if (warm[i] !== data[i] || warm[i + 1] !== data[i + 1] || warm[i + 2] !== data[i + 2]) {
+            changed = true;
+            break;
+          }
+        }
+        if (!changed) throw new Error('portrait blur produced unchanged pixels');
         const times = [];
-        let heapBefore = 0;
-        let heapAfter = 0;
         for (let i = 0; i < runs; i++) {
-          heapBefore = performance.memory?.usedJSHeapSize ?? 0;
+          // The decoded RGBA buffer already exists before blur in production,
+          // so allocate each run's disposable buffer outside the timer.
+          const frame = data.slice();
+          const image = { data: frame, width, height };
           const t0 = performance.now();
-          const out = mod.applyPortraitBlur(image, depth, { aperture: 2.8 });
+          const out = mod.applyPortraitBlur(image, depth, { aperture: 2.8, inPlace: true });
           const ms = performance.now() - t0;
-          heapAfter = performance.memory?.usedJSHeapSize ?? 0;
-          if (out.length !== data.length) throw new Error('renderer returned wrong length');
+          if (out !== frame) throw new Error('in-place renderer returned a fresh buffer');
           times.push(ms);
         }
         times.sort((a, b) => a - b);
@@ -89,7 +107,6 @@ async function main() {
           medianMs: median,
           minMs: times[0],
           maxMs: times[times.length - 1],
-          heapDeltaMb: (heapAfter - heapBefore) / (1024 * 1024),
           userAgent: navigator.userAgent,
         };
       },
@@ -97,8 +114,8 @@ async function main() {
     );
     console.log(`Chromium (${result.userAgent})`);
     console.log(
-      `applyPortraitBlur 3024×4032 + 576×768 depth ×${RUNS}: median ${result.medianMs.toFixed(1)} ms ` +
-        `(min ${result.minMs.toFixed(1)}, max ${result.maxMs.toFixed(1)}), heap delta ${result.heapDeltaMb.toFixed(1)} MB`
+      `applyPortraitBlur (in-place) 3024×4032 + 576×768 depth ×${RUNS}: median ${result.medianMs.toFixed(1)} ms ` +
+        `(min ${result.minMs.toFixed(1)}, max ${result.maxMs.toFixed(1)})`
     );
     const pass = Number.isFinite(result.medianMs) && result.medianMs <= LIMIT_MS;
     console.log(

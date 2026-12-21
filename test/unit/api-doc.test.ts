@@ -71,6 +71,13 @@ const collectExports = (source: string, seen = new Set<string>()): Set<string> =
       }
     }
   }
+  // Local re-export lists (`export { Foo };`) carry no `from` clause.
+  for (const match of source.matchAll(/export\s+(?:type\s+)?\{([^}]*)\}\s*;/g)) {
+    for (const name of match[1].split(',')) {
+      const trimmed = name.trim().split(/\s+as\s+/)[1] ?? name.trim();
+      if (trimmed) names.add(trimmed);
+    }
+  }
   for (const match of source.matchAll(/export\s+\*\s+from\s+'([^']+)'/g)) {
     const specifier = match[1];
     if (specifier.startsWith('.')) {
@@ -87,6 +94,21 @@ const collectExports = (source: string, seen = new Set<string>()): Set<string> =
 };
 
 const publicExports = (): string[] => [...collectExports(indexSource)].sort();
+
+/** Names imported from the package root in the API.md "Entry points" example. */
+const documentedImportNames = (): string[] => {
+  const section = apiDoc.indexOf('## Entry points');
+  const fenceStart = apiDoc.indexOf('```ts', section);
+  const fenceEnd = apiDoc.indexOf('```', fenceStart + 5);
+  const block = apiDoc.slice(fenceStart, fenceEnd);
+  const match = block.match(/import\s*\{([\s\S]*?)\}\s*from\s*'@keeratita\/heic-converter'/);
+  if (!match) throw new Error('API.md entry-point import block not found');
+  return match[1]
+    .split(',')
+    .map((entry) => entry.trim().replace(/^type\s+/, ''))
+    .filter((entry) => entry.length > 0)
+    .sort();
+};
 
 describe('API.md error table', () => {
   it('documents exactly the codes the public type declares', () => {
@@ -112,6 +134,12 @@ describe('API.md export coverage', () => {
       (name) => !new RegExp(`\\b${name}\\b`).test(apiDoc)
     );
     expect(undocumented, `undocumented exports: ${undocumented.join(', ')}`).toEqual([]);
+  });
+
+  it('every documented package-root import is actually exported', () => {
+    const exported = new Set(publicExports());
+    const missing = documentedImportNames().filter((name) => !exported.has(name));
+    expect(missing, `documented but not exported: ${missing.join(', ')}`).toEqual([]);
   });
 
   it('is not vacuous — the entry point publishes a substantial surface', () => {

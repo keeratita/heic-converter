@@ -49,6 +49,57 @@ const size_t kMaxExifParseBytes = 4 * 1024 * 1024;
 // Defensive cap: enough blocks for any real file, bounds a crafted count.
 const int kMaxMetadataBlocks = 64;
 
+// Temporarily tightens one libheif context security limit and restores it on
+// scope exit, so a future early return can never leak the tighter cap into
+// the rest of the decode or teardown.
+class ScopedSecurityLimit {
+public:
+    ScopedSecurityLimit(heif_security_limits* limits,
+                        uint64_t heif_security_limits::*field,
+                        uint64_t value)
+        : limits_(limits), field_(field), saved_(limits ? limits->*field : 0) {
+        if (limits_) {
+            limits_->*field = value;
+        }
+    }
+
+    ~ScopedSecurityLimit() {
+        if (limits_) {
+            limits_->*field_ = saved_;
+        }
+    }
+
+    ScopedSecurityLimit(const ScopedSecurityLimit&) = delete;
+    ScopedSecurityLimit& operator=(const ScopedSecurityLimit&) = delete;
+
+    void update(uint64_t value) {
+        if (limits_) {
+            limits_->*field_ = value;
+        }
+    }
+
+private:
+    heif_security_limits* limits_;
+    uint64_t heif_security_limits::*field_;
+    uint64_t saved_;
+};
+
+// Frees info, then the depth handle before the primary; nullable so
+// partial-failure paths share one cleanup.
+void release_depth_handles(const heif_depth_representation_info* info,
+                           heif_image_handle* depth_handle,
+                           heif_image_handle* primary) {
+    if (info != nullptr) {
+        heif_depth_representation_info_free(info);
+    }
+    if (depth_handle != nullptr) {
+        heif_image_handle_release(depth_handle);
+    }
+    if (primary != nullptr) {
+        heif_image_handle_release(primary);
+    }
+}
+
 std::string heif_error_to_string(const heif_error& err) {
     std::string msg = "Error code " + std::to_string(err.code) +
                       " (subcode " + std::to_string(err.subcode) + "): ";
@@ -438,13 +489,9 @@ std::vector<heif_item_id> top_level_ids_with_primary_first(heif_context* ctx) {
     return ids;
 }
 
-// Decodes one image handle to completion: progress plumbing, the
-// orientation/EXIF policy, the dimension caps, and the owned-copy result.
-// Shared by heic_decode (primary) and heic_decode_at (indexed) so the
-// per-image contract exists once. On failure the context is freed here; on
-// success the context rides inside the result and heic_result_free ends it.
-DecodeResult* decode_image_from_handle(heif_context* ctx, heif_image_handle* handle,
-                                       const uint8_t* bytes, size_t len) {
+// Progress-callback decoding options shared by the primary and depth decode
+// paths so the progress plumbing exists once.
+heif_decoding_options* make_progress_options() {
     g_max_progress = 0;
     heif_decoding_options* options = heif_decoding_options_alloc();
     options->start_progress = [](enum heif_progress_step, int max_progress, void*) {
@@ -457,6 +504,29 @@ DecodeResult* decode_image_from_handle(heif_context* ctx, heif_image_handle* han
     };
     options->progress_user_data = nullptr;
     call_js_progress(0.0);
+    return options;
+}
+
+std::string depth_dimension_error(int width, int height) {
+    return "Depth image dimensions " + std::to_string(width) + "x" + std::to_string(height) +
+           " exceed the supported limits (" + std::to_string(kMaxDecodeDimension) +
+           "px per side, " + std::to_string(kMaxDepthPixels / (1024 * 1024)) + "MP total)";
+}
+
+bool depth_dimensions_exceed_limits(int width, int height) {
+    return width > kMaxDecodeDimension || height > kMaxDecodeDimension ||
+           (width > 0 && height > 0 &&
+            (uint64_t)width * (uint64_t)height > kMaxDepthPixels);
+}
+
+// Decodes one image handle to completion: progress plumbing, the
+// orientation/EXIF policy, the dimension caps, and the owned-copy result.
+// Shared by heic_decode (primary) and heic_decode_at (indexed) so the
+// per-image contract exists once. On failure the context is freed here; on
+// success the context rides inside the result and heic_result_free ends it.
+DecodeResult* decode_image_from_handle(heif_context* ctx, heif_image_handle* handle,
+                                       const uint8_t* bytes, size_t len) {
+    heif_decoding_options* options = make_progress_options();
 
     heif_image* img = nullptr;
     heif_error err = heif_decode_image(handle, &img, heif_colorspace_RGB, heif_chroma_interleaved_RGBA, options);
@@ -488,6 +558,14 @@ DecodeResult* decode_image_from_handle(heif_context* ctx, heif_image_handle* han
             n_blocks = kMaxMetadataBlocks;
         }
         if (n_blocks > 0) {
+            // `get_metadata_size` eagerly materializes the item before returning
+            // its size and keeps it attached to the context until free. Lower
+            // the per-block limit to the REMAINING aggregate budget so repeated
+            // extents/blocks cannot retain up to 64 × 4 GB before our cap runs.
+            heif_security_limits* limits = heif_context_get_security_limits(ctx);
+            ScopedSecurityLimit exif_block_limit(
+                limits, &heif_security_limits::max_memory_block_size, kMaxExifParseBytes);
+            uint64_t exif_budget = kMaxExifParseBytes;
             std::vector<heif_item_id> ids((size_t)n_blocks);
             int got = heif_image_handle_get_list_of_metadata_block_IDs(
                 handle, "Exif", ids.data(), n_blocks);
@@ -495,8 +573,18 @@ DecodeResult* decode_image_from_handle(heif_context* ctx, heif_image_handle* han
                 if (!exif_block.empty() && (pending_transform || orientation != 1)) {
                     break; // have everything we came for
                 }
+                if (exif_budget < 8) {
+                    break; // no room for a valid Exif block
+                }
+                exif_block_limit.update(exif_budget);
                 size_t msize = heif_image_handle_get_metadata_size(handle, ids[i]);
-                if (msize < 8 || msize > kMaxExifParseBytes) {
+                if (msize == 0 || msize > exif_budget) {
+                    continue;
+                }
+                // The loaded block stays resident in the context even when we
+                // skip it below; charge it against the aggregate budget.
+                exif_budget -= msize;
+                if (msize < 8) {
                     continue;
                 }
                 std::vector<uint8_t> buf(msize);
@@ -672,65 +760,74 @@ DepthResult* decode_depth_raw(const uint8_t* bytes, size_t len) {
     heif_image_handle* depth_handle = nullptr;
     herr = heif_image_handle_get_depth_image_handle(primary, depth_id, &depth_handle);
     if (herr.code != heif_error_Ok) {
-        if (info != nullptr) {
-            heif_depth_representation_info_free(info);
-        }
-        heif_image_handle_release(primary);
+        release_depth_handles(info, nullptr, primary);
         heif_context_free(ctx);
         return make_depth_error(heif_error_to_string(herr));
     }
 
+    // Reject over-cap signalled dimensions before decoding allocates a plane.
+    // The post-decode check below remains authoritative (signalled sizes can lie).
+    const int signalled_width = heif_image_handle_get_width(depth_handle);
+    const int signalled_height = heif_image_handle_get_height(depth_handle);
+    if (depth_dimensions_exceed_limits(signalled_width, signalled_height)) {
+        release_depth_handles(info, depth_handle, primary);
+        heif_context_free(ctx);
+        return make_depth_error(depth_dimension_error(signalled_width, signalled_height));
+    }
+
     // XMP is a `mime` metadata block attached to the depth item via `cdsc`
-    // (not the primary's own XMP). Bounded and fail-safe.
+    // (not the primary's own XMP). Bounded and fail-safe. libheif's metadata
+    // getter eagerly materializes the item before returning its size, so lower
+    // the context's per-block limit to the XMP cap for the duration of the
+    // metadata loop: an oversized item is refused before it allocates.
     std::vector<uint8_t> xmp_bytes;
-    int n_blocks = heif_image_handle_get_number_of_metadata_blocks(depth_handle, "mime");
-    if (n_blocks > kMaxMetadataBlocks) {
-        n_blocks = kMaxMetadataBlocks;
-    }
-    if (n_blocks > 0) {
-        std::vector<heif_item_id> meta_ids((size_t)n_blocks);
-        const int got_meta = heif_image_handle_get_list_of_metadata_block_IDs(
-            depth_handle, "mime", meta_ids.data(), n_blocks);
-        for (int i = 0; i < got_meta && xmp_bytes.empty(); ++i) {
-            const char* content_type =
-                heif_image_handle_get_metadata_content_type(depth_handle, meta_ids[(size_t)i]);
-            if (content_type == nullptr || std::strcmp(content_type, "application/rdf+xml") != 0) {
-                continue;
-            }
-            const size_t msize = heif_image_handle_get_metadata_size(depth_handle, meta_ids[(size_t)i]);
-            if (msize == 0 || msize > kMaxDepthXmpBytes) {
-                continue;
-            }
-            std::vector<uint8_t> buf(msize);
-            if (heif_image_handle_get_metadata(depth_handle, meta_ids[(size_t)i], buf.data()).code ==
-                heif_error_Ok) {
-                xmp_bytes = std::move(buf);
+    heif_security_limits* limits = heif_context_get_security_limits(ctx);
+    {
+        ScopedSecurityLimit xmp_block_limit(
+            limits, &heif_security_limits::max_memory_block_size, kMaxDepthXmpBytes);
+        int n_blocks = heif_image_handle_get_number_of_metadata_blocks(depth_handle, "mime");
+        if (n_blocks > kMaxMetadataBlocks) {
+            n_blocks = kMaxMetadataBlocks;
+        }
+        if (n_blocks > 0) {
+            std::vector<heif_item_id> meta_ids((size_t)n_blocks);
+            const int got_meta = heif_image_handle_get_list_of_metadata_block_IDs(
+                depth_handle, "mime", meta_ids.data(), n_blocks);
+            for (int i = 0; i < got_meta && xmp_bytes.empty(); ++i) {
+                const char* content_type =
+                    heif_image_handle_get_metadata_content_type(depth_handle, meta_ids[(size_t)i]);
+                if (content_type == nullptr ||
+                    std::strcmp(content_type, "application/rdf+xml") != 0) {
+                    continue;
+                }
+                const size_t msize =
+                    heif_image_handle_get_metadata_size(depth_handle, meta_ids[(size_t)i]);
+                if (msize == 0 || msize > kMaxDepthXmpBytes) {
+                    continue;
+                }
+                std::vector<uint8_t> buf(msize);
+                if (heif_image_handle_get_metadata(depth_handle, meta_ids[(size_t)i],
+                                                   buf.data())
+                        .code == heif_error_Ok) {
+                    xmp_bytes = std::move(buf);
+                }
             }
         }
     }
 
-    heif_decoding_options* options = heif_decoding_options_alloc();
-    g_max_progress = 0;
-    options->start_progress = [](enum heif_progress_step, int max_progress, void*) {
-        g_max_progress = max_progress;
-    };
-    options->on_progress = [](enum heif_progress_step, int progress, void*) {
-        if (g_max_progress > 0) {
-            call_js_progress((double)progress / (double)g_max_progress * 100.0);
-        }
-    };
-    options->progress_user_data = nullptr;
-    call_js_progress(0.0);
-
+    heif_decoding_options* options = make_progress_options();
     heif_image* img = nullptr;
-    herr = heif_decode_image(depth_handle, &img, heif_colorspace_monochrome,
-                             heif_chroma_monochrome, options);
-    heif_decoding_options_free(options);
-    if (info != nullptr) {
-        heif_depth_representation_info_free(info);
+    {
+        // Tighten the context's pixel budget for the depth decode itself so a
+        // codec cannot allocate more than the depth cap even if the bitstream
+        // lies about dimensions; the guard restores it immediately after.
+        ScopedSecurityLimit depth_pixel_limit(
+            limits, &heif_security_limits::max_image_size_pixels, kMaxDepthPixels);
+        herr = heif_decode_image(depth_handle, &img, heif_colorspace_monochrome,
+                                 heif_chroma_monochrome, options);
     }
-    heif_image_handle_release(depth_handle);
-    heif_image_handle_release(primary);
+    heif_decoding_options_free(options);
+    release_depth_handles(info, depth_handle, primary);
     if (herr.code != heif_error_Ok) {
         if (img != nullptr) {
             heif_image_release(img);
@@ -741,14 +838,10 @@ DepthResult* decode_depth_raw(const uint8_t* bytes, size_t len) {
 
     const int width = heif_image_get_width(img, heif_channel_Y);
     const int height = heif_image_get_height(img, heif_channel_Y);
-    if (width <= 0 || height <= 0 || width > kMaxDecodeDimension ||
-        height > kMaxDecodeDimension || (uint64_t)width * (uint64_t)height > kMaxDepthPixels) {
+    if (width <= 0 || height <= 0 || depth_dimensions_exceed_limits(width, height)) {
         heif_image_release(img);
         heif_context_free(ctx);
-        return make_depth_error("Decoded depth image dimensions " + std::to_string(width) + "x" +
-                                std::to_string(height) + " exceed the supported limits (" +
-                                std::to_string(kMaxDecodeDimension) + "px per side, " +
-                                std::to_string(kMaxDepthPixels / (1024 * 1024)) + "MP total)");
+        return make_depth_error(depth_dimension_error(width, height));
     }
     const int storage_bits = heif_image_get_bits_per_pixel(img, heif_channel_Y);
     if (storage_bits != 8 && storage_bits != 16) {

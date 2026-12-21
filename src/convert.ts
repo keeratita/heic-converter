@@ -224,6 +224,21 @@ export async function convertHeic<S extends OutputShape = 'blob'>(
 ): Promise<ConvertResult<S>> {
   // 1. Validate options first so invalid values fail before any I/O or decode.
   const format = options?.to ?? 'jpeg';
+  function rethrowRenderError(error: unknown): never {
+    // Pass library errors through unchanged so their specific code
+    // (invalid_crop, format_unsupported, ...) survives; wrap anything else.
+    if (error instanceof HeicConverterError) {
+      throw error;
+    }
+    throw new HeicConverterError(
+      'render_encode_failed',
+      Messages.RenderEncodeFailed(
+        format,
+        error instanceof Error ? error.message : String(error)
+      ),
+      { cause: error }
+    );
+  }
   validateConvertOptions(options);
   // Probe the environment before the expensive WASM load so the error names
   // the real cause (no canvas), and run the AVIF probe here too — unsupported
@@ -306,6 +321,10 @@ export async function convertHeic<S extends OutputShape = 'blob'>(
       decoded = await initAndDecode(decoder);
     }
 
+    // Cancellation during the primary decode must not pay for a depth decode
+    // (or let a depth error mask `aborted`).
+    throwIfAborted(signal);
+
     // Portrait needs the depth auxiliary channel from the same decoder before
     // it is released; the depth plane is an owned copy that survives free().
     // Decoded without progress events so the primary's withheld 100% gate
@@ -352,21 +371,13 @@ export async function convertHeic<S extends OutputShape = 'blob'>(
         const blurred = portraitModule.applyPortraitBlur(
           { data: decoded.data, width: decoded.width, height: decoded.height },
           decodedDepth,
-          { aperture: options.portrait.aperture }
+          // Only library-owned decoders hand us a disposable buffer; an injected
+          // decoder may retain and reuse its DecodedImage across calls.
+          { aperture: options.portrait.aperture, inPlace: ownsDecoder }
         );
         decoded = { ...decoded, data: blurred };
       } catch (error) {
-        if (error instanceof HeicConverterError) {
-          throw error;
-        }
-        throw new HeicConverterError(
-          'render_encode_failed',
-          Messages.RenderEncodeFailed(
-            format,
-            error instanceof Error ? error.message : String(error)
-          ),
-          { cause: error }
-        );
+        rethrowRenderError(error);
       }
     }
     throwIfAborted(signal);
@@ -438,19 +449,7 @@ export async function convertHeic<S extends OutputShape = 'blob'>(
         ...renderTail
       );
     } catch (error) {
-      // Pass library errors through unchanged so their specific code
-      // (invalid_crop, format_unsupported, ...) survives; wrap anything else.
-      if (error instanceof HeicConverterError) {
-        throw error;
-      }
-      throw new HeicConverterError(
-        'render_encode_failed',
-        Messages.RenderEncodeFailed(
-          format,
-          error instanceof Error ? error.message : String(error)
-        ),
-        { cause: error }
-      );
+      rethrowRenderError(error);
     }
     // Aborted conversions must not report completion: check cancellation
     // before releasing the withheld 100%.

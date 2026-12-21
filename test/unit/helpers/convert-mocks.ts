@@ -101,9 +101,8 @@ export class MockLibheifDecoder {
       data: new Uint8ClampedArray(mockState.defaultDecodedImage.data),
     } satisfies DecodedImage;
   });
-  // The multi-image surface: default resolves two copies of the default
-  // image; suites override via `mockState.decodeAllImpl` (abort/failure/
-  // progress scenarios).
+  // Raw depth channel: resolves `null` (no depth map) unless a suite sets
+  // `mockState.decodeDepthImpl` for success/failure scenarios.
   decodeDepth = vi.fn(
     async (data: Uint8Array, onProgress?: (percent: number) => void) => {
       if (mockState.decodeDepthImpl) {

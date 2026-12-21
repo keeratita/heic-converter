@@ -27,6 +27,12 @@ export interface PortraitBlurOptions {
   aperture: number;
   /** Optional normalized disparity focus plane in [0, 1] (tests/future use). */
   focus?: number;
+  /**
+   * Internal conversion fast path: render into the caller's owned RGBA buffer
+   * instead of allocating a second full-resolution copy. Default false keeps
+   * the standalone renderer non-mutating.
+   */
+  inPlace?: boolean;
 }
 
 interface SmallLevel {
@@ -85,14 +91,15 @@ function downsamplePremultiplied(src: PortraitImage, factor: number): SmallLevel
 
 // One clamped-edge box pass over premultiplied RGBA bytes, horizontally or
 // vertically. Sliding sums keep each pass O(pixels) regardless of radius.
+// Writes into the caller-provided `out` buffer (reused across passes).
 function boxPass(
   src: Uint8ClampedArray,
   width: number,
   height: number,
   radius: number,
-  horizontal: boolean
-): Uint8ClampedArray {
-  const out = new Uint8ClampedArray(src.length);
+  horizontal: boolean,
+  out: Uint8ClampedArray
+): void {
   const window = radius * 2 + 1;
   if (horizontal) {
     for (let y = 0; y < height; y++) {
@@ -129,18 +136,18 @@ function boxPass(
       }
     }
   }
-  return out;
 }
 
 function blurLevel(level: SmallLevel, radius: number): SmallLevel {
-  let data = level.data;
+  const scratch = new Uint8ClampedArray(level.data.length);
   // Two box iterations approximate a Gaussian closely enough for bokeh at
-  // small radii without a weighted kernel per pixel.
+  // small radii without a weighted kernel per pixel. Alternate between the
+  // level buffer and one scratch buffer instead of allocating per pass.
   for (let pass = 0; pass < 2; pass++) {
-    data = boxPass(data, level.width, level.height, radius, true);
-    data = boxPass(data, level.width, level.height, radius, false);
+    boxPass(level.data, level.width, level.height, radius, true, scratch);
+    boxPass(scratch, level.width, level.height, radius, false, level.data);
   }
-  return { ...level, data };
+  return level;
 }
 
 function depthRange(depth: DecodedDepth): { min: number; max: number } {
@@ -159,28 +166,43 @@ function normalizedSample(sample: number, min: number, max: number): number {
   return clamp01((sample - min) / (max - min));
 }
 
-function defaultFocus(depth: DecodedDepth, min: number, max: number): number {
-  const hist = new Uint32Array(256);
+// The renderer works in a nearness coordinate (like disparity): 0 = far,
+// 1 = near. `uniform-z` maps larger stored values to farther depths, so its
+// normalized samples are inverted; all other representations increase with
+// nearness (uniform-inverse-z is inverse depth, i.e. disparity-like).
+function sampleNearness(
+  sample: number,
+  min: number,
+  max: number,
+  invert: boolean
+): number {
+  const norm = normalizedSample(sample, min, max);
+  return invert ? 1 - norm : norm;
+}
+
+function defaultFocus(depth: DecodedDepth, min: number, max: number, invert: boolean): number {
+  // Histogram over raw sample values so a constant plane resolves to its
+  // exact value (a bin-center estimate would leave a tiny non-zero CoC on
+  // every pixel). The subject is assumed near the high-nearness end:
+  // 90th-percentile nearness = 90th-percentile raw normally, or 10th-
+  // percentile raw for inverted `uniform-z` maps.
+  const maxRaw = depth.bitDepth === 8 ? 255 : 65535;
+  const hist = new Uint32Array(maxRaw + 1);
   const data = depth.data;
   for (let i = 0; i < data.length; i++) {
-    const norm = normalizedSample(data[i], min, max);
-    const bin = Math.min(255, Math.floor(norm * 256));
-    hist[bin]++;
+    hist[data[i]]++;
   }
-  // The subject (in-focus plane) is assumed to be near the high-disparity
-  // end of the map; 90th percentile avoids letting a few nearest-pixel
-  // outliers drag the focus plane.
-  const target = data.length * 0.9;
+  const target = data.length * (invert ? 0.1 : 0.9);
   let cum = 0;
-  let bin = 255;
-  for (let i = 0; i < 256; i++) {
+  let rawValue = maxRaw;
+  for (let i = 0; i < hist.length; i++) {
     cum += hist[i];
     if (cum >= target) {
-      bin = i;
+      rawValue = i;
       break;
     }
   }
-  return Math.min(1, (bin + 0.5) / 256);
+  return sampleNearness(rawValue, min, max, invert);
 }
 
 // Bilinear depth lookup mapped from image pixel centers to depth pixel
@@ -193,23 +215,28 @@ function sampleDepth(
   imageW: number,
   imageH: number,
   x: number,
-  y: number
+  y: number,
+  invert: boolean
 ): number {
   const dw = depth.width;
   const dh = depth.height;
   const dx = ((x + 0.5) / imageW) * dw - 0.5;
   const dy = ((y + 0.5) / imageH) * dh - 0.5;
-  const x0 = Math.max(0, Math.min(dw - 1, Math.floor(dx)));
-  const y0 = Math.max(0, Math.min(dh - 1, Math.floor(dy)));
+  // Clamp the continuous coordinate before splitting into cell and fraction;
+  // clamping only the cell index would blend toward the second texel at edges.
+  const cx = Math.max(0, Math.min(dw - 1, dx));
+  const cy = Math.max(0, Math.min(dh - 1, dy));
+  const x0 = Math.floor(cx);
+  const y0 = Math.floor(cy);
   const x1 = Math.min(dw - 1, x0 + 1);
   const y1 = Math.min(dh - 1, y0 + 1);
-  const fx = clamp01(dx - Math.floor(dx));
-  const fy = clamp01(dy - Math.floor(dy));
+  const fx = cx - x0;
+  const fy = cy - y0;
   const data = depth.data;
-  const v00 = normalizedSample(data[y0 * dw + x0], min, max);
-  const v10 = normalizedSample(data[y0 * dw + x1], min, max);
-  const v01 = normalizedSample(data[y1 * dw + x0], min, max);
-  const v11 = normalizedSample(data[y1 * dw + x1], min, max);
+  const v00 = sampleNearness(data[y0 * dw + x0], min, max, invert);
+  const v10 = sampleNearness(data[y0 * dw + x1], min, max, invert);
+  const v01 = sampleNearness(data[y1 * dw + x0], min, max, invert);
+  const v11 = sampleNearness(data[y1 * dw + x1], min, max, invert);
   const top = v00 + (v10 - v00) * fx;
   const bottom = v01 + (v11 - v01) * fx;
   return top + (bottom - top) * fy;
@@ -225,12 +252,14 @@ function sampleLevel(
 ): void {
   const dx = ((x + 0.5) / level.factor) - 0.5;
   const dy = ((y + 0.5) / level.factor) - 0.5;
-  const x0 = Math.max(0, Math.min(level.width - 1, Math.floor(dx)));
-  const y0 = Math.max(0, Math.min(level.height - 1, Math.floor(dy)));
+  const cx = Math.max(0, Math.min(level.width - 1, dx));
+  const cy = Math.max(0, Math.min(level.height - 1, dy));
+  const x0 = Math.floor(cx);
+  const y0 = Math.floor(cy);
   const x1 = Math.min(level.width - 1, x0 + 1);
   const y1 = Math.min(level.height - 1, y0 + 1);
-  const fx = clamp01(dx - Math.floor(dx));
-  const fy = clamp01(dy - Math.floor(dy));
+  const fx = cx - x0;
+  const fy = cy - y0;
   const d = level.data;
   const o00 = (y0 * level.width + x0) * 4;
   const o10 = (y0 * level.width + x1) * 4;
@@ -280,8 +309,12 @@ export function applyPortraitBlur(
     depth.height <= 0 ||
     depth.data.length !== depthLength
   ) {
-    throw new HeicConverterError('render_encode_failed', Messages.PortraitDepthInvalid);
+    throw new HeicConverterError(
+      'decode_failed',
+      Messages.PortraitDepthInvalid(depth.width, depth.height, depthLength, depth.data.length)
+    );
   }
+  const inPlace = options.inPlace === true;
   const aperture = options.aperture;
   if (
     typeof aperture !== 'number' ||
@@ -289,7 +322,10 @@ export function applyPortraitBlur(
     aperture < PORTRAIT_MIN_APERTURE ||
     aperture > PORTRAIT_MAX_APERTURE
   ) {
-    throw new HeicConverterError('invalid_input', Messages.PortraitInvalid(aperture));
+    throw new HeicConverterError(
+      'invalid_input',
+      Messages.PortraitInvalid(aperture, PORTRAIT_MIN_APERTURE, PORTRAIT_MAX_APERTURE)
+    );
   }
 
   // CoC strength grows monotonically as aperture widens; f/16 is the no-op
@@ -299,14 +335,15 @@ export function applyPortraitBlur(
       (1 / PORTRAIT_MIN_APERTURE - 1 / PORTRAIT_MAX_APERTURE)
   );
   if (strength <= 0) {
-    return new Uint8ClampedArray(image.data);
+    return inPlace ? image.data : new Uint8ClampedArray(image.data);
   }
 
   const maxRadius = Math.max(2, Math.min(width, height) * MAX_BLUR_RADIUS_FRACTION);
   const step = maxRadius / (MAX_BLUR_LEVELS - 1);
   const { min, max } = depthRange(depth);
+  const invert = depth.representation === 'uniform-z';
   const focus =
-    options.focus !== undefined ? clamp01(options.focus) : defaultFocus(depth, min, max);
+    options.focus !== undefined ? clamp01(options.focus) : defaultFocus(depth, min, max, invert);
 
   // Build blurred pyramid levels for fixed CoC radii step, 2*step, 3*step.
   const levels: SmallLevel[] = [];
@@ -316,7 +353,11 @@ export function applyPortraitBlur(
     levels.push(blurLevel(downsamplePremultiplied(image, factor), radius));
   }
 
-  const out = new Uint8ClampedArray(expectedLength);
+  // Conversion's owned-decoder path passes `inPlace: true` so the renderer
+  // reuses the already-consumed source raster (avoids a second full-res RGBA
+  // allocation, ~256 MB at the 64 MP decode cap). Standalone callers get a
+  // fresh buffer; zero-CoC pixels are copied when not in place.
+  const out = inPlace ? image.data : new Uint8ClampedArray(expectedLength);
   const src = image.data;
   const p0 = new Float32Array(4);
   const p1 = new Float32Array(4);
@@ -324,13 +365,15 @@ export function applyPortraitBlur(
   for (let y = 0; y < height; y++) {
     for (let x = 0; x < width; x++) {
       const o = (y * width + x) * 4;
-      const disparity = sampleDepth(depth, min, max, width, height, x, y);
+      const disparity = sampleDepth(depth, min, max, width, height, x, y, invert);
       const radius = strength * Math.abs(disparity - focus) * maxRadius;
       if (radius <= 0) {
-        out[o] = src[o];
-        out[o + 1] = src[o + 1];
-        out[o + 2] = src[o + 2];
-        out[o + 3] = src[o + 3];
+        if (!inPlace) {
+          out[o] = src[o];
+          out[o + 1] = src[o + 1];
+          out[o + 2] = src[o + 2];
+          out[o + 3] = src[o + 3];
+        }
         continue;
       }
       // Levels array holds blurred pyramids for k=1..maxAfter; source (k=0)

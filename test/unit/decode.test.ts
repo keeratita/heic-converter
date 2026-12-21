@@ -9,7 +9,7 @@ vi.mock('../../src/wasm', async () => {
   return { LibheifDecoder: MockLibheifDecoder };
 });
 
-import { decodeHeic, decodeHeicAll } from '../../src/decode';
+import { decodeHeic, decodeHeicAll, decodeHeicDepth } from '../../src/decode';
 import { decodeHeic as entryDecodeHeic, decodeHeicAll as entryDecodeHeicAll } from '../../src/index';
 import type { DecodedImage } from '../../src/types';
 
@@ -218,6 +218,110 @@ describe('decodeHeic', () => {
       height: 1,
       data: new Uint8ClampedArray([0, 0, 0, 255]),
     });
+  });
+});
+
+describe('decodeHeicDepth', () => {
+  beforeEach(() => {
+    resetConvertMocks();
+  });
+
+  const fakeDepth = {
+    width: 1,
+    height: 1,
+    bitDepth: 8 as const,
+    data: new Uint8Array([7]),
+  };
+
+  it('decodes depth with a fresh owned decoder and frees it', async () => {
+    mockState.decodeDepthImpl = async () => fakeDepth;
+    await expect(decodeHeicDepth(new Uint8Array([1]))).resolves.toBe(fakeDepth);
+    expect(mockState.decoderInstances).toHaveLength(1);
+    expect(mockState.decoderInstances[0].initialize).toHaveBeenCalledTimes(1);
+    expect(mockState.decoderInstances[0].decodeDepth).toHaveBeenCalledTimes(1);
+    expect(mockState.decoderInstances[0].free).toHaveBeenCalledTimes(1);
+  });
+
+  it('propagates a depth decode error unchanged and still frees the owned decoder', async () => {
+    const boom = new Error('depth boom');
+    mockState.decodeDepthImpl = async () => {
+      throw boom;
+    };
+    await expect(decodeHeicDepth(new Uint8Array([1]))).rejects.toBe(boom);
+    expect(mockState.decoderInstances[0].free).toHaveBeenCalledTimes(1);
+  });
+
+  it('withholds 100% and reports a throwing progress callback, freeing the decoder', async () => {
+    const seen: number[] = [];
+    mockState.decodeDepthImpl = async (_data, onProgress) => {
+      onProgress?.(40);
+      onProgress?.(100);
+      return fakeDepth;
+    };
+    const error = await decodeHeicDepth(new Uint8Array([1]), {
+      onProgress: (percent) => {
+        seen.push(percent);
+        if (percent === 40) throw new Error('host boom');
+      },
+    }).catch((e: unknown) => e);
+    expect(error).toMatchObject({ code: 'progress_callback_failed' });
+    expect(seen).toEqual([40]);
+    expect(mockState.decoderInstances[0].free).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects aborted when cancelled during the depth decode, before completion', async () => {
+    const controller = new AbortController();
+    mockState.decodeDepthImpl = async () => {
+      controller.abort();
+      return fakeDepth;
+    };
+    const seen: number[] = [];
+    await expect(
+      decodeHeicDepth(new Uint8Array([1]), {
+        signal: controller.signal,
+        onProgress: (percent) => seen.push(percent),
+      })
+    ).rejects.toMatchObject({ code: 'aborted' });
+    expect(seen).toEqual([]);
+    expect(mockState.decoderInstances[0].free).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects aborted while input resolves before creating a decoder', async () => {
+    const controller = new AbortController();
+    const blobLike = {
+      arrayBuffer: async (): Promise<ArrayBuffer> => {
+        controller.abort();
+        return new Uint8Array([1]).buffer as ArrayBuffer;
+      },
+    };
+    await expect(
+      decodeHeicDepth(blobLike as unknown as Blob, { signal: controller.signal })
+    ).rejects.toMatchObject({ code: 'aborted' });
+    expect(mockState.decoderInstances).toHaveLength(0);
+  });
+
+  it('validates a depth-capable decoder before reading input', async () => {
+    const arrayBuffer = vi.fn();
+    const blobLike = { arrayBuffer } as unknown as Blob;
+    const badDecoder = {
+      initialize: vi.fn(),
+      decode: vi.fn(),
+      decodeDepth: 'not-a-function',
+      free: vi.fn(),
+    };
+    await expect(
+      decodeHeicDepth(blobLike, { decoder: badDecoder as never })
+    ).rejects.toMatchObject({ code: 'invalid_input' });
+    expect(arrayBuffer).not.toHaveBeenCalled();
+  });
+
+  it('treats a null injected decoder as absent and uses a fresh owned decoder', async () => {
+    mockState.decodeDepthImpl = async () => fakeDepth;
+    await expect(
+      decodeHeicDepth(new Uint8Array([1]), { decoder: null as never })
+    ).resolves.toBe(fakeDepth);
+    expect(mockState.decoderInstances).toHaveLength(1);
+    expect(mockState.decoderInstances[0].free).toHaveBeenCalledTimes(1);
   });
 });
 

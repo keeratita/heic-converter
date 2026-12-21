@@ -3,7 +3,11 @@ import { Messages } from './messages/core';
 import { HeicConverterError } from './errors';
 import { resolveInputBytes } from './input';
 import { progressGateFor } from './progress';
-import { throwIfAborted, validateDecodeOptions } from './validate';
+import {
+  throwIfAborted,
+  validateDecodeOptions,
+  validateDepthCapableDecoder,
+} from './validate';
 import type {
   DecodeAllOptions,
   DecodeOptions,
@@ -132,6 +136,7 @@ export async function decodeHeicDepth(
   options?: DecodeOptions
 ): Promise<DecodedDepth | null> {
   validateDecodeOptions(options);
+  validateDepthCapableDecoder(options?.decoder, Messages.DepthDecoderUnsupported);
   const signal = options?.signal;
   throwIfAborted(signal);
 
@@ -141,10 +146,9 @@ export async function decodeHeicDepth(
   const injected = options?.decoder;
   const decoder: IHeicDecoder = injected ?? new LibheifDecoder();
   const progress = progressGateFor(options?.onProgress);
-  const decodeDepth = decoder.decodeDepth;
-  if (!decodeDepth) {
-    throw new HeicConverterError('invalid_input', Messages.DepthDecoderUnsupported);
-  }
+  // Capability was validated above (including nullish decoder -> fresh
+  // LibheifDecoder); the non-null assertion mirrors convertHeic's portrait path.
+  const decodeDepth = decoder.decodeDepth!;
 
   try {
     await initializeDecoder(decoder);

@@ -38,7 +38,6 @@ const HEIF_BRANDS = new Set([
 ]);
 const AVIF_BRANDS = new Set(['avif', 'avis']);
 
-/** What {@link getHeicInfo} reports about a HEIC/HEIF container. */
 /** Depth-channel summary reported by {@link HeicInfo.depth}. */
 export interface HeicDepthSummary {
   /** Coded width of the depth auxiliary item (`ispe`). */
@@ -57,6 +56,7 @@ export interface HeicDepthSummary {
   accuracy?: string;
 }
 
+/** What {@link getHeicInfo} reports about a HEIC/HEIF container. */
 export interface HeicInfo {
   /**
    * Coded width (the primary item's `ispe` extent). Together with
@@ -107,9 +107,10 @@ export interface HeicInfo {
   hasDepth: boolean;
   /**
    * Structural + metadata summary of the depth auxiliary item, present when
-   * {@link HeicInfo.hasDepth} is true and the item's `ispe` is readable.
-   * XMP-derived fields are optional and fail-safe (malformed XMP omits them,
-   * never fails the peek).
+   * {@link HeicInfo.hasDepth} is true and the item's `ispe` is readable and
+   * non-zero (zero/missing `ispe` still reports `hasDepth: true` with `depth`
+   * undefined). XMP-derived fields are optional and fail-safe (malformed XMP
+   * omits them, never fails the peek).
    */
   depth?: HeicDepthSummary;
   /**

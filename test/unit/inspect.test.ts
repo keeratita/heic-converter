@@ -17,6 +17,7 @@ import {
   putU32,
 } from './helpers/exif-block';
 import { EXIF_TAGS } from '../../src/render/exif';
+import { DEPTH_XMP_PARITY_CASES, pickDepthXmpFields } from './helpers/depth-xmp-cases';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FIXTURE_DIR = path.join(__dirname, '../fixtures');
@@ -1397,6 +1398,8 @@ function depthWithXmp(
     baseOffset?: number | ((payloadStart: number) => number);
     extents?: Array<{ offset: number; length: number }>;
     constructionMethod?: number;
+    ilocOverride?: Uint8Array;
+    extraMetaChildren?: Uint8Array[];
   } = {}
 ): Uint8Array {
   const xmpBytes = new TextEncoder().encode(xmpText);
@@ -1415,20 +1418,22 @@ function depthWithXmp(
         { type: 'cdsc', from: 3, tos: cdscTos },
       ],
     });
-    const loc = ilocBox(
-      [
-        {
-          id: 3,
-          baseOffset: typeof base === 'function' ? base(payloadStart) : base,
-          extents: opts.extents ?? [{ offset: 0, length: xmpBytes.length }],
-          constructionMethod: opts.constructionMethod ?? 0,
-        },
-      ],
-      opts.iloc ?? {}
-    );
+    const loc =
+      opts.ilocOverride ??
+      ilocBox(
+        [
+          {
+            id: 3,
+            baseOffset: typeof base === 'function' ? base(payloadStart) : base,
+            extents: opts.extents ?? [{ offset: 0, length: xmpBytes.length }],
+            constructionMethod: opts.constructionMethod ?? 0,
+          },
+        ],
+        opts.iloc ?? {}
+      );
     return container({
       ...spec,
-      extraChildren: [loc],
+      extraChildren: [loc, ...(opts.extraMetaChildren ?? [])],
       tail: xmpBytes,
     });
   };
@@ -1483,9 +1488,11 @@ describe('depth summary parsing', () => {
     }
   });
 
-  it('withholds depth when the linked depth item has no readable ispe', async () => {
+  it('reports hasDepth structurally but omits depth when no readable ispe exists', async () => {
     const noIspe = depthBaseSpec({ depthAssoc: [4, 5] });
-    expect((await getHeicInfo(container(noIspe)))?.hasDepth).toBe(false);
+    const noIspeInfo = await getHeicInfo(container(noIspe));
+    expect(noIspeInfo?.hasDepth).toBe(true);
+    expect(noIspeInfo?.depth).toBeUndefined();
     const zeroIspe = depthBaseSpec({
       props: [
         ispeBox(100, 50),
@@ -1495,7 +1502,16 @@ describe('depth summary parsing', () => {
       ],
       depthAssoc: [3, 4],
     });
-    expect((await getHeicInfo(container(zeroIspe)))?.hasDepth).toBe(false);
+    const zeroIspeInfo = await getHeicInfo(container(zeroIspe));
+    expect(zeroIspeInfo?.hasDepth).toBe(true);
+    expect(zeroIspeInfo?.depth).toBeUndefined();
+  });
+
+  it('matches parseDepthXmp on the shared boundary cases', async () => {
+    for (const testCase of DEPTH_XMP_PARITY_CASES) {
+      const info = await getHeicInfo(depthWithXmp(testCase.xmp));
+      expect(pickDepthXmpFields(info?.depth), testCase.name).toEqual(testCase.expected);
+    }
   });
 
   it('reads XMP only from the mime item whose cdsc targets the depth item', async () => {
@@ -1604,21 +1620,20 @@ describe('depth summary parsing', () => {
   });
 
   it('treats malformed iloc boxes as absent locations without failing the peek', async () => {
-    const happy = container(HAPPY());
     const malformedPayloads: Uint8Array[] = [
-      box('iloc', new Uint8Array(0)), // shorter than 8 bytes
-      fullBox('iloc', 3, new Uint8Array(8)), // unsupported version
-      fullBox('iloc', 2, new Uint8Array([0x44, 0x40, 0, 0, 0])) as Uint8Array, // v2 count truncated
-      fullBox('iloc', 0, new Uint8Array([0x44, 0x40, 0, 1])) as Uint8Array, // item id truncated
-      fullBox('iloc', 2, new Uint8Array([0x44, 0x40, 0, 0, 0, 1])) as Uint8Array, // v2 id truncated
-      fullBox('iloc', 1, new Uint8Array([0x44, 0x40, 0, 1, 0, 1])) as Uint8Array, // method truncated
-      fullBox('iloc', 0, new Uint8Array([0x44, 0x40, 0, 1, 0, 1])) as Uint8Array, // data ref truncated
+      box('iloc', new Uint8Array(0)), // payload shorter than the 8-byte header floor
+      fullBox('iloc', 3, new Uint8Array(8)), // unsupported version > 2
+      fullBox('iloc', 2, new Uint8Array([0x44, 0x40, 0, 0, 0])) as Uint8Array, // v2 item_count truncated
+      fullBox('iloc', 0, new Uint8Array([0x44, 0x40, 0, 1])) as Uint8Array, // v0 item id truncated
+      fullBox('iloc', 2, new Uint8Array([0x44, 0x40, 0, 0, 0, 1])) as Uint8Array, // v2 item id truncated
+      fullBox('iloc', 1, new Uint8Array([0x44, 0x40, 0, 1, 0, 1])) as Uint8Array, // v1 construction method truncated
+      fullBox('iloc', 0, new Uint8Array([0x44, 0x40, 0, 1, 0, 1])) as Uint8Array, // data_reference_index truncated
       fullBox('iloc', 0, new Uint8Array([0x44, 0x40, 0, 1, 0, 1, 0, 0])) as Uint8Array, // base offset truncated
-      fullBox('iloc', 0, new Uint8Array([0x40, 0x00, 0, 1, 0, 1, 0, 0])) as Uint8Array, // extent count truncated? sizes 4/0 base0: offsetSize4 length0... let's ensure invalid
-      fullBox('iloc', 1, new Uint8Array([0x44, 0x40, 0, 1, 0, 1, 0, 0, 0, 0])) as Uint8Array, // method0, data ref, base missing?
-      fullBox('iloc', 1, new Uint8Array([0x44, 0x42, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1])) as Uint8Array, // indexSize2 invalid
-      fullBox('iloc', 0, new Uint8Array([0x44, 0x40, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1])) as Uint8Array, // offset truncated
-      fullBox('iloc', 0, new Uint8Array([0x44, 0x40, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0])) as Uint8Array, // length truncated
+      fullBox('iloc', 0, new Uint8Array([0x40, 0x00, 0, 1, 0, 1, 0, 0])) as Uint8Array, // extent count truncated
+      fullBox('iloc', 1, new Uint8Array([0x44, 0x40, 0, 1, 0, 1, 0, 0, 0, 0])) as Uint8Array, // base offset truncated after method/data ref
+      fullBox('iloc', 1, new Uint8Array([0x44, 0x42, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1])) as Uint8Array, // unsupported index width 2
+      fullBox('iloc', 0, new Uint8Array([0x44, 0x40, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1])) as Uint8Array, // extent offset truncated
+      fullBox('iloc', 0, new Uint8Array([0x44, 0x40, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0])) as Uint8Array, // extent length truncated
     ];
     for (const payload of malformedPayloads) {
       const info = await getHeicInfo(container({ ...HAPPY(), extraChildren: [payload] }));
@@ -1652,10 +1667,39 @@ describe('depth summary parsing', () => {
       new Uint8Array([0x44, 0x80, 0, 1, 0, 1, 0, 0, 0, 0, 1])
     );
     expect((await getHeicInfo(container({ ...HAPPY(), extraChildren: [truncBase8] })))?.width).toBe(100);
-    // malformed iloc alongside real fixture depth: depth still reported without XMP
-    const raw = Array.from(container(HAPPY()));
-    expect(happy.length).toBeGreaterThan(0);
-    expect(raw.length).toBeGreaterThan(0);
+
+    // Malformed iloc alongside a structurally valid depth item: the depth
+    // verdict survives without XMP-derived fields.
+    const malformedDepth = await getHeicInfo(
+      depthWithXmp(FULL_XMP, { ilocOverride: box('iloc', new Uint8Array(0)) })
+    );
+    expect(malformedDepth?.hasDepth).toBe(true);
+    expect(malformedDepth?.depth).toEqual({ width: 20, height: 10, bitDepth: 8 });
+  });
+
+  it('ignores duplicate iloc boxes and caps aggregate zero-width extents', async () => {
+    // A second iloc pointing item 3 at ftyp must not overwrite the first
+    // authoritative location (which reads the XMP tail).
+    const overwrite = ilocBox([{ id: 3, baseOffset: 0, extents: [{ offset: 0, length: 4 }] }]);
+    const firstWins = await getHeicInfo(
+      depthWithXmp(FULL_XMP, { extraMetaChildren: [overwrite] })
+    );
+    expect(firstWins?.depth).toMatchObject({ floatMinValue: 0.348389, simulatedAperture: 2.8 });
+
+    // 65 items x 64 zero-width extents = 4160 extents from a ~660-byte box:
+    // over the aggregate budget, so the box is ignored fail-safe.
+    const hugeExtents = ilocBox(
+      Array.from({ length: 65 }, (_, i) => ({
+        id: i + 1,
+        baseOffset: 0,
+        extents: Array.from({ length: 64 }, () => ({ offset: 0, length: 0 })),
+      })),
+      { version: 2, offsetSize: 0, lengthSize: 0, baseOffsetSize: 0 }
+    );
+    expect(hugeExtents.length).toBeLessThan(1024);
+    const capped = await getHeicInfo(depthWithXmp(FULL_XMP, { ilocOverride: hugeExtents }));
+    expect(capped?.hasDepth).toBe(true);
+    expect(capped?.depth).toEqual({ width: 20, height: 10, bitDepth: 8 });
   });
 
   it('rejects malformed auxC and pixi property boxes by failing the peek', async () => {

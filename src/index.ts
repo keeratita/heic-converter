@@ -37,6 +37,7 @@ export type {
   ImageFormat,
   LivePhotoParts,
   OutputShape,
+  PortraitOptions,
   ResizeOptions,
 } from './types';
 export { HeicConverterError };
@@ -98,7 +99,8 @@ const DECODER_FREED = 'Decoder was freed before decoding completed; call initial
 
 /**
  * Default WASM decoder (`libheif` + `libde265`) exposing the raw C-ABI decode
- * surface: `initialize()`, `decode()`, `decodeAll()`, and `free()`.
+ * surface: `initialize()`, `decode()`, `decodeDepth()`, `decodeAll()`, and
+ * `free()`.
  *
  * Thin facade over the real class, which lives in a lazy chunk: the
  * constructor and `free()` are synchronous by contract, so the facade carries
@@ -245,7 +247,8 @@ export class LibheifDecoder implements IHeicDecoder {
  *       blob instanceof ArrayBuffer ? [blob] : []
  *     );
  *   } catch (error) {
- *     self.postMessage({ id, type: 'result', ok: false, error: error?.stack ?? error?.message ?? String(error) });
+ *     console.error('[converter.worker.js] conversion failed', error);
+ *     self.postMessage({ id, type: 'result', ok: false, error: error?.message ?? String(error) });
  *   }
  * };
  * ```
@@ -367,12 +370,14 @@ export function freeSharedDecoder(): void {
  *   `invalid_quality`, `invalid_resize`, `invalid_crop`,
  *   `invalid_format` (unknown `to` value, `exif` with a non-EXIF target, or
  *   `maxBytes` with a `png`/`svg` target),
- *   `decoder_init_failed` (WASM
- *   module could not load), `decode_failed` (invalid/corrupt HEIC),
- *   `unsupported_environment` (no canvas APIs — e.g. Node.js, where raw RGBA
- *   decoding via `LibheifDecoder` is the supported path),
- *   `format_unsupported` (environment cannot encode the format, e.g. AVIF
- *   in Safari), `aborted` (`options.signal` aborted), or
+ *   `decoder_init_failed` (WASM module could not load),
+ *   `decode_failed` (invalid/corrupt HEIC or depth plane),
+ *   `no_depth` (`options.portrait` was set but the file has no depth channel),
+ *   `module_load_failed` (a lazy implementation or Portrait renderer chunk
+ *   could not be fetched), `unsupported_environment` (no canvas APIs — e.g.
+ *   Node.js, where raw RGBA decoding via `LibheifDecoder` is the supported
+ *   path), `format_unsupported` (environment cannot encode the format, e.g.
+ *   AVIF in Safari), `aborted` (`options.signal` aborted), or
  *   `render_encode_failed`.
  */
 export function convertHeic<S extends OutputShape = 'blob'>(
@@ -449,11 +454,13 @@ export function isHeic(input: HeicInput): Promise<boolean> {
 
 /**
  * Container peek: coded dimensions, orientation policy, transform presence,
- * top-level image count, gain-map presence, the Exif metadata summary
- * ({@link HeicInfo.exif}), and brand — read from the container without
- * booting the WASM decoder. The orientation/transform/summary facts come
- * from one whole-buffer `Exif\0\0` + fourcc signature scan (O(n) over the
- * input, like the transform scan — not a header-only parse). The first call
+ * top-level image count, gain-map presence, depth-channel presence and
+ * summary ({@link HeicInfo.hasDepth} / {@link HeicInfo.depth}), the Exif
+ * metadata summary ({@link HeicInfo.exif}), and brand — read from the
+ * container without booting the WASM decoder. The orientation, transform and
+ * summary facts come from one whole-buffer `Exif\0\0` + fourcc signature
+ * scan (O(n) over the input, like the transform scan — not a header-only
+ * parse). The first call
  * lazy-loads the inspection module (`dist/inspect-*.mjs`) and then the small
  * `dist/inspect-walker-*.mjs` chunk (deploy `dist/` as a whole); every later
  * call is pure JavaScript over bytes already in memory.
@@ -572,10 +579,11 @@ export function decodeHeic(
  * `Uint8Array` or 16-bit `Uint16Array`, stride padding stripped), libheif's
  * representation info when present (`representation`, `dMin`/`dMax`,
  * `zNear`/`zFar`), and the parsed `apdi`/`depthData` XMP `scale` plus
- * `simulatedAperture` when the depth item records one. Files without a depth
- * auxiliary item (or non-HEIC input) reject with typed errors exactly like
- * {@link decodeHeic}: `invalid_input`, `decoder_init_failed`, `decode_failed`,
- * `aborted`, or `progress_callback_failed`.
+ * `simulatedAperture` when the depth item records one. A valid HEIC without
+ * a depth auxiliary item resolves `null`; non-HEIC/malformed input rejects
+ * with the typed errors shared with {@link decodeHeic}: `invalid_input`,
+ * `decoder_init_failed`, `decode_failed`, `aborted`, or
+ * `progress_callback_failed`.
  *
  * The depth map is independent of the primary render: this entry point is
  * available in browsers and Node (WASM-only), while re-rendering a Portrait
@@ -587,6 +595,12 @@ export function decodeHeic(
  *   injected decoder implementing `decodeDepth` (the bundled `LibheifDecoder`
  *   implements it).
  * @returns The depth map, or `null` when the file has no depth channel.
+ * @throws HeicConverterError with a machine-readable `code`:
+ *   `module_load_failed` (lazy raw-decode chunk could not load),
+ *   `invalid_input` (unsupported input type/option, or an injected decoder
+ *   without `decodeDepth`), `decoder_init_failed` (WASM module could not
+ *   load), `decode_failed` (invalid/corrupt HEIC or malformed depth plane),
+ *   `aborted` (`options.signal` aborted), or `progress_callback_failed`.
  */
 export function decodeHeicDepth(
   input: HeicInput,

@@ -21,6 +21,36 @@ const sha256 = (data: Uint8Array | Uint16Array): string => createHash('sha256').
 
 const xmp = (body: string): Uint8Array => new TextEncoder().encode(body);
 
+function patchIspeDimensions(
+  source: Uint8Array,
+  fromWidth: number,
+  fromHeight: number,
+  toWidth: number,
+  toHeight: number
+): Uint8Array {
+  const bytes = new Uint8Array(source);
+  let patched = false;
+  for (let i = 0; i + 16 <= bytes.length; i++) {
+    if (
+      bytes[i] === 0x69 &&
+      bytes[i + 1] === 0x73 &&
+      bytes[i + 2] === 0x70 &&
+      bytes[i + 3] === 0x65
+    ) {
+      const view = new DataView(bytes.buffer, bytes.byteOffset + i + 8, 8);
+      if (view.getUint32(0, false) === fromWidth && view.getUint32(4, false) === fromHeight) {
+        view.setUint32(0, toWidth, false);
+        view.setUint32(4, toHeight, false);
+        patched = true;
+      }
+    }
+  }
+  if (!patched) {
+    throw new Error(`no ${fromWidth}x${fromHeight} ispe box found`);
+  }
+  return bytes;
+}
+
 describe('parseDepthXmp', () => {
   it('parses Apple apdi/depthData/depthBlurEffect tags and normalizes fourcc integers', () => {
     const parsed = parseDepthXmp(
@@ -147,6 +177,22 @@ describe('decodeHeicDepth (real WASM)', () => {
       expect(sha256(depth!.data)).toBe('4e21994ae448d3d37452c700074c06c251443e68b5e8f69f409d7b2b00e58bb5');
     });
 
+    it('rejects over-cap signalled depth dimensions before decoding', async () => {
+      const hostile = patchIspeDimensions(
+        readFixture('portrait-depth.heic'),
+        64,
+        64,
+        16385,
+        64
+      );
+      const error = await decodeHeicDepth(hostile, {
+        decoder: new LibheifDecoder({ wasmBinary: wasmBinary() }),
+      }).catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(HeicConverterError);
+      expect(error).toMatchObject({ code: 'decode_failed' });
+      expect((error as HeicConverterError).message).toContain('Depth image dimensions 16385x64');
+    });
+
     it('returns null for a container without a depth channel', async () => {
       expect(
         await decodeHeicDepth(readFixture('example.heic'), {
@@ -208,17 +254,26 @@ describe('decodeHeicDepth lifecycle and validation', () => {
     ).rejects.toMatchObject({ code: 'invalid_input' });
   });
 
-  it('rejects an injected decoder without decodeDepth before initialization', async () => {
+  it('rejects an injected decoder without a callable decodeDepth before input I/O', async () => {
     const initialize = vi.fn();
+    const arrayBuffer = vi.fn();
     const decoder = {
       initialize,
       decode: vi.fn(),
       free: vi.fn(),
     };
     await expect(
-      decodeHeicDepth(readFixture('portrait-depth.heic'), { decoder })
+      decodeHeicDepth({ arrayBuffer } as unknown as Blob, { decoder })
     ).rejects.toMatchObject({ code: 'invalid_input' });
     expect(initialize).not.toHaveBeenCalled();
+    expect(arrayBuffer).not.toHaveBeenCalled();
+
+    await expect(
+      decodeHeicDepth({ arrayBuffer } as unknown as Blob, {
+        decoder: { ...decoder, decodeDepth: 'not-a-function' } as never,
+      })
+    ).rejects.toMatchObject({ code: 'invalid_input' });
+    expect(arrayBuffer).not.toHaveBeenCalled();
   });
 
   it('uses an injected decoder implementing decodeDepth without freeing it', async () => {

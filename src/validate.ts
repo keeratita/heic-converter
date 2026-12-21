@@ -40,7 +40,7 @@ export function validateConvertOptions(options?: {
   background?: string;
   exif?: ExifEditOptions;
   portrait?: PortraitOptions;
-  decoder?: IHeicDecoder;
+  decoder?: IHeicDecoder | null;
   maxWidth?: number;
   maxHeight?: number;
   scale?: number;
@@ -181,12 +181,31 @@ function validateBackground(value: unknown): void {
   }
 }
 
+/**
+ * Shared depth-capability check for the injected-decoder paths: `null` and
+ * `undefined` mean "no injected decoder" (a fresh LibheifDecoder is used);
+ * any other decoder must implement `decodeDepth`. Kept here so
+ * `validateConvertOptions` (portrait) and `decodeHeicDepth` enforce the same
+ * rule before any input I/O.
+ */
+export function validateDepthCapableDecoder(
+  decoder: IHeicDecoder | null | undefined,
+  message: string
+): void {
+  if (decoder != null && typeof decoder.decodeDepth !== 'function') {
+    throw new HeicConverterError('invalid_input', message);
+  }
+}
+
 // Validates the whole `portrait` object up front (before input I/O): a plain
 // object with a finite numeric aperture inside the simulated f-stop range.
-function validatePortrait(value: unknown, decoder: IHeicDecoder | undefined): void {
+function validatePortrait(value: unknown, decoder: IHeicDecoder | null | undefined): void {
   if (value === undefined) return;
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    throw new HeicConverterError('invalid_input', Messages.PortraitInvalid(value));
+    throw new HeicConverterError(
+      'invalid_input',
+      Messages.PortraitInvalid(value, PORTRAIT_MIN_APERTURE, PORTRAIT_MAX_APERTURE)
+    );
   }
   const aperture = (value as { aperture?: unknown }).aperture;
   if (
@@ -195,13 +214,14 @@ function validatePortrait(value: unknown, decoder: IHeicDecoder | undefined): vo
     aperture < PORTRAIT_MIN_APERTURE ||
     aperture > PORTRAIT_MAX_APERTURE
   ) {
-    throw new HeicConverterError('invalid_input', Messages.PortraitInvalid(aperture));
+    throw new HeicConverterError(
+      'invalid_input',
+      Messages.PortraitInvalid(aperture, PORTRAIT_MIN_APERTURE, PORTRAIT_MAX_APERTURE)
+    );
   }
   // An injected decoder must implement depth decoding; the bundled
   // LibheifDecoder does, the native strategy is pinned away for portrait.
-  if (decoder !== undefined && typeof decoder.decodeDepth !== 'function') {
-    throw new HeicConverterError('invalid_input', Messages.PortraitRequiresDepthDecoder);
-  }
+  validateDepthCapableDecoder(decoder, Messages.PortraitRequiresDepthDecoder);
 }
 
 // Structural signal check so a non-AbortSignal value fails fast with
