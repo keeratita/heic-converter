@@ -13,6 +13,7 @@ export type HeicConverterErrorCode =
   | 'invalid_concurrency'
   | 'invalid_max_bytes'
   | 'invalid_livp'
+  | 'module_load_failed'
   | 'max_bytes_load_failed'
   | 'decoder_init_failed'
   | 'decode_failed'

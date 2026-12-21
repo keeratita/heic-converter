@@ -508,6 +508,35 @@ describe.skipIf(!hasArtifacts && !isCI)('LibheifDecoder (real WASM)', () => {
       expect(completed).toBe(5);
     });
 
+    it('should coalesce concurrent initialize calls on a fresh facade', async () => {
+      const decoder = new LibheifDecoder({ wasmBinary });
+      await expect(Promise.all([decoder.initialize(), decoder.initialize()])).resolves.toEqual([
+        undefined,
+        undefined,
+      ]);
+      decoder.free();
+    });
+
+    it('should reject decode when free() lands during the lazy chunk fetch', async () => {
+      const decoder = new LibheifDecoder({ wasmBinary });
+      const pending = decoder.decode(exampleHeic);
+      decoder.free();
+      await expect(pending).rejects.toMatchObject({
+        code: 'decode_failed',
+        message: 'Decoder was freed before decoding completed; call initialize() again.',
+      });
+    });
+
+    it('should reject decodeAll when free() lands during the lazy chunk fetch', async () => {
+      const decoder = new LibheifDecoder({ wasmBinary });
+      const pending = decoder.decodeAll(exampleHeic);
+      decoder.free();
+      await expect(pending).rejects.toMatchObject({
+        code: 'decode_failed',
+        message: 'Decoder was freed before decoding completed; call initialize() again.',
+      });
+    });
+
     it('should handle many sequential decodes', async () => {
       const decoder = new LibheifDecoder({ wasmBinary });
 

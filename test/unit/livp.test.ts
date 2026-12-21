@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { sniffLivp } from '../../src/livp-walker';
 import { isLivp, heicFromLivp } from '../../src/livp';
+import { isLivp as entryIsLivp, heicFromLivp as entryHeicFromLivp } from '../../src/index';
 import { HeicConverterError } from '../../src/errors';
 import {
   buildZip,
@@ -32,6 +33,14 @@ const expectCode = async (
   }
   return error as HeicConverterError;
 };
+
+describe('public entry wrappers', () => {
+  it('delegates isLivp and heicFromLivp through the lazy entry façade', async () => {
+    const zip = buildZip([{ name: 'image.heic', data: STILL }]);
+    expect(await entryIsLivp(zip)).toBe(true);
+    expect(await entryHeicFromLivp(zip)).toMatchObject({ heic: STILL, mov: null });
+  });
+});
 
 describe('isLivp — structural verdicts', () => {
   it('accepts a ZIP listing a .heic entry even when the entry bytes are junk', async () => {

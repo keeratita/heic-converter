@@ -286,7 +286,7 @@ function isHeic(input: HeicInput): Promise<boolean>;
 
 The verdict comes from the bytes: it parses the ISO-BMFF `ftyp` box — the major brand and the compatible-brands list — and returns `true` when a HEIF-family brand (`heic`, `heix`, `hevc`, `heim`, `heis`, `heit`, `hevm`, `hevs`, `mif1`, `msf1`, `miaf`) appears and no AVIF brand (`avif`, `avis`) appears anywhere. Renamed files and uploads whose `file.type` is empty work, because the extension and the MIME type are never trusted.
 
-Container content never throws: non-HEIC, truncated, and garbage bytes all resolve to `false` (a truncated file whose major brand is still visible reports `true` — it is a HEIC, just incomplete). The only rejection is `invalid_input` for an unsupported input **type** — the same contract as [`convertHeic`](#convertheicinput-options)'s input handling (`Blob` including `File`, `ArrayBuffer`, or `ArrayBufferView`).
+Container content never throws: non-HEIC, truncated, and garbage bytes all resolve to `false` (a truncated file whose major brand is still visible reports `true` — it is a HEIC, just incomplete). Rejections are `invalid_input` for an unsupported input **type** — the same contract as [`convertHeic`](#convertheicinput-options)'s input handling (`Blob` including `File`, `ArrayBuffer`, or `ArrayBufferView`) — and `module_load_failed` if the small lazy inspection module (`dist/inspect-*.mjs`) cannot be fetched on the first call. It never boots the WASM decoder or loads `inspect-walker-*`.
 
 ```ts
 if (!(await isHeic(file))) {
@@ -296,7 +296,7 @@ if (!(await isHeic(file))) {
 
 ### `getHeicInfo(input)`
 
-Reads the container header without decoding: never boots the WASM decoder. The first call lazy-loads a small inspection chunk (`dist/inspect-walker-*.mjs` — deploy `dist/` as a whole; a fetch failure rejects with `inspect_load_failed`), and every later peek is pure JavaScript over bytes already in memory.
+Reads the container header without decoding: never boots the WASM decoder. The first call lazy-loads the small inspection module (`dist/inspect-*.mjs`, shared with `isHeic`) and then the inspection walker (`dist/inspect-walker-*.mjs`) — deploy `dist/` as a whole; a failed inspection-module fetch rejects with `module_load_failed` and a failed walker fetch with `inspect_load_failed` (original failure on `cause`). Every later peek is pure JavaScript over bytes already in memory.
 
 ```ts
 function getHeicInfo(input: HeicInput): Promise<HeicInfo | null>;
@@ -329,7 +329,7 @@ function isLivp(input: HeicInput): Promise<boolean>;
 
 Resolves `true` when `input` parses as a ZIP whose central directory lists at least one `.heic`/`.heif` entry. The check is **name-based over a validated central directory** — it does not decode entry content, so a ZIP with a `.heic` entry name returns `true` even if that entry's bytes are not HEIC; validate content with `isHeic((await heicFromLivp(input)).heic)`.
 
-Never throws for content or malformed archives — those are simply `false` (a truncated file, a garbage buffer, and a ZIP64/encrypted/multi-disk archive that is out of scope all report `false` rather than being misread). Throws `invalid_input` only for an unsupported input TYPE (the [`isHeic`](#isheicinput) pattern), and `livp_load_failed` when the lazy `dist/livp-walker-*.mjs` chunk cannot be fetched.
+Never throws for content or malformed archives — those are simply `false` (a truncated file, a garbage buffer, and a ZIP64/encrypted/multi-disk archive that is out of scope all report `false` rather than being misread). Throws `invalid_input` only for an unsupported input TYPE (the [`isHeic`](#isheicinput) pattern), `module_load_failed` when the lazy `dist/livp-*.mjs` module cannot be fetched, and `livp_load_failed` when the lazy `dist/livp-walker-*.mjs` chunk cannot be fetched.
 
 ### `heicFromLivp(input)`
 
@@ -350,6 +350,7 @@ Rejections:
 - `invalid_input` — unsupported input type (shared resolver).
 - `invalid_livp` — malformed/unreadable/oversized archive: no end-of-central-directory record, ZIP64/encrypted/multi-disk (out of scope), entry-count cap (64) breached, per-entry or total payload caps breached (256 MiB / 512 MiB — deflate extraction streams under a counting reader that cancels at the cap, so a lying declared size cannot blow memory), bad local header, encrypted entry, unsupported compression method, or no `.heic`/`.heif` entry.
 - `unsupported_environment` — a deflate entry must be unpacked but `DecompressionStream('deflate-raw')` is absent or refuses the format; stored-only archives work everywhere.
+- `module_load_failed` — the lazy `dist/livp-*.mjs` module could not be fetched.
 - `livp_load_failed` — the lazy `dist/livp-walker-*.mjs` chunk could not be fetched.
 
 ```ts
@@ -820,7 +821,7 @@ class LibheifDecoder implements IHeicDecoder {
 
 | Method | Guarantees |
 | --- | --- |
-| `initialize()` | Loads the glue chunk and instantiates the module. The load promise is memoized, so concurrent calls load at most once per instance; a failed load is retryable. Rejects are surfaced by the callers as `decoder_init_failed` |
+| `initialize()` | On first async use, loads the lazy decoder wrapper chunk, then the glue chunk, and instantiates the module. Load promises are memoized, so concurrent calls load at most once per instance; a failed load is retryable. Rejects are surfaced by the callers as `decoder_init_failed` |
 | `decode(data, onProgress?)` | Decodes to raw RGBA. Callable without a prior `initialize()` (it initializes on demand) and callable again after `free()` (it transparently re-initializes). Progress values are normalized to `0`–`100`, and a throwing callback is contained — it never reaches the WASM module or aborts it |
 | `decodeAll(data, onProgress?, signal?)` | Decodes every top-level image of one container, primary first (thumbnails, grid tiles, and aux sources excluded). Each image's 0–100 events map into the global `[i, i+1)/count` band; the loop yields a macrotask between images so the UI can breathe; `signal` is honored at those image boundaries (an aborted call stops launching further images); per-image failures name the position ("image *i* of *N*"); the cumulative payload (pixels + EXIF bytes) is capped at 1 GiB — exceeding it rejects with `decode_failed`. This is also the multi-image path for custom WASM hosting: configure `locateFile`/`wasmBinary` on the instance and call it directly (`decodeHeicAll` has no decoder injection). **Not part of `IHeicDecoder`** — that contract stays single-image, so injected decoders are unaffected |
 | `free()` | Releases the module and instance. Idempotent, safe while `initialize()` is in flight (the in-flight load is discarded), and clears the fault mark because a fresh module means a fresh heap |
@@ -979,7 +980,7 @@ Every failure the library raises is a `HeicConverterError` (`name` = `'HeicConve
 type HeicConverterErrorCode =
   | 'invalid_input' | 'invalid_quality' | 'invalid_resize' | 'invalid_format'
   | 'invalid_crop' | 'invalid_concurrency' | 'invalid_max_bytes' | 'invalid_livp'
-  | 'max_bytes_load_failed'
+  | 'module_load_failed' | 'max_bytes_load_failed'
   | 'decoder_init_failed' | 'decode_failed' | 'inspect_load_failed' | 'livp_load_failed'
   | 'progress_callback_failed' | 'render_encode_failed' | 'unsupported_environment'
   | 'format_unsupported' | 'aborted' | 'worker_unsupported' | 'worker_load_failed'
@@ -997,11 +998,12 @@ type HeicConverterErrorCode =
 | `invalid_concurrency` | all conversion APIs | `concurrency` (batch) or `maxConcurrentWorkers` (worker APIs) is not an integer between 1 and 64 |
 | `invalid_max_bytes` | all conversion APIs | `maxBytes` is not a positive safe integer |
 | `invalid_livp` | `heicFromLivp` | The `.livp` is malformed/unreadable/oversized: no end-of-central-directory record, ZIP64/encrypted/multi-disk archive, entry-count or payload caps breached, bad local header, encrypted entry, unsupported compression method, or no `.heic`/`.heif` entry |
+| `module_load_failed` | all APIs with a lazy entry module (`convert-*`, `inspect-*`, `livp-*`, `decode-*`) | The lazily imported implementation chunk could not be fetched — deploy every file in `dist/` together; inspect `error.cause` |
 | `max_bytes_load_failed` | all conversion APIs with `maxBytes` | The lazily imported encode-budget chunk (`dist/encode-budget-*.mjs`) could not be fetched — deploy every file in `dist/` together, or omit `maxBytes`; inspect `error.cause` |
 | `decoder_init_failed` | all APIs (conversion + raw decode) | WASM module could not be loaded (missing asset, CSP block) |
 | `decode_failed` | all APIs (conversion + raw decode) | Invalid/corrupt HEIC bytes, or a fault inside the WASM module; on `decodeHeicAll`, also an unparseable container, a per-image failure (the message names the position), or an over-budget collection |
-| `inspect_load_failed` | `getHeicInfo` | The lazily imported container-inspection chunk (`dist/inspect-walker-*.mjs`) could not be fetched — deploy every file in `dist/` together, inspect `error.cause`; `isHeic()` needs no chunk |
-| `livp_load_failed` | `isLivp`, `heicFromLivp` | The lazily imported Live Photo walker chunk (`dist/livp-walker-*.mjs`) could not be fetched — deploy every file in `dist/` together, inspect `error.cause` |
+| `inspect_load_failed` | `getHeicInfo` | The lazily imported container-inspection walker chunk (`dist/inspect-walker-*.mjs`) could not be fetched after `inspect-*` loaded — deploy every file in `dist/` together, inspect `error.cause` (a failed `inspect-*` fetch itself is `module_load_failed`) |
+| `livp_load_failed` | `isLivp`, `heicFromLivp` | The lazily imported Live Photo walker chunk (`dist/livp-walker-*.mjs`) could not be fetched after `livp-*` loaded — deploy every file in `dist/` together, inspect `error.cause` (a failed `livp-*` fetch itself is `module_load_failed`) |
 | `unsupported_environment` | `convertHeic`, `convertMany`, `heicFromLivp` | No canvas APIs (e.g. Node.js); the worker APIs reject with `worker_unsupported` there instead. Decode raw RGBA via `LibheifDecoder`. `heicFromLivp` additionally raises it for a deflate entry when `DecompressionStream('deflate-raw')` is unavailable (stored-only archives still work) |
 | `render_encode_failed` | `convertHeic`, `convertMany` | Canvas render/encode failure (bad dimensions, `toBlob` returned null) |
 | `format_unsupported` | `convertHeic`, `convertMany` | The canvas cannot encode the requested format (e.g. `avif` on Safari) |
@@ -1015,7 +1017,7 @@ type HeicConverterErrorCode =
 | `worker_load_failed` | `convertHeicInWorker`, `convertManyInWorker` | The lazily imported worker chunk (`dist/worker-*.mjs`) could not be fetched — deploy every file in `dist/` together, check your bundler emitted the chunk, inspect `error.cause`; use `convertHeic` to convert in the current thread |
 | `batch_item_failed` | `convertMany`, `convertManyInWorker` | One or more items failed; see `itemIndex`/`itemTotal`/`failedCount`/`cause` |
 
-**Precedence rules worth knowing.** Option validation runs on the calling thread in all six entry points — the four conversion APIs (before a worker is created) and the two raw-decode entry points — so a bad option keeps its own code. Two exceptions to that: when the worker chunk itself cannot be fetched, the rejection is `worker_load_failed` regardless of other option problems; and errors raised *inside* a worker (decode, render, unsupported format) come back stringified under `worker_failed`, because the numeric `code` does not survive the boundary — match those on the message. For a batch, an aborted signal wins over item-failure aggregation, while a batch that finished before the abort wins over the late abort.
+**Precedence rules worth knowing.** Option validation runs on the calling thread in all six entry points — the four conversion APIs (before a worker is created) and the two raw-decode entry points — so a bad option keeps its own code. Ordering exceptions: the public entry first resolves its lazy implementation chunk (`module_load_failed` if that fetch fails), and the worker APIs also resolve the worker chunk before validation (`worker_load_failed`), regardless of other option problems; errors raised *inside* a worker (decode, render, unsupported format) come back stringified under `worker_failed`, because the numeric `code` does not survive the boundary — match those on the message. For a batch, an aborted signal wins over item-failure aggregation, while a batch that finished before the abort wins over the late abort.
 
 ```ts
 import { convertHeic, type HeicConverterErrorCode } from '@keeratita/heic-converter';

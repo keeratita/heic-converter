@@ -3,13 +3,14 @@
  * static ones are plain strings, dynamic ones are template functions called
  * at the throw site. Do not inline new strings at call sites.
  *
- * This module holds the strings the eagerly loaded graph throws: anything
- * `src/index.ts`, `src/validate.ts` or the render path touches. `Messages` is
- * one object literal esbuild cannot tree-shake per property, so worker-only
- * text lives in `./worker` (`WorkerMessages`) — inside the chunk a caller
- * pays for only when using those APIs. The rule is which *chunk* throws,
- * not which API is mentioned: `WorkerChunkLoadFailed` is here because
- * `src/index.ts` throws it before the worker chunk exists.
+ * This module holds the strings the lazy shared runtime throws: anything
+ * `src/convert.ts`, `src/inspect.ts`, `src/livp.ts`, `src/decode.ts`,
+ * `src/validate.ts` or the render/wasm path touches. `Messages` is one
+ * object literal esbuild cannot tree-shake per property, so worker-only text
+ * lives in `./worker` (`WorkerMessages`) — inside the chunk a caller pays for
+ * only when using those APIs. The rule is which *chunk* throws, not which API
+ * is mentioned: `WorkerChunkLoadFailed` is here because `src/convert.ts`
+ * throws it before the worker chunk exists.
  */
 export const Messages = {
   // Grouped by throwing file: `index.ts`.

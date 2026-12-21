@@ -10,6 +10,7 @@ vi.mock('../../src/wasm', async () => {
 });
 
 import { decodeHeic, decodeHeicAll } from '../../src/decode';
+import { decodeHeic as entryDecodeHeic, decodeHeicAll as entryDecodeHeicAll } from '../../src/index';
 import type { DecodedImage } from '../../src/types';
 
 const makeInjectedDecoder = (
@@ -217,6 +218,17 @@ describe('decodeHeic', () => {
       height: 1,
       data: new Uint8ClampedArray([0, 0, 0, 255]),
     });
+  });
+});
+
+describe('public entry wrappers', () => {
+  beforeEach(() => {
+    resetConvertMocks();
+  });
+
+  it('delegates decodeHeic and decodeHeicAll through the lazy entry façade', async () => {
+    await expect(entryDecodeHeic(new Uint8Array([1]))).resolves.toMatchObject({ width: 1, height: 1 });
+    await expect(entryDecodeHeicAll(new Uint8Array([2]))).resolves.toHaveLength(2);
   });
 });
 
