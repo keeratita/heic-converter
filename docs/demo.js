@@ -77,10 +77,22 @@ let sourceWidth = 480;
 // mapped monotonically to the library's pixel radius: smaller f = shallower
 // depth of field = more background blur. f16 = no blur (the dial's floor).
 const DEPTH_STOPS = [1.4, 2, 2.8, 4, 5.6, 8, 11, 16];
-// The dial's radii are tuned against the 480 px live preview (the largest
-// radius is ~13% of the preview width); they are scaled by the file's own
-// width so the grading is identical at every output size.
-const DEPTH_BLUR_PX = [64, 48, 36, 24, 16, 8, 3, 0];
+// 1/N-shaped, floor-anchored radius curve: blur ∝ 1/aperture, zero at the
+// largest stop (f/16 — the decoded raster is already sharp, so the dial only
+// ADDS synthetic blur), R_MAX at the smallest. Apple's Portrait curve is
+// unpublished; this is an Apple-inspired approximation
+// (docs/research/depth-of-field.md). R_MAX lowered from 64 → 32 (half): 64 px
+// (~13% of the 480 px preview) read as an aggressive smear at f/1.4.
+// Radii are preview-scale pixels; readAdjustments scales them by the file's
+// own width so preview and export grade identically.
+const DEPTH_R_MAX = 32;
+const DEPTH_N_MIN = DEPTH_STOPS[0];
+const DEPTH_N_MAX = DEPTH_STOPS[DEPTH_STOPS.length - 1];
+const DEPTH_BLUR_PX = DEPTH_STOPS.map((n) =>
+  Math.round(
+    (DEPTH_R_MAX * (1 / n - 1 / DEPTH_N_MAX)) / (1 / DEPTH_N_MIN - 1 / DEPTH_N_MAX)
+  )
+);
 
 function readAdjustments() {
   const adjustments = {};
