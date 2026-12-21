@@ -19,79 +19,36 @@ const isBuilt = existsSync(`${DIST}/index.mjs`);
 // publicDir would silently delete every guard in this file.
 const isCI = !!process.env.CI;
 
-// 33_500 (from 33_000): the review round's observable fail-closed withhold —
-// `ExifStripWithheldWarning` + `notifyExifStripWithheld` + its one-shot flag +
-// the `__resetExifStripWithheldWarning` test hook + the pre-pass call site.
-// All irreducibly eager by contract: the warn fires from the main-thread edit
-// pre-pass (the withhold decision must not wait on a lazy chunk), and a
-// withheld injection that looked like "the file had no Exif item" is the exact
-// indistinguishability the chunk warning exists to break — a `'safe'` caller
-// silently losing the camera parameters it was promised needs the breadcrumb.
-// Measured 2026-12-20: CJS 33,250 B, ESM 31,220 B raw / 11,471 gz. ~250 B of
-// headroom keeps the tripwire sensitive.
-// Earlier: 33_000 (from 32_000): the N6 render options' irreducible eager surface —
-// `assertBackgroundColor`'s canary gate (a pre-decode contract: it must reject
-// an unparsable color before any decoder work in all four entry points), the
-// `colorSpace`/`background` union+type validators, two message builders, and
-// the conditional render-options tail in `convertHeic` — plus the review
-// round's fail-closed strip verification (`formatCarriesExif` gate + the
-// withhold logic in the pre-pass, both main-thread by contract). Measured
-// 2026-12-19: CJS 32,851 B, ESM 30,709 B raw / 11,316 gz. Audited: the bag
-// rides ONLY when an option is set (nine-positional call shape preserved),
-// and nothing here is deferrable — validation-before-decode and the privacy
-// withhold are pre-decode by contract. ~149 B of headroom keeps the tripwire
-// maximally sensitive.
-// Earlier: 32_000 (from 31_500): the Live Photo wrappers (`src/livp.ts`) — the thin
-// eager side of `isLivp`/`heicFromLivp` (input-type resolution, the lazy
-// `livp-walker` fetch, and the `LivpLoadFailed` builder). Measured 2026-12-19:
-// CJS 31,415 B, ESM 29,356 B raw / 10,887 gz. Audited: the ZIP/EOCD/CD parser,
-// extraction, and MOV metadata reader all stayed in the lazy `livp-walker-*.mjs`
-// chunk (5,183 B raw / 2,254 gz) — the eager growth is the irreducible
-// chunk-fetch mapping both wrappers share. ~585 B of headroom keeps the
-// tripwire sensitive.
-// Earlier: 31_500 (from 28_500): EXIF editing's eager surface — `validateExifEdits` and
-// its helpers (rational/exposure/ASCII/strip checks) plus three message
-// builders in the shared validation/messages chunk, and the ~190 B pre-render
-// edit pre-pass in `src/index.ts`. Measured 2026-12-19: CJS 30,749 B, ESM
-// 28,734 B raw / 10,747 gz. Audited because growth exceeded the ~1.5 KB
-// estimate: the editing machinery itself stayed in the lazy `exif-*.mjs`
-// chunk (9,195 B raw / 3,310 gz) — none of `EXIF_TAGS`, the TIFF scan or the
-// writers appear in the eager graph; the remaining growth is irreducible
-// up-front validation (it must reject bad options before decode in all four
-// entry points) already Terser-minified. The move leaves ~750 B of headroom
-// over CJS, matching the previous ~2% tripwire sensitivity. The follow-up
-// `preserveExif: 'safe'` union (+~200 B CJS) fit inside the ceiling without a
-// second raise.
-// Earlier: 28_500 (from 27_500): the review-cycle hardening of decodeAll —
-// guarded cleanup (a finally trap must never replace the in-flight typed
-// error), the aggregate payload budget with its pre-copy header peek,
-// per-image position diagnostics, macrotask yields, the shared upload/fault
-// helpers, and two message builders — grew the eager graph by ~670 B CJS.
-// Measured 2026-12-19: CJS 27,873 B, ESM 26,010 B raw / 9,788 gz. Third raise
-// this cycle, each recorded per this test's own instruction for deliberate
-// growth; ~620 B of headroom keeps the tripwire sensitive.
-// Earlier: 27_500 (from 25_500): decodeHeicAll's irreducible eager surface —
-// the multi-image entry point validates, resolves, gates progress, and
-// orchestrates the owned-decoder lifecycle on the main thread by contract,
-// like every other entry point; measured CJS 27,204 B, ESM 25,257 B.
-// Earlier: 25_500 (from 24_500): decodeHeic's irreducible eager surface —
-// main-thread validation, input resolution, the shared progress gate, and
-// decoder-lifecycle orchestration; CJS landed at 25,017 B (ESM 23,370).
-// Earlier: 24_500 (from 23_500): maxBytes' eager surface — main-thread option
-// validation (it runs before any worker boot, by contract), its messages,
-// and the render-stage branch that fetches the lazy encode-budget chunk —
-// cannot be deferred, and the CJS pass amplifies it through interop helpers.
-// The budget search itself IS deferred (dist/encode-budget-*.mjs). ESM (what
-// browsers load) sits at ~22.6 K; one shared ceiling covers both formats.
-// Earlier history: 23_500 (from 23_000)
-// covered the native-chunk breadcrumb and fallback error-class
-// discrimination, which are entry-thread logic for the same reason.
-const EAGER_BUDGET_BYTES = 33_500;
+// 3_350 (from 33_500): the entry is now a pure facade — every implementation
+// module (convert, inspect, livp, decode, the real WASM wrapper) sits behind a
+// dynamic import, so the eager graph is only the exported wrapper functions,
+// the lazy LibheifDecoder facade, constants, and the error class. Measured
+// 2026-12-21: ESM 2,357 B raw / 1,064 gz, CJS 2,607 B raw / 1,055 gz — more
+// than 10× smaller than the pre-refactor 31,220/33,276 B raw and
+// 11,470/11,505 gz (the 10× test: budget ≤ 33,500 / 10 and gzip ≤ 1,150).
+// `EAGER_GZ_BUDGET_BYTES` pins the gzip axis too; the raw budget alone would
+// let a whitespace-friendly refactor hide a gzip regression.
+// History (recorded before the facade refactor): 33_000 (render options + strip
+// withhold), 32_000 (Live Photo wrappers), 31_500 (EXIF editing),
+// 28_500 (decodeAll hardening), 27_500 (decodeHeicAll), 25_500 (decodeHeic),
+// 24_500 (maxBytes), 23_500 (native-chunk fallback). Those modules moved into
+// lazy chunks without changing their public contracts.
+const EAGER_BUDGET_BYTES = 3_350;
+// Measured pre-refactor eager gzip: ESM 11,470 B, CJS 11,505 B. One tenth is
+// ~1,147 B; 1,150 leaves three bytes for varied zlib builds.
+const EAGER_GZ_BUDGET_BYTES = 1_150;
 // A hoisted implementation leaves a re-export stub on the dynamic edge, so the
 // `import()` check alone passes.
 const DEFERRED_CHUNK_MIN_BYTES = 1_000;
 // Prefix → floor. The native Strategy is ~1.6 KB raw; a hoist stub is <200 B.
 const DEFERRED_MODULES: Array<{ prefix: string; min: number }> = [
+  // Entry-level orchestration modules (fetched on first call to their API).
+  { prefix: 'convert', min: DEFERRED_CHUNK_MIN_BYTES },
+  { prefix: 'inspect', min: 600 },
+  { prefix: 'livp', min: 250 },
+  { prefix: 'decode', min: 220 },
+  { prefix: 'wrapper', min: 120 },
+  // Feature modules (fetched only when that feature is used).
   { prefix: 'worker', min: DEFERRED_CHUNK_MIN_BYTES },
   { prefix: 'exif', min: DEFERRED_CHUNK_MIN_BYTES },
   { prefix: 'heic-decoder', min: DEFERRED_CHUNK_MIN_BYTES },
@@ -155,7 +112,10 @@ const IIFE_MAX_BYTES = 75_000;
 const IIFE_MAX_GZ = 26_000;
 
 function chunkFile(prefix: string, ext = '.mjs'): string {
-  const file = readdirSync(DIST).find((name) => name.startsWith(`${prefix}-`) && name.endsWith(ext));
+  // tsup chunk names are `<prefix>-<8-char hash><ext>`; pin the hash shape so
+  // `inspect` cannot match `inspect-walker-*` and `livp` cannot match `livp-walker-*`.
+  const pattern = new RegExp(`^${prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}-[A-Za-z0-9]{8}\\${ext}$`);
+  const file = readdirSync(DIST).find((name) => pattern.test(name));
   if (!file) {
     throw new Error(`expected a "${prefix}" chunk in dist/ — was it inlined into the entry?`);
   }
@@ -180,6 +140,10 @@ const DEP = `["']\\.\\/([^"']+\\.m?js)["']`;
 const ESM_DEP = new RegExp(`(?:from|import)\\s*${DEP}`, 'g');
 const CJS_DEP = new RegExp(`require\\(\\s*${DEP}\\s*\\)`, 'g');
 const DYN_DEP = new RegExp(`import\\(\\s*${DEP}\\s*\\)`, 'g');
+// Static + dynamic edges for reachability from the entry. Deferral still
+// requires the feature chunk itself to be reached by a dynamic import only.
+const ESM_REACH_DEP = new RegExp(`(?:from|import)\\s*${DEP}|import\\(\\s*${DEP}\\s*\\)`, 'g');
+const CJS_REACH_DEP = new RegExp(`require\\(\\s*${DEP}\\s*\\)|import\\(\\s*${DEP}\\s*\\)`, 'g');
 
 /**
  * Static text in a chunk-local message file (`src/messages/worker.ts`,
@@ -207,8 +171,8 @@ function chunkLocalMessageFragments(messageFile: string): string[] {
     .filter((text) => text.length >= 20 && !text.includes('\\') && !/^[a-z_]+$/.test(text));
 }
 
-/** Files statically reachable from an entry — its chunk graph, dynamic edges excluded. */
-function staticGraph(entry: string, depPattern: RegExp): Map<string, string> {
+/** Files reachable from an entry along the given edge pattern. */
+function reachableGraph(entry: string, depPattern: RegExp): Map<string, string> {
   const seen = new Map<string, string>();
   const queue = [entry];
   while (queue.length > 0) {
@@ -218,14 +182,34 @@ function staticGraph(entry: string, depPattern: RegExp): Map<string, string> {
     }
     const source = readFileSync(`${DIST}/${file}`, 'utf8');
     seen.set(file, source);
-    for (const [, dep] of source.matchAll(depPattern)) {
-      queue.push(dep);
+    for (const match of source.matchAll(depPattern)) {
+      // Combined static+dynamic patterns have one capture group per alternative;
+      // single-pattern callers have exactly one. Push whichever matched.
+      for (const dep of match.slice(1)) {
+        if (dep) queue.push(dep);
+      }
     }
   }
   return seen;
 }
 
+/** Files statically reachable from an entry — its chunk graph, dynamic edges excluded. */
+function staticGraph(entry: string, depPattern: RegExp): Map<string, string> {
+  return reachableGraph(entry, depPattern);
+}
+
 const eagerGraph = (): Map<string, string> => staticGraph('index.mjs', ESM_DEP);
+const dynamicDependency = (file: string): RegExp =>
+  new RegExp(`import\\(\\s*["']\\./${file}["']\\s*\\)`);
+
+describe('eager constants pinning', () => {
+  it('keeps the inlined entry constants equal to the src/types.ts exports', async () => {
+    const entry = await import('../../src/index');
+    const types = await import('../../src/types');
+    expect(entry.SUPPORTED_FORMATS).toEqual(types.SUPPORTED_FORMATS);
+    expect(entry.DEFAULT_QUALITY).toBe(types.DEFAULT_QUALITY);
+  });
+});
 
 describe.skipIf(!isBuilt && !isCI)('bundle boundaries (requires npm run build)', () => {
   // Reads happen inside the tests: vitest runs describe callbacks even when
@@ -235,19 +219,24 @@ describe.skipIf(!isBuilt && !isCI)('bundle boundaries (requires npm run build)',
   // while the other stays deferred.
   it.each(DEFERRED_MODULES)('defers $prefix behind a dynamic import', ({ prefix, min }) => {
     const chunk = chunkFile(prefix);
-    for (const [file, source] of eagerGraph()) {
-      expect(new RegExp(`(?:from|import)\\s*["']\\./${chunk}["']`).test(source), `${file} statically imports ${chunk}`).toBe(false);
+    const reachable = reachableGraph('index.mjs', ESM_REACH_DEP);
+    // The feature chunk must never appear on a STATIC edge from any reachable
+    // chunk (eager or lazy): a static edge would load it whenever its importer
+    // loads — e.g. convert statically importing the worker would make every
+    // conversion download the worker transport.
+    for (const [file, source] of reachable) {
+      expect(
+        new RegExp(`(?:from|import)\\s*["']\\./${chunk}["']`).test(source),
+        `${file} statically imports ${chunk}`
+      ).toBe(false);
     }
-    // Reachability = a dynamic reference from SOME file of the eager graph,
-    // not necessarily index.mjs itself: esbuild hoists a module into a shared
-    // chunk once a lazy module imports it too (the worker wrapper's canvas
-    // import did exactly that), which moves the dynamic reference out of the
-    // entry. The static-import check above is the invariant; this proves the
-    // chunk is still wired to the eager graph at all.
-    const referencing = [...eagerGraph()]
-      .filter(([, source]) => source.includes(`./${chunk}`))
+    // Reachability = a dynamic import from SOME chunk reachable from the entry
+    // (feature chunks now hang off convert/inspect/livp/wrapper lazy modules
+    // rather than index.mjs directly). This proves the chunk is still wired in.
+    const referencing = [...reachable]
+      .filter(([, source]) => dynamicDependency(chunk).test(source))
       .map(([file]) => file);
-    expect(referencing, `${chunk} is not reachable from the eager graph`).not.toHaveLength(0);
+    expect(referencing, `${chunk} is not dynamically reachable from the entry`).not.toHaveLength(0);
     const bytes = bytesOf(chunk);
     expect(bytes, `${chunk} is ${bytes} bytes — its code was hoisted into the eager chunk`).toBeGreaterThan(min);
   });
@@ -299,73 +288,80 @@ describe.skipIf(!isBuilt && !isCI)('bundle boundaries (requires npm run build)',
   });
 
   it('keeps the eagerly loaded JS within budget', () => {
-    const total = [...eagerGraph().keys()].reduce((bytes, file) => bytes + bytesOf(file), 0);
+    const files = [...eagerGraph().keys()];
+    const total = files.reduce((bytes, file) => bytes + bytesOf(file), 0);
     expect(
       total,
       `eager JS is ${total} bytes (budget ${EAGER_BUDGET_BYTES}). Every byte here is paid by every ` +
-        'consumer before the first decode: prefer a dynamic import (see the three deferred modules) or a ' +
-        'shorter message. If the growth is deliberate, raise the budget here and say why in the commit.'
+        'consumer before the first call: prefer a dynamic import or a shorter message. If the growth ' +
+        'is deliberate, raise the budget here and say why in the commit.'
     ).toBeLessThan(EAGER_BUDGET_BYTES);
+    const totalGz = files.reduce((bytes, file) => bytes + gzOf(file), 0);
+    expect(
+      totalGz,
+      `eager gzip is ${totalGz} bytes (budget ${EAGER_GZ_BUDGET_BYTES}) — keep the wire size 10× under ` +
+        'the pre-refactor 11.5 KB baseline.'
+    ).toBeLessThan(EAGER_GZ_BUDGET_BYTES);
   });
 
   it.each(DEFERRED_MODULES)('defers $prefix behind a dynamic import in the CJS build too', ({ prefix, min }) => {
     const chunk = chunkFile(prefix, '.js');
-    for (const [file, source] of staticGraph('index.js', CJS_DEP)) {
-      expect(
-        new RegExp(`require\\("\\./${chunk}"\\)`).test(source),
-        `${file} statically requires ${chunk}`
-      ).toBe(false);
+    const reachable = reachableGraph('index.js', CJS_REACH_DEP);
+    for (const [file, source] of reachable) {
+      const staticEdge = new RegExp(`require\\(\\s*["']\\./${chunk}["']\\s*\\)`);
+      expect(staticEdge.test(source), `${file} statically requires ${chunk}`).toBe(false);
     }
     // Presence, not exact syntax: esbuild's CJS `import()` helper form is an
     // implementation detail; the require-walk above already proved deferral.
-    // Reachability scans the whole CJS eager graph (shared-chunk hoisting can
-    // move the dynamic reference out of index.js — see the ESM test's note).
-    const cjsReferencing = [...staticGraph('index.js', CJS_DEP)]
-      .filter(([, source]) => source.includes(`./${chunk}`))
+    const cjsReferencing = [...reachable]
+      .filter(([, source]) => dynamicDependency(chunk).test(source))
       .map(([file]) => file);
-    expect(cjsReferencing, `${chunk} is not reachable from the CJS eager graph`).not.toHaveLength(0);
+    expect(cjsReferencing, `${chunk} is not dynamically reachable from the CJS entry`).not.toHaveLength(0);
     const bytes = bytesOf(chunk);
     expect(bytes, `${chunk} is ${bytes} bytes — its code was hoisted into the eager CJS chunk`).toBeGreaterThan(min);
   });
 
   it('keeps the eagerly loaded CJS within budget', () => {
-    const total = [...staticGraph('index.js', CJS_DEP).keys()].reduce((bytes, f) => bytes + bytesOf(f), 0);
+    const files = [...staticGraph('index.js', CJS_DEP).keys()];
+    const total = files.reduce((bytes, f) => bytes + bytesOf(f), 0);
     expect(
       total,
       `eager CJS is ${total} bytes (budget ${EAGER_BUDGET_BYTES}). The CJS pass carries interop helpers ` +
         'and is not byte-reproducible across builds (±30 B), so this is usually the first to trip; prefer a ' +
         'dynamic import or a shorter message. If the growth is deliberate, raise the budget and say why.'
     ).toBeLessThan(EAGER_BUDGET_BYTES);
+    const totalGz = files.reduce((bytes, f) => bytes + gzOf(f), 0);
+    expect(totalGz, `eager CJS gzip is ${totalGz} bytes (budget ${EAGER_GZ_BUDGET_BYTES})`).toBeLessThan(
+      EAGER_GZ_BUDGET_BYTES
+    );
   });
 
-  it('keeps the lazy chunks from statically sharing code outside the eager graph', () => {
-    // The four lazy payloads defer independently; a static edge from one to
-    // another (the worker chunk requiring the EXIF injectors) collapses two
-    // deferrals into one — the first worker call would download EXIF too.
-    // esbuild honours such an edge by hoisting the shared code into a
-    // content-hash-named `chunk-*` file that a prefix filter misses (this was
-    // a real hole). Robust rule: two lazy chunks may share a file only when
-    // the eager entry graph uses it statically too; a file reachable from two
-    // distinct lazy chunks but not from the entry is lazy-to-lazy coupling.
+  it('keeps every deferred feature chunk independent of the other feature chunks', () => {
+    // Lazy feature chunks now share the common runtime chunks (messages,
+    // validation, canvas, batch) — those load together anyway. What must not
+    // happen is one feature chunk STATICALLY pulling another feature chunk:
+    // e.g. worker statically importing exif would make the first worker call
+    // download EXIF too. Each feature chunk may only reach another feature
+    // chunk through a dynamic import (already asserted to exist above).
     for (const [ext, depPattern] of [
       ['.mjs', ESM_DEP],
       ['.js', CJS_DEP],
     ] as const) {
-      const eager = new Set(staticGraph(`index${ext}`, depPattern).keys());
-      const graphs = DEFERRED_MODULES.map(({ prefix }) => ({
-        prefix,
-        files: new Set(staticGraph(chunkFile(prefix, ext), new RegExp(depPattern.source, 'g')).keys()),
-      }));
+      const graphs = DEFERRED_MODULES.map(({ prefix }) => {
+        const chunk = chunkFile(prefix, ext);
+        return {
+          prefix,
+          chunk,
+          files: new Set(staticGraph(chunk, new RegExp(depPattern.source, 'g')).keys()),
+        };
+      });
       for (let i = 0; i < graphs.length; i++) {
-        for (let j = i + 1; j < graphs.length; j++) {
-          // A chunk's own file appears only in its own graph; it reaches
-          // another lazy chunk's graph solely through the leak, so no
-          // exclusion is needed — one would mask the direct edge.
-          const shared = [...graphs[i].files].filter((f) => graphs[j].files.has(f) && !eager.has(f));
+        for (let j = 0; j < graphs.length; j++) {
+          if (i === j) continue;
           expect(
-            shared,
-            `${graphs[i].prefix} and ${graphs[j].prefix} (${ext}) statically share code not in the eager graph: ${shared.join(', ')}`
-          ).toEqual([]);
+            graphs[i].files.has(graphs[j].chunk),
+            `${graphs[i].prefix} (${ext}) statically pulls ${graphs[j].prefix} (${graphs[j].chunk})`
+          ).toBe(false);
         }
       }
     }
@@ -438,8 +434,14 @@ describe.skipIf(!isBuilt && !isCI)('bundle boundaries (requires npm run build)',
     expect(gzOf(glue), `glue chunk is ${gzOf(glue)} gz`).toBeLessThan(GLUE_MAX_GZ);
     expect(gzOf('heic-decoder.wasm'), 'wasm gzipped').toBeLessThan(WASM_MAX_GZ);
 
+    // The first libheif conversion loads the eager facade, the static closure
+    // of the lazy conversion module (shared runtime chunks), the glue chunk,
+    // and the WASM binary. The native strategy chunk is a dynamic extra only
+    // when native-first tries and falls back, so it is not part of this floor.
+    const convertRuntime = staticGraph(chunkFile('convert'), ESM_DEP);
+    const firstDecodeFiles = new Set([...eagerGraph().keys(), ...convertRuntime.keys()]);
     const firstDecode =
-      [...eagerGraph().keys()].reduce((n, f) => n + gzOf(f), 0) + gzOf(glue) + gzOf('heic-decoder.wasm');
+      [...firstDecodeFiles].reduce((n, f) => n + gzOf(f), 0) + gzOf(glue) + gzOf('heic-decoder.wasm');
     expect(
       firstDecode,
       `first-decode payload is ${firstDecode} gz (budget ${FIRST_DECODE_MAX_GZ})`

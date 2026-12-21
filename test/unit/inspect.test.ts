@@ -739,6 +739,11 @@ describe('entry integration', () => {
     const entry = await import('../../src/index');
     expect(typeof entry.isHeic).toBe('function');
     expect(typeof entry.getHeicInfo).toBe('function');
+    // Exercise the lazy facade wrappers themselves (not only the source
+    // modules) so the public entry's delegation path is covered end to end.
+    const bytes = readFixture('example.heic');
+    expect(await entry.isHeic(bytes)).toBe(true);
+    expect((await entry.getHeicInfo(bytes))?.brand).toBe('mif1');
   });
 
   it('never boots the WASM glue while peeking', async () => {

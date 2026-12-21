@@ -1,68 +1,199 @@
-import { LibheifDecoder } from './wasm';
-import { DecoderPool } from './wasm/pool';
-import { batchPoolEligible, pickDecodeStrategy } from './strategy';
-import { initializeDecoder } from './decode';
-import {
-  renderAndEncode,
-  assertEncodeEnvironment,
-  assertEncodeCapability,
-  assertBackgroundColor,
-  blobToBase64,
-  notifyExifChunkLoadFailure,
-  notifyExifStripWithheld,
-} from './render/canvas';
-import { Messages } from './messages/core';
-import { progressCallbackFor, progressGateFor } from './progress';
 import { HeicConverterError } from './errors';
-import { resolveInputBytes } from './input';
-import { runBoundedBatch } from './batch';
-import {
-  throwIfAborted,
-  formatCarriesExif,
-  validateBatchOptions,
-  validateConcurrency,
-  validateConvertOptions,
-} from './validate';
 import type {
   ConvertItemResult,
   ConvertManyOptions,
   ConvertOptions,
   ConvertResult,
+  DecodeAllOptions,
+  DecodeOptions,
   DecodedImage,
   HeicInput,
   IHeicDecoder,
+  ImageFormat,
+  LivePhotoParts,
   OutputShape,
 } from './types';
-import { DEFAULT_QUALITY } from './types';
+import type { LibheifDecoderOptions } from './wasm/wrapper';
+import type { WorkerBatchOptions, WorkerConvertOptions } from './worker';
+import type { HeicInfo } from './inspect';
 
-export * from './types';
-export { LibheifDecoder } from './wasm';
-export type { LibheifDecoderOptions } from './wasm';
+export type {
+  ConvertItemResult,
+  ConvertManyOptions,
+  ConvertOptions,
+  ConvertResult,
+  CropOptions,
+  DecodeAllOptions,
+  DecodeOptions,
+  DecodedImage,
+  ExifEditOptions,
+  ExifEdits,
+  HeicInput,
+  IHeicDecoder,
+  ImageFormat,
+  LivePhotoParts,
+  OutputShape,
+  ResizeOptions,
+} from './types';
+export { HeicConverterError };
+export type { HeicConverterErrorCode } from './errors';
+export type { LibheifDecoderOptions } from './wasm/wrapper';
 export type {
   WorkerConvertOptions,
   WorkerBatchOptions,
   WorkerResultMessage,
   WorkerProgressMessage,
 } from './worker';
-import type { WorkerBatchOptions, WorkerConvertOptions } from './worker';
+export type { HeicInfo, HeicExifSummary } from './inspect';
 
+// These two runtime constants are inlined (rather than imported from
+// `src/types.ts`) so the eager graph does not pull a shared constants chunk;
+// `test/unit/bundle.test.ts` pins them equal to the `src/types.ts` exports.
 /**
- * Lazily loads the worker chunk so in-process callers never pay for the worker
- * transport. The host caches `import()` per specifier, so all callers share
- * one module — and one per-URL worker semaphore. Keep it dynamic: a static
- * import would push the transport into the eager chunk (guarded by
- * test/unit/bundle.test.ts). A failed chunk *fetch* becomes
- * `worker_load_failed`; worker-internal errors pass through, so these entry
- * points only ever reject with a `HeicConverterError`.
+ * Formats accepted by {@link ConvertOptions.to} (case-insensitive).
+ * `'jpg'` is an alias of `'jpeg'`. `'avif'` requires an environment whose
+ * canvas can encode AVIF (Chromium/Firefox today); elsewhere it rejects with
+ * `format_unsupported`.
  */
-function loadWorkerModule(): Promise<typeof import('./worker')> {
-  return import('./worker').catch((cause: unknown) => {
-    /* v8 ignore next 1 -- real hosts and vitest's mocker both reject with Errors; the String(cause) arm is unreproducible */
-    const reason = cause instanceof Error ? cause.message : String(cause);
-    throw new HeicConverterError('worker_load_failed', Messages.WorkerChunkLoadFailed(reason), {
-      cause
+export const SUPPORTED_FORMATS: readonly ImageFormat[] = [
+  'jpeg',
+  'jpg',
+  'png',
+  'svg',
+  'webp',
+  'avif',
+];
+
+/** Default encoding quality used when `quality` is not provided. */
+export const DEFAULT_QUALITY = 0.92;
+
+// The public entry is a facade: every implementation module is fetched on
+// first use so consumers pay only these wrappers up front. The dynamic
+// specifiers are literal so bundlers can rewrite and emit the chunks.
+type WrapperModule = typeof import('./wasm/wrapper');
+type WrapperDecoder = InstanceType<WrapperModule['LibheifDecoder']>;
+
+// A failed chunk fetch becomes a typed `module_load_failed` (original failure
+// on `cause`), keeping the "every failure is a HeicConverterError" contract
+// now that the implementation modules are lazy too.
+const load = <T>(chunk: Promise<T>, name: string): Promise<T> =>
+  chunk.catch((cause: unknown) => {
+    throw new HeicConverterError('module_load_failed', `Failed to load ${name} chunk: ${String(cause)}`, {
+      cause,
     });
   });
+
+const loadConvert = (): Promise<typeof import('./convert')> => load(import('./convert'), 'convert');
+const loadInspect = (): Promise<typeof import('./inspect')> => load(import('./inspect'), 'inspect');
+const loadLivp = (): Promise<typeof import('./livp')> => load(import('./livp'), 'livp');
+const loadDecode = (): Promise<typeof import('./decode')> => load(import('./decode'), 'decode');
+
+// Exact `Messages.DecoderFreedDuringDecode` text, inlined so the eager facade
+// does not pull the full Messages object into every consumer.
+const DECODER_FREED = 'Decoder was freed before decoding completed; call initialize() again.';
+
+/**
+ * Default WASM decoder (`libheif` + `libde265`) exposing the raw C-ABI decode
+ * surface: `initialize()`, `decode()`, `decodeAll()`, and `free()`.
+ *
+ * Thin facade over the real class, which lives in a lazy chunk: the
+ * constructor and `free()` are synchronous by contract, so the facade carries
+ * the instance state and fetches the implementation on first async use; once
+ * loaded it delegates directly. All methods and return shapes match the
+ * documented decoder contract (`decode()` returns owned RGBA copies, never
+ * WASM-heap views, so results survive `free()`). A `free()` during the chunk
+ * fetch increments the generation so the in-flight call discards the
+ * would-be instance instead of resurrecting state (mirrors the real class
+ * race), and a failed chunk fetch is retryable on the next call.
+ */
+export class LibheifDecoder implements IHeicDecoder {
+  private options: LibheifDecoderOptions | undefined;
+  private impl: WrapperDecoder | undefined;
+  private loading: Promise<WrapperModule> | undefined;
+  private generation = 0;
+
+  constructor(options?: LibheifDecoderOptions) {
+    this.options = options;
+  }
+
+  private async connect(): Promise<WrapperDecoder | null> {
+    if (this.impl) {
+      return this.impl;
+    }
+    const generation = this.generation;
+    if (!this.loading) {
+      this.loading = import('./wasm/wrapper').catch((error) => {
+        // A failed chunk fetch must stay retryable, like the real class's
+        // failed module load.
+        this.loading = undefined;
+        throw error;
+      });
+    }
+    const module = await this.loading;
+    if (generation !== this.generation) {
+      return null;
+    }
+    return (this.impl ??= new module.LibheifDecoder(this.options));
+  }
+
+  /**
+   * Initializes the WebAssembly module (the raw C-ABI decoder surface).
+   * Safe to call concurrently: the module is loaded at most once per instance;
+   * a failed load is retryable.
+   */
+  async initialize(): Promise<void> {
+    const impl = await this.connect();
+    if (impl) {
+      await impl.initialize();
+    }
+  }
+
+  /**
+   * Decodes HEIC binary data into raw RGBA pixel data.
+   * @param data The HEIC file bytes.
+   * @param onProgress Optional progress callback; receives percentages
+   * normalized and clamped to 0-100.
+   */
+  async decode(
+    data: Uint8Array,
+    onProgress?: (percent: number) => void
+  ): Promise<DecodedImage> {
+    const impl = await this.connect();
+    if (!impl) {
+      throw new HeicConverterError('decode_failed', DECODER_FREED);
+    }
+    return impl.decode(data, onProgress);
+  }
+
+  /**
+   * Decodes every top-level image of one container, primary first; thumbnails,
+   * grid tiles, and aux sources are excluded. Progress maps each image into a
+   * global percentage band; cancellation is honored at image boundaries.
+   * Returns owned RGBA copies, so results survive `free()`.
+   */
+  async decodeAll(
+    data: Uint8Array,
+    onProgress?: (percent: number) => void,
+    signal?: AbortSignal
+  ): Promise<DecodedImage[]> {
+    const impl = await this.connect();
+    if (!impl) {
+      throw new HeicConverterError('decode_failed', DECODER_FREED);
+    }
+    return impl.decodeAll(data, onProgress, signal);
+  }
+
+  /**
+   * Cleans up the WebAssembly decoder resources. Idempotent. After `free()`,
+   * the next `initialize()` — or `decode()` directly, which re-initializes
+   * transparently — loads a fresh module. Safe during an in-flight
+   * initialization.
+   */
+  free(): void {
+    this.generation += 1;
+    this.impl?.free();
+    this.impl = undefined;
+  }
 }
 
 /**
@@ -136,7 +267,7 @@ export function convertHeicInWorker<S extends OutputShape = 'blob'>(
   input: HeicInput,
   options: WorkerConvertOptions & { output?: S }
 ): Promise<ConvertResult<S>> {
-  return loadWorkerModule().then((worker) => worker.convertHeicInWorker<S>(input, options));
+  return loadConvert().then((m) => m.convertHeicInWorker<S>(input, options));
 }
 
 /**
@@ -185,21 +316,13 @@ export function convertManyInWorker<S extends OutputShape = 'blob'>(
   inputs: HeicInput[],
   options: WorkerBatchOptions & { output?: S }
 ): Promise<Array<ConvertResult<S> | ConvertItemResult<ConvertResult<S>>>> {
-  // Widened to the boolean overload so the deferred call's union return matches the public signature.
-  return loadWorkerModule().then((worker) =>
-    worker.convertManyInWorker<S>(
+  return loadConvert().then((m) =>
+    m.convertManyInWorker<S>(
       inputs,
       options as WorkerBatchOptions & { output?: S; continueOnError: boolean }
     )
   );
 }
-
-export { HeicConverterError } from './errors';
-export type { HeicConverterErrorCode } from './errors';
-export { isHeic, getHeicInfo } from './inspect';
-export type { HeicInfo, HeicExifSummary } from './inspect';
-export { isLivp, heicFromLivp } from './livp';
-export { decodeHeic, decodeHeicAll } from './decode';
 
 /**
  * Releases any cached decoder resources.
@@ -209,18 +332,6 @@ export { decodeHeic, decodeHeicAll } from './decode';
  */
 export function freeSharedDecoder(): void {
   // No-op: each conversion owns and frees its own decoder instance.
-}
-
-
-/** Reshapes a Blob to the requested output; base64 reuses the canvas module's `blobToBase64`. */
-async function shapeOutput<S extends OutputShape>(blob: Blob, output: S): Promise<ConvertResult<S>> {
-  if (output === 'dataUrl') {
-    return (await blobToBase64(blob)) as ConvertResult<S>;
-  }
-  if (output === 'arrayBuffer') {
-    return (await blob.arrayBuffer()) as ConvertResult<S>;
-  }
-  return blob as ConvertResult<S>;
 }
 
 /**
@@ -245,192 +356,11 @@ async function shapeOutput<S extends OutputShape>(blob: Blob, output: S): Promis
  *   in Safari), `aborted` (`options.signal` aborted), or
  *   `render_encode_failed`.
  */
-export async function convertHeic<S extends OutputShape = 'blob'>(
+export function convertHeic<S extends OutputShape = 'blob'>(
   input: HeicInput,
   options?: ConvertOptions & { output?: S }
 ): Promise<ConvertResult<S>> {
-  // 1. Validate options first so invalid values fail before any I/O or decode.
-  const format = options?.to ?? 'jpeg';
-  validateConvertOptions(options);
-  // Probe the environment before the expensive WASM load so the error names
-  // the real cause (no canvas), and run the AVIF probe here too — unsupported
-  // engines never pay for a decode (renderAndEncode keeps a defensive
-  // re-check for worker realms).
-  assertEncodeEnvironment();
-  await assertEncodeCapability(format);
-  // The background color's SEMANTIC parse is a pre-decode gate too: an
-  // unparsable CSS color rejects before any decoder work.
-  assertBackgroundColor(options?.background);
-  const signal = options?.signal;
-  throwIfAborted(signal);
-
-  // The options object doubles as the resize carrier (ConvertOptions extends
-  // ResizeOptions): validateResize/computeTargetSize no-op without a knob, so
-  // re-gating on "any knob exists" here would only create a drift opportunity.
-  const resizeOptions = options;
-
-  // 2. Resolve input to a Uint8Array.
-  const buffer = await resolveInputBytes(input);
-  throwIfAborted(signal);
-
-  // 3. Select the decode strategy (policy lives in src/strategy.ts): an
-  // injected instance (incl. the pooled lease) wins; else nativeDecode when
-  // the policy allows. Owned instances stay exclusive here.
-  const strategy = await pickDecodeStrategy(options);
-  let decoder: IHeicDecoder = strategy.decoder;
-  const ownsDecoder = strategy.ownsDecoder;
-  let usingNative = strategy.usingNative;
-  const nativeModule = strategy.nativeModule;
-
-  // Release the owned decoder right after decode() (before the memory-hungry
-  // render/encode stage) and again in finally; never free a user-injected one.
-  // free() is idempotent.
-  let decoderFreed = false;
-  const freeDecoder = (): void => {
-    if (!ownsDecoder || decoderFreed) {
-      return;
-    }
-    decoderFreed = true;
-    try {
-      decoder.free();
-    } catch {
-      // Best-effort cleanup; there is nothing actionable if free() fails.
-    }
-  };
-
-  try {
-    // 4. Initialize and decode. A failed native attempt degrades
-    // transparently: retry once with libheif, the reference decoder.
-    const progress = progressGateFor(options?.onProgress);
-    const initAndDecode = async (candidate: IHeicDecoder): Promise<DecodedImage> => {
-      await initializeDecoder(candidate);
-      throwIfAborted(signal);
-      return candidate.decode(buffer, progress ? progress.report : undefined);
-    };
-
-    let decoded: DecodedImage;
-    try {
-      decoded = await initAndDecode(decoder);
-    } catch (error) {
-      if (!usingNative) {
-        throw error;
-      }
-      if (error instanceof HeicConverterError && error.code === 'aborted') {
-        // Cancellation is not a capability verdict: never mark on it.
-        throw error;
-      }
-      if (error instanceof HeicConverterError && error.code === 'decoder_init_failed') {
-        // Environment-class failure (missing platform API) is stable for the
-        // realm, so cache it. Decode-class failures are input properties —
-        // one bad upload must not cost the whole page native speed.
-        nativeModule!.markNativeHeicRefused();
-      }
-      throwIfAborted(signal); // do not pay for a WASM load on a cancelled conversion
-      freeDecoder();
-      decoder = new LibheifDecoder();
-      decoderFreed = false;
-      usingNative = false;
-      decoded = await initAndDecode(decoder);
-    }
-
-    // Pixel data is heap-independent (see LibheifDecoder), so freeing the
-    // decoder here is safe.
-    freeDecoder();
-    throwIfAborted(signal);
-
-    // `preserveExif` is a `boolean | 'safe'` union; the render stage and the
-    // injection stage expect a boolean, so coerce once here.
-    const preserveExif = options?.preserveExif === true || options?.preserveExif === 'safe';
-
-    // 4b. Apply EXIF rewrites/strips before render+inject. `'safe'` rides the
-    // same pre-pass with the `{ strip: ['gps', 'serial'] }` preset (merged in
-    // `resolveExifEdits`); a plain `preserveExif: true` without `exif` hits
-    // the same path with an empty spec and keeps the original block. The gate
-    // skips formats whose output never carries the block (`formatCarriesExif`
-    // — webp/svg/avif ignore EXIF), so they never pay the chunk fetch nor
-    // warn about it. STRIP requests fail CLOSED: when the machinery could not
-    // run (chunk fetch failed) or the strip could not be verified (malformed
-    // structure, hostile overlap, incomplete scan), injection is withheld —
-    // shipping no metadata beats shipping unstripped metadata. Set-only
-    // requests keep the documented degrade-to-unedited behavior.
-    let withholdExif = false;
-    if ((preserveExif || options?.exif !== undefined) && decoded.exif && formatCarriesExif(format)) {
-      const exifModule = await import('./render/exif').catch(() => null);
-      if (!exifModule) {
-        notifyExifChunkLoadFailure();
-        if (options?.preserveExif === 'safe' || (options?.exif?.strip?.length ?? 0) > 0) {
-          withholdExif = true;
-        }
-      } else {
-        const spec = exifModule.resolveExifEdits(options);
-        const result = exifModule.editExifBlock(decoded.exif, spec);
-        if (result.block !== decoded.exif) {
-          decoded = { ...decoded, exif: result.block };
-        }
-        if (!result.stripVerified) {
-          withholdExif = true;
-          // The chunk warning's principle applies to the structural path
-          // too: a withheld injection must not look like a file with no Exif
-          // item. stripVerified is false only for a requested strip (set-only
-          // requests are vacuously verified), so the warn never fires for a
-          // caller who asked to keep their metadata.
-          notifyExifStripWithheld();
-        }
-      }
-    }
-    throwIfAborted(signal);
-
-    // 5. Render to canvas and encode to target format.
-    const quality = options?.quality !== undefined ? options.quality : DEFAULT_QUALITY;
-
-    // The render-options bag rides ONLY when a render-stage option is set:
-    // conversions that never touch `colorSpace`/`background` keep the frozen
-    // nine-positional call shape (their tests pin it), and the bag's named
-    // fields give future render options a churn-free home.
-    const renderOptions =
-      options?.colorSpace !== undefined || options?.background !== undefined
-        ? { colorSpace: options?.colorSpace, background: options?.background }
-        : undefined;
-    const renderTail =
-      renderOptions !== undefined ? ([renderOptions] as const) : ([] as const);
-
-    let blob: Blob;
-    try {
-      blob = await renderAndEncode(
-        decoded,
-        format,
-        quality,
-        resizeOptions,
-        options?.applyOrientation ?? true,
-        options?.crop,
-        preserveExif && !withholdExif,
-        options?.maxBytes,
-        signal,
-        ...renderTail
-      );
-    } catch (error) {
-      // Pass library errors through unchanged so their specific code
-      // (invalid_crop, format_unsupported, ...) survives; wrap anything else.
-      if (error instanceof HeicConverterError) {
-        throw error;
-      }
-      throw new HeicConverterError(
-        'render_encode_failed',
-        Messages.RenderEncodeFailed(
-          format,
-          error instanceof Error ? error.message : String(error)
-        ),
-        { cause: error }
-      );
-    }
-    // Aborted conversions must not report completion: check cancellation
-    // before releasing the withheld 100%.
-    throwIfAborted(signal);
-    progress?.complete(); // emits the withheld 100% (or the recorded host error)
-    return shapeOutput(blob, (options?.output ?? 'blob') as S);
-  } finally {
-    freeDecoder();
-  }
+  return loadConvert().then((m) => m.convertHeic<S>(input, options));
 }
 
 /**
@@ -468,64 +398,205 @@ export async function convertMany<S extends OutputShape = 'blob'>(
   inputs: HeicInput[],
   options?: ConvertManyOptions & { output?: S }
 ): Promise<ConvertResult<S>[] | ConvertItemResult<ConvertResult<S>>[]> {
-  if (!Array.isArray(inputs)) {
-    throw new HeicConverterError('invalid_input', Messages.InputsMustBeArray);
-  }
+  return loadConvert().then(
+    (m) =>
+      m.convertMany<S>(
+        inputs,
+        options as ConvertManyOptions & { output?: S; continueOnError: boolean }
+      ) as Promise<ConvertResult<S>[] | ConvertItemResult<ConvertResult<S>>[]>
+  );
+}
 
-  const concurrency = options?.concurrency ?? 4;
-  validateConcurrency(concurrency);
+/**
+ * Magic-byte verdict: does `input` carry a HEIC/HEIF `ftyp`? Extension and
+ * MIME type are never consulted — a renamed `.jpg` that is really HEIC is a
+ * HEIC, and Windows frequently reports no MIME type for one at all.
+ *
+ * Never throws for container content — bytes that do not yield a parseable
+ * HEIF `ftyp` are simply `false` (a truncated file whose major brand is still
+ * visible reports `true`: it is a HEIC, just incomplete); throws the library's
+ * `invalid_input` only for an unsupported input TYPE, matching
+ * `convertHeic`'s accepted forms (Blob incl. File, ArrayBuffer,
+ * ArrayBufferView). The first call lazy-loads the small inspection module
+ * (`dist/inspect-*.mjs`; a fetch failure rejects with `module_load_failed`),
+ * never the WASM decoder; every later call reuses it.
+ *
+ * @param input HEIC image as a Blob (incl. File), ArrayBuffer, or ArrayBufferView
+ *   (typed array or DataView).
+ */
+export function isHeic(input: HeicInput): Promise<boolean> {
+  return loadInspect().then((m) => m.isHeic(input));
+}
 
-  // Validate the shared options once, up front, so invalid values (and a
-  // canvas-less or AVIF-incapable environment) surface their own error code
-  // instead of being wrapped in batch_item_failed by the first failing item.
-  validateConvertOptions(options);
-  validateBatchOptions(options);
-  assertEncodeEnvironment();
-  await assertEncodeCapability(options?.to ?? 'jpeg');
-  assertBackgroundColor(options?.background);
+/**
+ * Container peek: coded dimensions, orientation policy, transform presence,
+ * top-level image count, gain-map presence, the Exif metadata summary
+ * ({@link HeicInfo.exif}), and brand — read from the container without
+ * booting the WASM decoder. The orientation/transform/summary facts come
+ * from one whole-buffer `Exif\0\0` + fourcc signature scan (O(n) over the
+ * input, like the transform scan — not a header-only parse). The first call
+ * lazy-loads the inspection module (`dist/inspect-*.mjs`) and then the small
+ * `dist/inspect-walker-*.mjs` chunk (deploy `dist/` as a whole); every later
+ * call is pure JavaScript over bytes already in memory.
+ *
+ * Throws `invalid_input` when the input is definitively not HEIC (the
+ * {@link isHeic} brand verdict, or an unsupported input type); throws
+ * `module_load_failed` when the inspection module cannot be fetched and
+ * `inspect_load_failed` when the walker chunk cannot be fetched; returns
+ * `null` — never throws — when the container is HEIC-branded but malformed
+ * or structurally unreadable.
+ *
+ * @param input HEIC image as a Blob (incl. File), ArrayBuffer, or ArrayBufferView
+ *   (typed array or DataView).
+ */
+export function getHeicInfo(input: HeicInput): Promise<HeicInfo | null> {
+  return loadInspect().then((m) => m.getHeicInfo(input));
+}
 
-  // Keep batch-only knobs out of the per-item options spread.
-  const {
-    concurrency: _concurrency,
-    onProgress,
-    continueOnError: _continueOnError,
-    reuseDecoders,
-    ...itemOptions
-  } = options ?? {};
-  const hostProgress = progressCallbackFor(onProgress);
+/**
+ * Structural verdict: does `input` parse as a ZIP whose central directory
+ * lists at least one `.heic`/`.heif` entry? The check is name-based over a
+ * VALIDATED central directory — it does not decode entry content, so a ZIP
+ * with a `.heic` entry name returns true even if that entry's bytes are not
+ * HEIC; validate content with `isHeic((await heicFromLivp(input)).heic)`.
+ *
+ * Never throws for content or malformed archives — those are simply `false`.
+ * Throws `invalid_input` only for an unsupported input type (the `isHeic`
+ * pattern), `module_load_failed` when the Live Photo module chunk cannot be
+ * fetched, and `livp_load_failed` when the lazy walker chunk cannot be
+ * fetched. ZIP64, encrypted, and multi-disk archives are out of scope and
+ * report `false` rather than being misread.
+ *
+ * @param input The `.livp` archive as a Blob, ArrayBuffer, or ArrayBufferView.
+ */
+export function isLivp(input: HeicInput): Promise<boolean> {
+  return loadLivp().then((m) => m.isLivp(input));
+}
 
-  // The pool leases LibheifDecoder instances — leasing one into a batch that
-  // takes the native path would silently defeat nativeDecode. The decision is
-  // `batchPoolEligible`'s single source: default options pool (the native
-  // strategy is not explicitly selected), explicit native on an eligible
-  // policy goes native, pinning options pool regardless.
-  const usePool = batchPoolEligible(options, reuseDecoders);
-  const pool = usePool ? new DecoderPool() : null;
+/**
+ * Unpacks a `.livp` (ZIP) into its parts. In-memory only — no filesystem, no
+ * zip-slip surface. Deflate entries use `DecompressionStream('deflate-raw')`
+ * under a streaming cap (a lying declared size cannot blow memory); stored
+ * entries are sliced directly. If several `.heic`/`.heif` entries exist, the
+ * first in central-directory order wins; the first `.mov`/`.mp4` entry wins
+ * for `mov`.
+ *
+ * Throws `invalid_input` for an unsupported input type, `invalid_livp` for a
+ * malformed/unreadable/oversized archive (including one without a still),
+ * `unsupported_environment` when a deflate entry must be unpacked but
+ * `DecompressionStream('deflate-raw')` is unavailable, `module_load_failed`
+ * when the Live Photo module chunk cannot be fetched, and `livp_load_failed`
+ * when the lazy walker chunk cannot be fetched.
+ *
+ * @param input The `.livp` archive as a Blob, ArrayBuffer, or ArrayBufferView.
+ */
+export function heicFromLivp(input: HeicInput): Promise<LivePhotoParts> {
+  return loadLivp().then((m) => m.heicFromLivp(input));
+}
 
-  try {
-    return (await runBoundedBatch<ConvertResult<S>>(
-      inputs,
-      concurrency,
-      async (input, index) => {
-        const leased = pool ? pool.acquire() : null;
-        try {
-          return await convertHeic<S>(input as HeicInput, {
-            ...itemOptions,
-            ...(leased ? { decoder: leased } : {}),
-            // One typeof decision for the whole batch (progressCallbackFor:
-            // non-function counts as absent), bound per item to the
-            // documented (index, percent) signature.
-            onProgress: hostProgress ? (percent: number) => hostProgress(index, percent) : undefined,
-          });
-        } finally {
-          if (leased) {
-            pool!.release(leased);
-          }
-        }
-      },
-      { continueOnError: options?.continueOnError === true, signal: options?.signal }
-    )) as ConvertResult<S>[] | ConvertItemResult<ConvertResult<S>>[];
-  } finally {
-    pool?.dispose();
-  }
+/**
+ * Decodes HEIC image data to raw RGBA pixels — the {@link IHeicDecoder.decode}
+ * `DecodedImage` contract as a one-shot entry point — without the render and
+ * encode stage `convertHeic` runs. Use it when you want the pixels themselves:
+ * a WebGL/compute pipeline, a custom encoder, or Node-side encoding via an
+ * injected toolchain.
+ *
+ * Semantics worth knowing before calling:
+ *
+ * - **Stored pixels, orientation reported not applied.** `irot`/`imir`
+ *   container transforms are applied by the decoder (dimensions come back
+ *   swapped for those files, and no orientation is pending); an EXIF-only
+ *   pending rotation is reported via `DecodedImage.orientation` and left for
+ *   you to apply — `convertHeic` is where the library applies it.
+ * - **libheif only.** The platform-native strategy is a `convertHeic`
+ *   concern (native-first by default there) and does not apply to raw decode;
+ *   this entry point runs the bundled WASM decoder (or your injected
+ *   `decoder`), so results are deterministic across realms.
+ * - **EXIF is carried, not injected.** `DecodedImage.exif` holds the raw
+ *   block (normalized JPEG APP1 payload form) whenever the file has one;
+ *   attaching it to your own encoder output is on you — there is no canvas
+ *   stage to inject into.
+ * - **Decoder lifecycle matches `convertHeic`:** an owned decoder is
+ *   initialized, decoded, and freed before the promise settles (`free()` is
+ *   idempotent); an injected decoder is never freed — the caller owns it.
+ * - **Progress and abort match `convertHeic`:** percentages clamped to 0–100
+ *   with the final 100% withheld until success, a throwing callback
+ *   surfaces as `progress_callback_failed`, and `signal` is honored at
+ *   stage boundaries (the synchronous WASM decode cannot be preempted
+ *   mid-call).
+ *
+ * @param input HEIC image as a Blob (incl. File), ArrayBuffer, or ArrayBufferView
+ *   (typed array or DataView).
+ * @param options Raw-decode options (see {@link DecodeOptions}).
+ * @returns The decoded image: RGBA pixels, dimensions, and — when the file
+ *   carries one — the raw EXIF block and the pending EXIF orientation.
+ * @throws HeicConverterError with a machine-readable `code`:
+ *   `module_load_failed` (lazy raw-decode chunk could not load),
+ *   `invalid_input` (unsupported input type or option value),
+ *   `decoder_init_failed` (WASM module could not load), `decode_failed`
+ *   (invalid/corrupt HEIC), `aborted` (`options.signal` aborted), or
+ *   `progress_callback_failed`.
+ */
+export function decodeHeic(
+  input: HeicInput,
+  options?: DecodeOptions
+): Promise<DecodedImage> {
+  return loadDecode().then((m) => m.decodeHeic(input, options));
+}
+
+/**
+ * Decodes every top-level image of a HEIC container to raw RGBA pixels —
+ * the multi-image counterpart of {@link decodeHeic} for burst-shaped
+ * containers (HEIC collections, image sequences saved as multiple items).
+ * Thumbnails, grid tiles, and aux sources are excluded (libheif's
+ * top-level enumeration); the primary item comes first: `images[0]` is
+ * always what {@link decodeHeic} returns for the same file. Enumeration
+ * matches `getHeicInfo`'s `imageCount` on standard containers, but exotic
+ * ones can diverge — libheif additionally enumerates item types this build
+ * cannot decode (`jpeg`, `j2k1`, `vvc1`, error items such as `unci`) and
+ * omits hidden items, while the walker counts only its format whitelist
+ * and ignores the hidden flag. Enumeration is bounded by libheif's
+ * `max_items` security limit (1000 in the pinned 1.23.7); containers above
+ * it fail with `decode_failed` carrying libheif's own detail.
+ *
+ * Per-image semantics are exactly {@link decodeHeic}'s: stored pixels,
+ * orientation reported not applied, the raw EXIF block carried when the
+ * image carries one. Each image's WASM-side result is released before the
+ * next begins — but the returned array retains every image's pixels. The
+ * cumulative payload (pixels + EXIF bytes) is capped at
+ * `MAX_DECODE_ALL_PAYLOAD_BYTES` (1 GiB ≈ 4× the single-image RGBA cap);
+ * exceeding it rejects the whole call with `decode_failed` before the next
+ * copy is paid for.
+ *
+ * Scheduling: between images the loop yields a macrotask so progress events
+ * can paint and input can drain; each image's WASM decode itself stays
+ * synchronous. Cancellation is honored at those image boundaries — an
+ * aborted call stops launching further images instead of burning the whole
+ * container and discarding it. For a fully responsive UI on large
+ * collections, call this entry point inside a Web Worker.
+ *
+ * libheif-only, like {@link decodeHeic} — no decoder injection: the public
+ * `IHeicDecoder` contract is single-image, so the multi-image surface lives
+ * on the bundled decoder. Custom WASM hosting (CDN route, pre-compiled
+ * bytes) multi-images by calling `LibheifDecoder.decodeAll()` directly on
+ * an instance configured with `locateFile`/`wasmBinary`.
+ *
+ * @param input HEIC image as a Blob (incl. File), ArrayBuffer, or ArrayBufferView
+ *   (typed array or DataView).
+ * @param options Multi-image decode options (see {@link DecodeAllOptions}).
+ * @returns One {@link DecodedImage} per top-level image, primary first, in
+ *   container order. A container that parses but holds no top-level images
+ *   resolves to an empty array.
+ * @throws HeicConverterError with a machine-readable `code`:
+ *   `module_load_failed` (lazy raw-decode chunk could not load),
+ *   `invalid_input` (unsupported input type or option value),
+ *   `decoder_init_failed` (WASM module could not load), `decode_failed`
+ *   (invalid/corrupt HEIC, or a container that cannot be parsed),
+ *   `aborted` (`options.signal` aborted), or `progress_callback_failed`.
+ */
+export function decodeHeicAll(
+  input: HeicInput,
+  options?: DecodeAllOptions
+): Promise<DecodedImage[]> {
+  return loadDecode().then((m) => m.decodeHeicAll(input, options));
 }

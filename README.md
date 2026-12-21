@@ -47,7 +47,7 @@ The HEIC-on-the-web space was paved by the libraries below. This table exists to
 
 | Library | Bundled libheif (last npm release) | First-decode payload | CSP-safe without `unsafe-eval` | Web Worker helpers | Node.js | TypeScript types | Runtime dependencies |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `@keeratita/heic-converter` | 1.23.7 (+ libde265 1.1.3), own pinned build — current as of 2026-12 | ≈ 247 KB gz (11.5 KB eager JS + 3.2 KB glue chunk + 232.2 KB wasm) | Yes — no `eval()`/`new Function()` generated | Yes — `convertHeicInWorker`, `convertManyInWorker` | Yes — raw RGBA decode via `LibheifDecoder` | Yes — ships `.d.ts` typings | Zero |
+| `@keeratita/heic-converter` | 1.23.7 (+ libde265 1.1.3), own pinned build — current as of 2026-12 | ≈ 250 KB gz on the libheif fallback (2.4 KB eager JS + ~13.8 KB lazy runtime JS + 3.2 KB glue + 232.2 KB wasm); ≈ 14.7 KB gz on the first conversion on native-capable hosts | Yes — no `eval()`/`new Function()` generated | Yes — `convertHeicInWorker`, `convertManyInWorker` | Yes — raw RGBA decode via `LibheifDecoder` | Yes — ships `.d.ts` typings | Zero |
 | `heic2any` | ~1.17 (last release: March 2023) | ~600 KB wasm class bundle (order of magnitude) | CSP issues reported | None built in | — | — | — |
 | `heic-to` | 1.22.2 (last release: October 2026) | ~647 KB brotli (gzip not measured) | CSP issues reported | None built in | — | — | — |
 | `heic-convert` | libheif-js-based (last release: November 2023) | Not measured — rides on libheif-js | Not evaluated | — | Yes — Node-focused | Requested (#13) | — |
@@ -184,18 +184,23 @@ const jpegBlob = await convertHeic(heicBlob, {
 
 | File | Needed for |
 | --- | --- |
-| `index.mjs` / `index.js` | the entry (ESM / CJS) |
-| `chunk-*.mjs` / `chunk-*.js` | the eagerly imported shared code |
+| `index.mjs` / `index.js` | the entry (ESM / CJS) — eager facade only |
+| `chunk-*.mjs` / `chunk-*.js` | the lazy shared runtime (`Messages`, validation, canvas/render, strategy, progress, batch) |
+| `convert-*.mjs` / `convert-*.js` | `convertHeic`, `convertMany`, `convertHeicInWorker`, `convertManyInWorker` |
+| `inspect-*.mjs` / `inspect-*.js` | `isHeic` / `getHeicInfo` |
+| `livp-*.mjs` / `livp-*.js` | `isLivp` / `heicFromLivp` |
+| `decode-*.mjs` / `decode-*.js` | `decodeHeic` / `decodeHeicAll` |
+| `wrapper-*.mjs` / `wrapper-*.js` | `new LibheifDecoder(...)` (first async use) |
 | `heic-decoder-*.mjs` / `heic-decoder-*.js` | the Emscripten glue, fetched on first decode |
 | `heic-decoder.wasm` (+ `.gz` / `.br`) | the decoder binary |
 | `worker-*.mjs` / `worker-*.js` | `convertHeicInWorker` / `convertManyInWorker` |
 | `exif-*.mjs` / `exif-*.js` | `preserveExif: true` / `'safe'` or `exif` |
 | `native-*.mjs` / `native-*.js` | the first conversion (native-first default) or `nativeDecode: true` / `'auto'` |
-| `inspect-walker-*.mjs` / `inspect-walker-*.js` | `getHeicInfo` |
-| `livp-walker-*.mjs` / `livp-walker-*.js` | `isLivp` / `heicFromLivp` |
+| `inspect-walker-*.mjs` / `inspect-walker-*.js` | `getHeicInfo` (after `inspect-*`) |
+| `livp-walker-*.mjs` / `livp-walker-*.js` | `isLivp` / `heicFromLivp` (after `livp-*`) |
 | `encode-budget-*.mjs` / `encode-budget-*.js` | `maxBytes` |
 
-- Chunk names are **content-hashed and hard-referenced by the entry**, so a partial upload — or a `dist/` mixed across releases — 404s instead of degrading quietly. Deploy the whole directory per release.
+- Chunk names are **content-hashed and hard-referenced by the built chunks**, so a partial upload — or a `dist/` mixed across releases — 404s instead of degrading quietly. Deploy the whole directory per release. A failed implementation-chunk fetch rejects with `module_load_failed` (original failure on `cause`); the feature chunks keep their own load codes (`worker_load_failed`, `inspect_load_failed`, `livp_load_failed`, `max_bytes_load_failed`).
 - Serve chunks as `text/javascript`. A wrong MIME type surfaces as `worker_load_failed` from the worker APIs, and as `preserveExif` silently dropping metadata (it warns once).
 - `heic-decoder.wasm` and the glue chunk come from **one** `emcc` invocation and are ABI-coupled. If you host the binary separately (`locateFile`, an artifact mirror, an immutable `/assets/heic-decoder.wasm`), re-upload *and* cache-bust it together with the glue, or instantiation fails with `decoder_init_failed`.
 
@@ -220,7 +225,7 @@ Fetching a `.gz`/`.br` variant URL directly will not work — see the compressio
 
 #### Reducing the download size
 
-The WASM binary (~623 KB, ~231 KB gzipped) dominates the payload; everything else is small and lazy. The Emscripten glue and the native-decode strategy chunk are fetched on the first conversion (native-first is the default; on a non-HEIC engine the native chunk loads, the attempt fails, and libheif takes over), and the Web Worker implementation, the EXIF injectors/editors, the container inspector (`getHeicInfo`), the Live Photo walker (`isLivp`/`heicFromLivp`), and the `maxBytes` budget search are separate chunks fetched only when you first call `convertHeicInWorker`/`convertManyInWorker`, pass `preserveExif: true` / `'safe'` / `exif` / `maxBytes`, call `getHeicInfo`, or call `isLivp`/`heicFromLivp`. `isHeic()` needs no chunk at all. What every consumer pays for up front is a few kilobytes of gzipped JavaScript — `test/unit/bundle.test.ts` fails the build if one of those boundaries moves or the eager budget grows, so the numbers live in the tests rather than here.
+The WASM binary (~623 KB, ~231 KB gzipped) dominates the payload; everything else is small and lazy. The entry is a **facade**: what every consumer pays up front is ~2.4 KB minified / ~1.05 KB gzipped (ESM; CJS ~2.5 KB / ~1.04 KB gz) — over 10× smaller than the former 31 KB / 11.5 KB gz eager graph. The implementation modules (`convert-*`, `inspect-*`, `livp-*`, `decode-*`, `wrapper-*`), the lazy shared runtime, the Emscripten glue, the native-decode strategy, the Web Worker transport, the EXIF injectors/editors, the container walkers, and the `maxBytes` budget search are separate chunks fetched only when the matching API or option is first used. `isHeic()` fetches only the small `inspect-*` module on first call; `getHeicInfo()` adds `inspect-walker-*`; `convertHeic`/`convertMany` load `convert-*` plus the shared runtime and then the native strategy chunk, libheif glue, or EXIF/budget chunks only as that conversion needs them. `test/unit/bundle.test.ts` fails the build if one of those boundaries moves or the eager raw/gzip budgets (3,350 / 1,150 bytes) grow, so the numbers live in the tests rather than here. The decoder binary itself is unchanged by this split — 10× fewer bytes up front is a JavaScript win, not a WASM one.
 
 On HEIC-capable hosts (Safari/iOS, Edge, Windows) the default conversion skips the WASM binary entirely — the platform decodes. Pages that instantiate decoders repeatedly (or re-instantiate after `free()`) can instead compile the WASM once and share it via `moduleOverrides.instantiateWasm` — see the recipe in [API.md](API.md#libheifdecoderoptions).
 
@@ -634,13 +639,13 @@ if (await isLivp(file)) {
 
 `isLivp` is name-based over a **validated** central directory — it does not decode entry content, so a ZIP with a `.heic` entry name returns `true` even if those bytes are not HEIC; validate with `isHeic` on the extracted still. `heicFromLivp` rejects with `invalid_livp` for malformed/unreadable/oversized archives (ZIP64, encrypted, and multi-disk archives are out of scope), for an archive without a still, and for unsupported compression methods; the first `.heic`/`.heif` entry in central-directory order wins, and the first `.mov`/`.mp4` for `mov`.
 
-Extraction is hostile-input hardened: deflate entries stream through `DecompressionStream('deflate-raw')` under a counting reader that cancels at the per-entry cap (256 MiB; declared sizes are capped up front too, so a lying size cannot blow memory), with a 512 MiB total-payload ceiling and a 64-entry cap. Stored entries are sliced directly. When `DecompressionStream('deflate-raw')` is unavailable in the realm, unpacking a deflate entry rejects with `unsupported_environment` — stored-only archives still work there. A failed fetch of the lazy `livp-walker-*.mjs` chunk rejects both helpers with `livp_load_failed`.
+Extraction is hostile-input hardened: deflate entries stream through `DecompressionStream('deflate-raw')` under a counting reader that cancels at the per-entry cap (256 MiB; declared sizes are capped up front too, so a lying size cannot blow memory), with a 512 MiB total-payload ceiling and a 64-entry cap. Stored entries are sliced directly. When `DecompressionStream('deflate-raw')` is unavailable in the realm, unpacking a deflate entry rejects with `unsupported_environment` — stored-only archives still work there. A failed fetch of the lazy `livp-*.mjs` module rejects both helpers with `module_load_failed`, and a failed `livp-walker-*.mjs` fetch with `livp_load_failed`.
 
 `contentIdentifier` is read only from the MOV's QuickTime metadata key `com.apple.quicktime.content.identifier` (the `meta`/`keys`/`ilst` layout) — the still-image MakerNote identifier is deliberately not read, vendor MakerNotes being out of scope. It is absent when the MOV lacks the key, its metadata is malformed, or no MOV was extracted; malformed MOV metadata never fails the extraction.
 
 ### 17. CDN / IIFE Build (`<script>` tag)
 
-For pages without a bundler, the package ships a single-file IIFE artifact — `dist/index.iife.js` — exposing the main-thread API under the `HeicConverter` global. Every lazy module (Emscripten glue, EXIF injectors/editors, native strategy, container inspector, Live Photo walker, budget search) is inlined into it; only the WASM binary stays external (~70 KB raw / ~24 KB gz for the JS):
+For pages without a bundler, the package ships a single-file IIFE artifact — `dist/index.iife.js` — exposing the main-thread API under the `HeicConverter` global. Every lazy module (entry orchestration modules, shared runtime, Emscripten glue, EXIF injectors/editors, native strategy, container inspector, Live Photo walker, budget search) is inlined into it; only the WASM binary stays external (~73.6 KB raw / ~24.5 KB gz for the JS):
 
 ```html
 <script src="https://cdn.jsdelivr.net/npm/@keeratita/heic-converter/dist/index.iife.js"></script>
@@ -804,11 +809,12 @@ All errors thrown by this library are `HeicConverterError` instances (`extends E
 | `invalid_concurrency` | all conversion APIs | `concurrency` (batch) or `maxConcurrentWorkers` (worker APIs) is not an integer between 1 and 64 |
 | `invalid_max_bytes` | all conversion APIs | `maxBytes` is not a positive safe integer |
 | `invalid_livp` | `heicFromLivp` | The `.livp` is malformed/unreadable/oversized: no end-of-central-directory record, ZIP64/encrypted/multi-disk archive, entry-count or payload caps breached, bad local header, encrypted entry, unsupported compression method, or no `.heic`/`.heif` entry |
+| `module_load_failed` | all APIs with a lazy entry module (`convert-*`, `inspect-*`, `livp-*`, `decode-*`) | The lazily imported implementation chunk could not be fetched — deploy every file in `dist/` together; inspect `error.cause` |
 | `max_bytes_load_failed` | all conversion APIs with `maxBytes` | The lazily imported encode-budget chunk (`dist/encode-budget-*.mjs`) could not be fetched — deploy every file in `dist/` together, or omit `maxBytes`; inspect `error.cause` |
 | `decoder_init_failed` | all APIs (conversion + raw decode) | WASM module could not be loaded (missing asset, CSP block) |
 | `decode_failed` | all APIs (conversion + raw decode) | Invalid/corrupt HEIC bytes; on `decodeHeicAll`, also an unparseable container, a per-image failure (the message names the position), or an over-budget collection |
-| `inspect_load_failed` | `getHeicInfo` | The lazily imported container-inspection chunk (`dist/inspect-walker-*.mjs`) could not be fetched — deploy every file in `dist/` together; `isHeic()` needs no chunk |
-| `livp_load_failed` | `isLivp`, `heicFromLivp` | The lazily imported Live Photo walker chunk (`dist/livp-walker-*.mjs`) could not be fetched — deploy every file in `dist/` together, inspect `error.cause` |
+| `inspect_load_failed` | `getHeicInfo` | The lazily imported container-inspection walker chunk (`dist/inspect-walker-*.mjs`) could not be fetched after `inspect-*` loaded — deploy every file in `dist/` together; inspect `error.cause` (a failed `inspect-*` fetch itself is `module_load_failed`) |
+| `livp_load_failed` | `isLivp`, `heicFromLivp` | The lazily imported Live Photo walker chunk (`dist/livp-walker-*.mjs`) could not be fetched after `livp-*` loaded — deploy every file in `dist/` together, inspect `error.cause` (a failed `livp-*` fetch itself is `module_load_failed`) |
 | `unsupported_environment` | `convertHeic`, `convertMany`, `heicFromLivp` | No canvas APIs (e.g. Node.js); the worker APIs fail with `worker_unsupported` there instead. Decode raw RGBA via `LibheifDecoder`. `heicFromLivp` additionally raises it for a deflate entry when `DecompressionStream('deflate-raw')` is unavailable (stored-only archives still work) |
 | `render_encode_failed` | `convertHeic`, `convertMany` | Canvas render/encode failure (bad dimensions, `toBlob` returned null) |
 | `format_unsupported` | `convertHeic`, `convertMany` | The canvas cannot encode the requested format (e.g. `avif` on Safari) |
@@ -822,7 +828,7 @@ All errors thrown by this library are `HeicConverterError` instances (`extends E
 | `worker_load_failed` | `convertHeicInWorker`, `convertManyInWorker` | The lazily imported worker chunk (`dist/worker-*.mjs`) could not be fetched — deploy every file in `dist/` together, check your bundler emitted the chunk, and inspect `error.cause`; use `convertHeic` to convert in the current thread |
 | `batch_item_failed` | `convertMany`, `convertManyInWorker` | One or more items failed; see `itemIndex`/`itemTotal`/`failedCount`/`cause` |
 
-Option validation runs on the main thread in **all six entry points** — the four conversion APIs (before any worker is created) and the two raw-decode entry points — so a bad option keeps its own code. One ordering note: `convertHeicInWorker`/`convertManyInWorker` resolve the worker chunk before the implementation runs, so when that chunk itself cannot be fetched the failure is `worker_load_failed` regardless of other option problems — the original failure stays on `cause`. Stage errors raised *inside* a worker (decode, render, unsupported format) come back stringified under `worker_failed` — the numeric `code` does not survive the worker boundary; match on the message instead.
+Option validation runs on the main thread in **all six entry points** — the four conversion APIs (before any worker is created) and the two raw-decode entry points — so a bad option keeps its own code. Ordering note: the public entry first resolves its lazy implementation chunk (`convert-*`, `inspect-*`, `livp-*`, or `decode-*`), so a missing implementation chunk rejects with `module_load_failed` regardless of other option problems; the worker APIs also resolve `worker-*` before validation (`worker_load_failed`), and the original failure stays on `cause`. Stage errors raised *inside* a worker (decode, render, unsupported format) come back stringified under `worker_failed` — the numeric `code` does not survive the worker boundary; match on the message instead.
 
 ```typescript
 import { convertHeic, type HeicConverterErrorCode } from '@keeratita/heic-converter';
