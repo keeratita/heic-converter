@@ -5,23 +5,23 @@ The WASM decoder is built from the following upstream libraries, cross-compiled 
 | Library | Version | Repository |
 | --- | --- | --- |
 | libheif | 1.23.7 | https://github.com/strukturag/libheif |
-| libde265 | 1.1.3 | https://github.com/strukturag/libde265 |
+| libde265 | 4fb298ec1af0686211dc2def73f4f41c2ce19ce5 | https://github.com/strukturag/libde265 |
 
-Both libraries are checked out as **git submodules** under `build-wasm/src/`, pinned to their release tags:
+Both libraries are checked out as **git submodules** under `build-wasm/src/`, pinned to exact upstream revisions — libheif to its release tag, libde265 to a commit (the GHSA-gcwv-rhgp-4mpm fix landed after `v1.1.3`):
 
 - `build-wasm/src/libheif` → `v1.23.7`
-- `build-wasm/src/libde265` → `v1.1.3`
+- `build-wasm/src/libde265` → `4fb298ec1af0686211dc2def73f4f41c2ce19ce5` (4 commits past `v1.1.3`)
 
-The toolchain is pinned the same way: `EMSDK_VERSION` in `build-scripts/build-wasm.sh` selects the `emscripten/emsdk` Docker image — currently **7.0.5** (clang 24.0.0git at LLVM 57e4f606, wasm-opt 134). `test/unit/build-wasm-script.test.ts` fails if the versions above drift from the script's variables, so this table is a checked fact rather than a claim.
+The toolchain is pinned the same way: `EMSDK_VERSION` in `build-scripts/build-wasm.sh` selects the `emscripten/emsdk` Docker image — currently **7.0.5** (clang 24.0.0git at LLVM 57e4f606, wasm-opt 134). `test/unit/build-wasm-script.test.ts` fails if the revisions above drift from the script's variables, so this table is a checked fact rather than a claim.
 
 ## Updating
 
-1. Bump the `LIBHEIF_VERSION` / `LIBDE265_VERSION` variables in `build-scripts/build-wasm.sh` (and `EMSDK_VERSION` if the toolchain moves too — a toolchain bump needs no submodule checkout, just the rebuild and re-pin below).
-2. Check out the new tag in the submodule:
+1. Bump the `LIBHEIF_VERSION` / `LIBDE265_COMMIT` variables in `build-scripts/build-wasm.sh` (and `EMSDK_VERSION` if the toolchain moves too — a toolchain bump needs no submodule checkout, just the rebuild and re-pin below).
+2. Check out the new revision in the submodule:
 
    ```bash
    cd build-wasm/src/libheif && git checkout vX.Y.Z
-   cd build-wasm/src/libde265 && git checkout vX.Y.Z
+   cd build-wasm/src/libde265 && git checkout <commit-sha>
    ```
 
 3. Rebuild, then re-pin the artifacts:
@@ -38,7 +38,7 @@ The toolchain is pinned the same way: `EMSDK_VERSION` in `build-scripts/build-wa
    together. Without `wasm:hashes`, `npm run verify:wasm` — and therefore CI — fails on the
    hash mismatch.
 
-`build-wasm.sh` verifies the submodule checkout matches the pinned version and fails with a hint if they drift. The submodule commit itself is the version marker — there are no separate marker files.
+`build-wasm.sh` verifies the submodule checkout matches the pinned revision (tag or commit) and fails with a hint if they drift. The submodule commit itself is the version marker — there are no separate marker files.
 
 ## Build-time patches
 
