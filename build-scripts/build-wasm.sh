@@ -1,7 +1,9 @@
 #!/bin/bash
 set -e
 
-LIBDE265_VERSION="1.1.3"
+# libde265 is pinned to an exact commit, 4 commits past v1.1.3 (includes the
+# GHSA-gcwv-rhgp-4mpm fix); no release tag covers these commits.
+LIBDE265_COMMIT="4fb298ec1af0686211dc2def73f4f41c2ce19ce5"
 LIBHEIF_VERSION="1.23.7"
 EMSDK_VERSION="7.0.5"
 BUILD_DIR="$(pwd)/build-wasm"
@@ -23,26 +25,27 @@ fi
 echo "Starting Docker-based Emscripten build..."
 
 # --force: the in-container patch scripts edit the submodule trees, so a rerun
-# must be able to reset them; the tag check below still pins provenance.
+# must be able to reset them; the revision check below still pins provenance.
 git submodule update --init --recursive --force
 
-# The submodule commit is the version marker; verify it matches the pinned tags.
+# The submodule commit is the version marker; verify each checkout matches its
+# pin (release tag for libheif, exact commit for libde265).
 LIBHEIF_CHECKOUT="$(git -C "$BUILD_DIR/src/libheif" describe --tags --exact-match 2>/dev/null || echo 'unknown')"
-LIBDE265_CHECKOUT="$(git -C "$BUILD_DIR/src/libde265" describe --tags --exact-match 2>/dev/null || echo 'unknown')"
+LIBDE265_CHECKOUT="$(git -C "$BUILD_DIR/src/libde265" rev-parse HEAD 2>/dev/null || echo 'unknown')"
 if [ "$LIBHEIF_CHECKOUT" != "v${LIBHEIF_VERSION}" ]; then
   echo "Error: libheif submodule is at '$LIBHEIF_CHECKOUT', expected 'v${LIBHEIF_VERSION}'" >&2
   echo "Fix: cd build-wasm/src/libheif && git checkout v${LIBHEIF_VERSION}" >&2
   exit 1
 fi
-if [ "$LIBDE265_CHECKOUT" != "v${LIBDE265_VERSION}" ]; then
-  echo "Error: libde265 submodule is at '$LIBDE265_CHECKOUT', expected 'v${LIBDE265_VERSION}'" >&2
-  echo "Fix: cd build-wasm/src/libde265 && git checkout v${LIBDE265_VERSION}" >&2
+if [ "$LIBDE265_CHECKOUT" != "$LIBDE265_COMMIT" ]; then
+  echo "Error: libde265 submodule is at '$LIBDE265_CHECKOUT', expected '$LIBDE265_COMMIT'" >&2
+  echo "Fix: cd build-wasm/src/libde265 && git checkout ${LIBDE265_COMMIT}" >&2
   exit 1
 fi
 
 BUILD_LOG="$(mktemp)"
 docker run --rm \
-  -e LIBDE265_VERSION="${LIBDE265_VERSION}" \
+  -e LIBDE265_COMMIT="${LIBDE265_COMMIT}" \
   -e LIBHEIF_VERSION="${LIBHEIF_VERSION}" \
   -v "$(pwd):/src" -w /src "emscripten/emsdk:${EMSDK_VERSION}" bash -c "
 set -e
@@ -53,14 +56,14 @@ mkdir -p build-wasm/src
 cd build-wasm/src
 
 # 1. Build libde265 (CMake-only since v1.1.0).
-# Cache key = version + hashes of this script and the two libheif patch inputs
-# (they change libheif.a without touching this file); over-invalidating on
-# comment-only edits is the safe direction.
+# Cache key = pinned commit + hashes of this script and the two libheif patch
+# inputs (they change libheif.a without touching this file); over-invalidating
+# on comment-only edits is the safe direction.
 SCRIPT_HASH=\$(md5sum /src/build-scripts/build-wasm.sh /src/build-scripts/neutralize-libheif-diagnostics.py /src/build-scripts/libheif-no-streams.h | md5sum | cut -c1-12)
 
 cd libde265
-if [ -f build/libde265/libde265.a ] && [ -f build/.built-v\${LIBDE265_VERSION}-\${SCRIPT_HASH} ]; then
-  echo \"Reusing cached libde265 build (v\${LIBDE265_VERSION})\"
+if [ -f build/libde265/libde265.a ] && [ -f build/.built-\${LIBDE265_COMMIT}-\${SCRIPT_HASH} ]; then
+  echo \"Reusing cached libde265 build (\${LIBDE265_COMMIT})\"
 else
   echo 'Building libde265...'
   rm -rf build
@@ -91,7 +94,7 @@ else
   # test/unit/wasm-golden.test.ts.
   emmake make -j\$(nproc) de265
   cd ..
-  touch build/.built-v\${LIBDE265_VERSION}-\${SCRIPT_HASH}
+  touch build/.built-\${LIBDE265_COMMIT}-\${SCRIPT_HASH}
 fi
 # libde265 >= 1.1.0: de265.h includes <libde265/de265-version.h>, which CMake
 # generates into the build dir — copy it to the source tree for libheif's

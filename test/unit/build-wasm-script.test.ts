@@ -60,6 +60,13 @@ describe('build-wasm.sh failure semantics', () => {
     const emsdk = script.match(/EMSDK_VERSION="([^"]*)"/)?.[1];
     expect(emsdk).toMatch(/^\d+\.\d+\.\d+$/);
   });
+
+  it('pins libde265 to an exact commit SHA', () => {
+    // The GHSA-gcwv-rhgp-4mpm fix landed after v1.1.3 on upstream master, so
+    // the libde265 pin is a commit, not a release tag.
+    const commit = script.match(/LIBDE265_COMMIT="([^"]*)"/)?.[1];
+    expect(commit).toMatch(/^[0-9a-f]{40}$/);
+  });
 });
 
 /**
@@ -79,9 +86,9 @@ describe('WASM_DEPENDENCIES.md pin table', () => {
     return value;
   };
 
-  it('states the same libheif and libde265 versions the script builds', () => {
+  it('states the same libheif version and libde265 commit the script builds', () => {
     expect(doc).toContain(`| libheif | ${pin('LIBHEIF_VERSION')} |`);
-    expect(doc).toContain(`| libde265 | ${pin('LIBDE265_VERSION')} |`);
+    expect(doc).toContain(`| libde265 | ${pin('LIBDE265_COMMIT')} |`);
   });
 
   it('states the same emsdk version the script pulls', () => {
