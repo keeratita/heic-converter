@@ -1,4 +1,10 @@
-import type { IHeicDecoder, DecodedImage, DecodedDepth, DepthRepresentation } from '../types';
+import type {
+  IHeicDecoder,
+  DecodedImage,
+  DecodedDepth,
+  DecodedMatte,
+  DepthRepresentation,
+} from '../types';
 import { parseDepthXmp } from '../depth-xmp';
 import { Messages } from '../messages/core';
 import { clampPercent, progressCallbackError } from '../progress';
@@ -72,6 +78,20 @@ const DEPTH_D_MIN = 48;
 const DEPTH_D_MAX = 56;
 const DEPTH_Z_NEAR = 64;
 const DEPTH_Z_FAR = 72;
+
+// JS-visible header of the C++ MatteResult (build-wasm/wrapper/main.cpp): 36
+// bytes, static_asserted there (width/height/bit_depth Int32; plane/stride/
+// aux_type/aux_type_len/error/error_len Uint32).
+const MATTE_HEADER_BYTES = 36;
+const MATTE_WIDTH = 0;
+const MATTE_HEIGHT = 4;
+const MATTE_BIT_DEPTH = 8;
+const MATTE_PLANE = 12;
+const MATTE_STRIDE = 16;
+const MATTE_AUX_TYPE = 20;
+const MATTE_AUX_TYPE_LEN = 24;
+const MATTE_ERROR = 28;
+const MATTE_ERROR_LEN = 32;
 
 // Aggregate payload budget for `decodeAll()`'s returned array: the WASM-side
 // result is released per image, but the JS-side array retains every image's
@@ -179,12 +199,16 @@ export class LibheifDecoder implements IHeicDecoder {
           const missing = [
             typeof module._heic_decode === 'function' ? null : '_heic_decode',
             typeof module._heic_decode_depth === 'function' ? null : '_heic_decode_depth',
+            typeof module._heic_decode_matte === 'function' ? null : '_heic_decode_matte',
             typeof module._heic_image_count === 'function' ? null : '_heic_image_count',
             typeof module._heic_decode_at === 'function' ? null : '_heic_decode_at',
             typeof module._heic_result_free === 'function' ? null : '_heic_result_free',
             typeof module._heic_depth_result_free === 'function'
               ? null
               : '_heic_depth_result_free',
+            typeof module._heic_matte_result_free === 'function'
+              ? null
+              : '_heic_matte_result_free',
             typeof module._malloc === 'function' ? null : '_malloc',
             typeof module._free === 'function' ? null : '_free',
             module.HEAPU8 instanceof Uint8Array ? null : 'HEAPU8',
@@ -248,6 +272,54 @@ export class LibheifDecoder implements IHeicDecoder {
       (module, inputPtr, len) => module._heic_decode_depth(inputPtr, len),
       (module, resultPtr) => module._heic_depth_result_free(resultPtr),
       (module, resultPtr, len) => this.readDepthResult(module, resultPtr, len)
+    );
+  }
+
+  /**
+   * Decodes a named auxiliary monochrome matte (defaults to Apple's portrait
+   * effects matte URI) into an owned `DecodedMatte`, or `null` when absent.
+   */
+  async decodeMatte(
+    data: Uint8Array,
+    auxType?: string,
+    onProgress?: (percent: number) => void
+  ): Promise<DecodedMatte | null> {
+    const typeBytes = auxType ? new TextEncoder().encode(auxType) : null;
+    return this.runNativeDecode(
+      data,
+      onProgress,
+      'heic_decode_matte',
+      (module, inputPtr, len) => {
+        let typePtr = 0;
+        try {
+          if (typeBytes && typeBytes.byteLength > 0) {
+            typePtr = module._malloc(typeBytes.byteLength);
+            if (typePtr === 0) {
+              throw new HeicConverterError(
+                'decode_failed',
+                Messages.DecodeInputAllocFailed(typeBytes.byteLength)
+              );
+            }
+            module.HEAPU8.set(typeBytes, typePtr);
+          }
+          return module._heic_decode_matte(
+            inputPtr,
+            len,
+            typePtr,
+            typeBytes ? typeBytes.byteLength : 0
+          );
+        } finally {
+          if (typePtr !== 0) {
+            try {
+              module._free(typePtr);
+            } catch {
+              // The module faulted; runNativeDecode's catch retires it.
+            }
+          }
+        }
+      },
+      (module, resultPtr) => module._heic_matte_result_free(resultPtr),
+      (module, resultPtr, len) => this.readMatteResult(module, resultPtr, len)
     );
   }
 
@@ -423,6 +495,61 @@ export class LibheifDecoder implements IHeicDecoder {
       }
     }
     return decoded;
+  }
+
+  // Reads one MatteResult header + monochrome payload into an owned
+  // `DecodedMatte`, or null when no matching auxiliary matte was present.
+  private readMatteResult(
+    module: HeicDecoderModule,
+    resultPtr: number,
+    dataByteLength: number
+  ): DecodedMatte | null {
+    const heap = module.HEAPU8;
+    const header = new DataView(heap.buffer, resultPtr, MATTE_HEADER_BYTES);
+    const width = header.getInt32(MATTE_WIDTH, true);
+    if (width === 0) {
+      const errorPtr = header.getUint32(MATTE_ERROR, true);
+      const errorLen = header.getUint32(MATTE_ERROR_LEN, true);
+      if (errorPtr === 0 || errorLen === 0) {
+        return null;
+      }
+      const detail = new TextDecoder().decode(heap.subarray(errorPtr, errorPtr + errorLen));
+      throw new HeicConverterError(
+        'decode_failed',
+        Messages.MatteDecodeFailedWithDetail(sanitizeDecoderDetail(detail), dataByteLength)
+      );
+    }
+    const height = header.getInt32(MATTE_HEIGHT, true);
+    const bitDepth = header.getInt32(MATTE_BIT_DEPTH, true);
+    if (height <= 0 || (bitDepth !== 8 && bitDepth !== 16)) {
+      throw new HeicConverterError(
+        'decode_failed',
+        Messages.MatteDecodeHeaderInvalid(width, height, bitDepth, dataByteLength)
+      );
+    }
+    const plane = header.getUint32(MATTE_PLANE, true);
+    const stride = header.getUint32(MATTE_STRIDE, true);
+    const bytesPerSample = bitDepth / 8;
+    const rowBytes = width * bytesPerSample;
+    const storage = new Uint8Array(rowBytes * height);
+    if (stride === rowBytes) {
+      storage.set(heap.subarray(plane, plane + rowBytes * height));
+    } else {
+      for (let y = 0; y < height; y++) {
+        storage.set(heap.subarray(plane + y * stride, plane + y * stride + rowBytes), y * rowBytes);
+      }
+    }
+    const data =
+      bitDepth === 16
+        ? new Uint16Array(storage.buffer, storage.byteOffset, width * height)
+        : storage;
+    const auxTypePtr = header.getUint32(MATTE_AUX_TYPE, true);
+    const auxTypeLen = header.getUint32(MATTE_AUX_TYPE_LEN, true);
+    const auxType =
+      auxTypePtr !== 0 && auxTypeLen > 0
+        ? new TextDecoder().decode(heap.subarray(auxTypePtr, auxTypePtr + auxTypeLen))
+        : '';
+    return { width, height, bitDepth, data, auxType };
   }
 
   // Reads one DecodeResult header + payload into an owned `DecodedImage`.

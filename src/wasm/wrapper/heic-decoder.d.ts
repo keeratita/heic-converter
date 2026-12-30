@@ -73,6 +73,25 @@ export interface HeicDecoderModule {
    */
   _heic_depth_result_free: (resultPtr: number) => void;
   /**
+   * Decodes a named auxiliary monochrome matte attached to the primary image
+   * (defaults to `urn:com:apple:photo:2018:aux:portraiteffectsmatte` when
+   * `auxTypeLen === 0`). Returns a heap pointer to the 36-byte-header
+   * MatteResult: width 0 + error 0 means no matching matte exists; width 0 +
+   * non-zero error is a decode/cap failure. Copy plane/auxType out, then
+   * release exactly once with `_heic_matte_result_free`.
+   */
+  _heic_decode_matte: (
+    heapPtr: number,
+    len: number,
+    auxTypePtr: number,
+    auxTypeLen: number
+  ) => number;
+  /**
+   * Releases a MatteResult from `_heic_decode_matte`. Null-safe; call exactly
+   * once per non-zero pointer, after the plane/auxType copies are taken.
+   */
+  _heic_matte_result_free: (resultPtr: number) => void;
+  /**
    * Progress slot called by the EM_JS trampoline in `main.cpp` with
    * percentages 0–100 during `_heic_decode`. Assign it and call
    * `_heic_decode` within ONE synchronous task (never across an await): the

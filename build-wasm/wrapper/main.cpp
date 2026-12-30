@@ -42,6 +42,11 @@ const uint64_t kMaxDepthPixels = 16ULL * 1024 * 1024;
 // Depth XMP is a small RDF block; refuse oversized metadata items before copying
 // (same fail-safe posture as kMaxExifParseBytes).
 const size_t kMaxDepthXmpBytes = 64 * 1024;
+// Apple portrait-effects matte URI used when callers omit an explicit auxType.
+const char kPortraitEffectsMatteType[] = "urn:com:apple:photo:2018:aux:portraiteffectsmatte";
+// Defensive caps on auxiliary image enumeration and caller-provided URI length.
+const int kMaxAuxImages = 64;
+const size_t kMaxAuxTypeBytes = 256;
 
 // Orientation reading is metadata-only work; refuse to parse absurdly large
 // Exif blocks (normal ones are a few KB).
@@ -380,7 +385,61 @@ static_assert(offsetof(DepthResult, d_min) == 48, "depth layout");
 static_assert(offsetof(DepthResult, z_far) == 72, "depth layout");
 static_assert(offsetof(DepthResult, img) == 80, "depth layout");
 
+// JS-visible header of the auxiliary matte decode result: 36 bytes, read
+// through a DataView in src/wasm/wrapper.ts. width === 0 with error === 0
+// means no matching auxiliary matte exists; width === 0 with error !== 0 is a
+// typed decode failure. Private ownership fields follow and are released only
+// by heic_matte_result_free.
+struct MatteResult {
+    int32_t width;        // 0 => absent (error == 0) or error detail (error != 0)
+    int32_t height;
+    int32_t bit_depth;    // storage bits per sample: 8 or 16
+    uint32_t plane;       // raw monochrome samples: `height` rows of `stride` bytes
+    uint32_t stride;
+    uint32_t aux_type;    // utf8 auxiliary URI bytes, or 0
+    uint32_t aux_type_len;
+    uint32_t error;       // utf8 detail bytes, or 0
+    uint32_t error_len;
+    // Private state — released by heic_matte_result_free, never read by JS:
+    heif_image* img;
+    heif_context* ctx;
+    std::vector<char>* aux_type_store;
+    std::vector<char>* error_store;
+};
+
+static_assert(offsetof(MatteResult, width) == 0, "matte layout");
+static_assert(offsetof(MatteResult, plane) == 12, "matte layout");
+static_assert(offsetof(MatteResult, aux_type) == 20, "matte layout");
+static_assert(offsetof(MatteResult, error_len) == 32, "matte layout");
+static_assert(offsetof(MatteResult, img) == 36, "matte layout");
+
 namespace {
+
+MatteResult* make_matte_empty() {
+    MatteResult* r = new MatteResult();
+    r->width = 0;
+    r->height = 0;
+    r->bit_depth = 0;
+    r->plane = 0;
+    r->stride = 0;
+    r->aux_type = 0;
+    r->aux_type_len = 0;
+    r->error = 0;
+    r->error_len = 0;
+    r->img = nullptr;
+    r->ctx = nullptr;
+    r->aux_type_store = nullptr;
+    r->error_store = nullptr;
+    return r;
+}
+
+MatteResult* make_matte_error(const std::string& message) {
+    MatteResult* r = make_matte_empty();
+    r->error_store = new std::vector<char>(message.begin(), message.end());
+    r->error = r->error_store->empty() ? 0 : (uint32_t)(uintptr_t)r->error_store->data();
+    r->error_len = (uint32_t)r->error_store->size();
+    return r;
+}
 
 DepthResult* make_depth_empty() {
     DepthResult* r = new DepthResult();
@@ -881,6 +940,153 @@ DepthResult* decode_depth_raw(const uint8_t* bytes, size_t len) {
     return r;
 }
 
+// Decodes a named auxiliary monochrome matte attached to the primary image
+// (defaults to Apple's portrait effects matte URI when requested_len == 0).
+// Reuses libheif's unmodified public auxiliary-image API and the same 16 MP
+// depth pixel cap. Missing matte is an empty success result (width 0, error 0).
+MatteResult* decode_matte_raw(const uint8_t* bytes, size_t len,
+                              const char* requested_type, size_t requested_len) {
+    if (bytes == nullptr || len == 0) {
+        return make_matte_error("Empty decode input");
+    }
+    if (requested_len > kMaxAuxTypeBytes) {
+        return make_matte_error("Auxiliary type URI exceeds maximum supported length");
+    }
+    if (requested_len > 0 && requested_type == nullptr) {
+        return make_matte_error("Auxiliary type URI pointer is null");
+    }
+    const std::string target_type = requested_len > 0
+                                        ? std::string(requested_type, requested_len)
+                                        : std::string(kPortraitEffectsMatteType);
+    std::string err;
+    heif_context* ctx = parse_context(bytes, len, &err);
+    if (ctx == nullptr) {
+        return make_matte_error(err);
+    }
+    heif_image_handle* primary = nullptr;
+    heif_error herr = heif_context_get_primary_image_handle(ctx, &primary);
+    if (herr.code != heif_error_Ok) {
+        heif_context_free(ctx);
+        return make_matte_error(heif_error_to_string(herr));
+    }
+    const int filter = LIBHEIF_AUX_IMAGE_FILTER_OMIT_ALPHA | LIBHEIF_AUX_IMAGE_FILTER_OMIT_DEPTH;
+    int n_aux = heif_image_handle_get_number_of_auxiliary_images(primary, filter);
+    if (n_aux <= 0) {
+        heif_image_handle_release(primary);
+        heif_context_free(ctx);
+        return make_matte_empty();
+    }
+    if (n_aux > kMaxAuxImages) {
+        n_aux = kMaxAuxImages;
+    }
+    std::vector<heif_item_id> aux_ids((size_t)n_aux);
+    const int got_aux =
+        heif_image_handle_get_list_of_auxiliary_image_IDs(primary, filter, aux_ids.data(), n_aux);
+    heif_image_handle* matte_handle = nullptr;
+    std::string matched_type;
+    for (int i = 0; i < got_aux; ++i) {
+        heif_image_handle* candidate = nullptr;
+        herr = heif_image_handle_get_auxiliary_image_handle(primary, aux_ids[(size_t)i], &candidate);
+        if (herr.code != heif_error_Ok || candidate == nullptr) {
+            continue;
+        }
+        const char* raw_type = nullptr;
+        herr = heif_image_handle_get_auxiliary_type(candidate, &raw_type);
+        bool matches = false;
+        if (herr.code == heif_error_Ok && raw_type != nullptr) {
+            const size_t raw_len = std::strlen(raw_type);
+            if (raw_len <= kMaxAuxTypeBytes && target_type.size() == raw_len &&
+                std::memcmp(raw_type, target_type.data(), raw_len) == 0) {
+                matches = true;
+                matched_type.assign(raw_type, raw_len);
+            }
+        }
+        if (raw_type != nullptr) {
+            heif_image_handle_release_auxiliary_type(candidate, &raw_type);
+        }
+        if (matches) {
+            matte_handle = candidate;
+            break;
+        }
+        heif_image_handle_release(candidate);
+    }
+    heif_image_handle_release(primary);
+    if (matte_handle == nullptr) {
+        heif_context_free(ctx);
+        return make_matte_empty();
+    }
+
+    const int signalled_width = heif_image_handle_get_width(matte_handle);
+    const int signalled_height = heif_image_handle_get_height(matte_handle);
+    if (depth_dimensions_exceed_limits(signalled_width, signalled_height)) {
+        heif_image_handle_release(matte_handle);
+        heif_context_free(ctx);
+        return make_matte_error("Matte image dimensions " + std::to_string(signalled_width) +
+                                "x" + std::to_string(signalled_height) +
+                                " exceed the supported limits (" +
+                                std::to_string(kMaxDecodeDimension) + "px per side, " +
+                                std::to_string(kMaxDepthPixels / (1024 * 1024)) + "MP total)");
+    }
+
+    heif_security_limits* limits = heif_context_get_security_limits(ctx);
+    heif_decoding_options* options = make_progress_options();
+    heif_image* img = nullptr;
+    {
+        ScopedSecurityLimit matte_pixel_limit(
+            limits, &heif_security_limits::max_image_size_pixels, kMaxDepthPixels);
+        herr = heif_decode_image(matte_handle, &img, heif_colorspace_monochrome,
+                                 heif_chroma_monochrome, options);
+    }
+    heif_decoding_options_free(options);
+    heif_image_handle_release(matte_handle);
+    if (herr.code != heif_error_Ok) {
+        if (img != nullptr) {
+            heif_image_release(img);
+        }
+        heif_context_free(ctx);
+        return make_matte_error(heif_error_to_string(herr));
+    }
+
+    const int width = heif_image_get_width(img, heif_channel_Y);
+    const int height = heif_image_get_height(img, heif_channel_Y);
+    if (width <= 0 || height <= 0 || depth_dimensions_exceed_limits(width, height)) {
+        heif_image_release(img);
+        heif_context_free(ctx);
+        return make_matte_error("Matte image dimensions " + std::to_string(width) + "x" +
+                                std::to_string(height) + " exceed the supported limits (" +
+                                std::to_string(kMaxDecodeDimension) + "px per side, " +
+                                std::to_string(kMaxDepthPixels / (1024 * 1024)) + "MP total)");
+    }
+    const int storage_bits = heif_image_get_bits_per_pixel(img, heif_channel_Y);
+    if (storage_bits != 8 && storage_bits != 16) {
+        heif_image_release(img);
+        heif_context_free(ctx);
+        return make_matte_error("Unsupported matte image bit depth " + std::to_string(storage_bits));
+    }
+    int stride = 0;
+    const uint8_t* p = heif_image_get_plane_readonly(img, heif_channel_Y, &stride);
+    const uint64_t row_bytes = (uint64_t)width * (uint64_t)(storage_bits / 8);
+    if (p == nullptr || stride < (int)row_bytes) {
+        heif_image_release(img);
+        heif_context_free(ctx);
+        return make_matte_error("Failed to access decoded matte pixel plane");
+    }
+    call_js_progress(100.0);
+
+    MatteResult* r = make_matte_empty();
+    r->width = width;
+    r->height = height;
+    r->bit_depth = storage_bits;
+    r->plane = (uint32_t)(uintptr_t)p;
+    r->stride = (uint32_t)stride;
+    r->img = img;
+    r->ctx = ctx;
+    r->aux_type_store = new std::vector<char>(matched_type.begin(), matched_type.end());
+    r->aux_type = r->aux_type_store->empty() ? 0 : (uint32_t)(uintptr_t)r->aux_type_store->data();
+    r->aux_type_len = (uint32_t)r->aux_type_store->size();
+    return r;
+}
+
 } // namespace
 
 extern "C" {
@@ -976,6 +1182,35 @@ void heic_depth_result_free(DepthResult* r) {
         heif_context_free(r->ctx);
     }
     delete r->xmp_store;
+    delete r->error_store;
+    delete r;
+}
+
+// Auxiliary matte decode entry point: same heap upload protocol as
+// heic_decode_depth. When aux_type_len == 0, searches for Apple's portrait
+// effects matte URI. The caller MUST call heic_matte_result_free exactly once.
+MatteResult* heic_decode_matte(uintptr_t heap_ptr, uint32_t len,
+                               uintptr_t aux_type_ptr, uint32_t aux_type_len) {
+    const uint8_t* ptr = reinterpret_cast<const uint8_t*>(heap_ptr);
+    if (heap_ptr == 0 || ptr == nullptr || len == 0) {
+        return make_matte_error("Empty decode input");
+    }
+    const char* type_ptr = reinterpret_cast<const char*>(aux_type_ptr);
+    return decode_matte_raw(ptr, static_cast<size_t>(len), type_ptr,
+                            static_cast<size_t>(aux_type_len));
+}
+
+void heic_matte_result_free(MatteResult* r) {
+    if (r == nullptr) {
+        return;
+    }
+    if (r->img) {
+        heif_image_release(r->img);
+    }
+    if (r->ctx) {
+        heif_context_free(r->ctx);
+    }
+    delete r->aux_type_store;
     delete r->error_store;
     delete r;
 }

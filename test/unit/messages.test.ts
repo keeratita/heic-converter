@@ -83,8 +83,21 @@ describe('Messages', () => {
       expect(Messages.PortraitInvalid(0.5, 1.4, 16)).toBe(
         'portrait.aperture must be a finite number between 1.4 and 16, got: 0.5'
       );
+      expect(Messages.PortraitFocusInvalid(1.5)).toBe(
+        'portrait.focus must be a finite number between 0 and 1, got: 1.5'
+      );
+      expect(Messages.PortraitBokehInvalid('hex')).toBe(
+        "portrait.bokeh must be 'pyramid' or 'disc', got: hex"
+      );
       expect(Messages.PortraitRequiresDepthDecoder).toContain('decodeDepth');
       expect(Messages.PortraitDepthInvalid(0, 1, 0, 2)).toContain('got 0x1');
+      expect(Messages.PortraitMatteInvalid(0, 1, 0, 2)).toContain('got 0x1');
+      expect(Messages.MatteDecodeFailedWithDetail('bad matte', 6)).toBe(
+        'HEIC matte decoding failed: bad matte (input: 6 bytes)'
+      );
+      expect(Messages.MatteDecodeHeaderInvalid(2, 0, 7, 6)).toContain('2x0, bit depth 7');
+      expect(Messages.MatteDecoderUnsupported).toContain('decodeMatte');
+      expect(Messages.MatteAuxTypeInvalid(256)).toContain('256 UTF-8 bytes');
       expect(Messages.PortraitChunkLoadFailed('boom')).toContain('dist/portrait-*.mjs');
       expect(Messages.NoDepthMap).toContain('depth map');
       expect(Messages.ConcurrencyInvalid(0, 64)).toContain('between 1 and 64, got: 0');

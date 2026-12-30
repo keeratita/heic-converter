@@ -73,6 +73,8 @@ const mockState = vi.hoisted(() => {
     depthNullPtr: false,
     depthDecode: vi.fn(),
     depthResultFree: vi.fn(),
+    matteDecode: vi.fn(() => 0),
+    matteResultFree: vi.fn(),
     defaultDepthDecode: null as unknown as (ptr: number, len: number) => number, // real mock assigned below
     module: {} as Record<string, unknown>,
     reset: (): void => undefined,
@@ -293,6 +295,8 @@ const mockState = vi.hoisted(() => {
   state.imageCount = vi.fn(defaultImageCount);
   state.heicDecodeAt = vi.fn(defaultHeicDecodeAt);
   state.defaultHeicDecodeAt = defaultHeicDecodeAt;
+  state.matteDecode = vi.fn(() => 0);
+  state.matteResultFree = vi.fn();
   state.depthDecode = vi.fn(defaultDepthDecode);
   state.defaultDepthDecode = defaultDepthDecode;
   state.module = {
@@ -303,6 +307,8 @@ const mockState = vi.hoisted(() => {
     _heic_image_count: state.imageCount,
     _heic_decode_at: state.heicDecodeAt,
     _heic_result_free: state.resultFree,
+    _heic_decode_matte: state.matteDecode,
+    _heic_matte_result_free: state.matteResultFree,
     _heic_depth_result_free: state.depthResultFree,
     HEAPU8: state.heap,
     __progressCb: null,
@@ -1839,5 +1845,167 @@ describe('LibheifDecoder (mocked glue) - depth decoding', () => {
     const onlyScale = await decoder2.decodeDepth(new Uint8Array([1]));
     expect(onlyScale?.scale).toEqual({ floatMinValue: 0.4 });
     expect(onlyScale?.simulatedAperture).toBeUndefined();
+  });
+});
+
+
+describe('LibheifDecoder (mocked glue) - matte decoding', () => {
+  const serializeMatte = (spec: {
+    width?: number;
+    height?: number;
+    bitDepth?: number;
+    stride?: number;
+    data?: Uint8Array | Uint16Array;
+    auxType?: string;
+    error?: string;
+  } | null): number => {
+    const s = mockState.state;
+    const base = s.cursor;
+    s.cursor += 36;
+    const view = new DataView(s.heap.buffer, base, 36);
+    if (spec === null) {
+      return base;
+    }
+    if (spec.error !== undefined) {
+      const bytes = new TextEncoder().encode(spec.error);
+      const ptr = s.cursor;
+      s.heap.set(bytes, ptr);
+      s.cursor += bytes.length;
+      view.setUint32(28, ptr, true);
+      view.setUint32(32, bytes.length, true);
+      return base;
+    }
+    const width = spec.width ?? 2;
+    const height = spec.height ?? 2;
+    const bitDepth = spec.bitDepth ?? 8;
+    const rowBytes = width * (bitDepth / 8);
+    const stride = spec.stride ?? rowBytes;
+    const planePtr = s.cursor;
+    if (spec.data) {
+      const raw = new Uint8Array(spec.data.buffer, spec.data.byteOffset, spec.data.byteLength);
+      for (let y = 0; y < height; y++) {
+        s.heap.set(raw.subarray(y * rowBytes, (y + 1) * rowBytes), planePtr + y * stride);
+      }
+    }
+    s.cursor += stride * height;
+    let auxPtr = 0;
+    let auxLen = 0;
+    if (spec.auxType) {
+      const bytes = new TextEncoder().encode(spec.auxType);
+      auxPtr = s.cursor;
+      s.heap.set(bytes, auxPtr);
+      s.cursor += bytes.length;
+      auxLen = bytes.length;
+    }
+    view.setInt32(0, width, true);
+    view.setInt32(4, height, true);
+    view.setInt32(8, bitDepth, true);
+    view.setUint32(12, planePtr, true);
+    view.setUint32(16, stride, true);
+    view.setUint32(20, auxPtr, true);
+    view.setUint32(24, auxLen, true);
+    return base;
+  };
+
+  beforeEach(() => {
+    mockState.factory.mockReset();
+    mockState.factory.mockResolvedValue(mockState.state.module);
+    mockState.state.reset();
+    let allocCount = 0;
+    mockState.state.malloc.mockReset();
+    mockState.state.malloc.mockImplementation(() => {
+      allocCount += 1;
+      return allocCount === 1 ? INPUT_SLOT : INPUT_SLOT + 128;
+    });
+    mockState.state.free.mockReset();
+    mockState.state.matteDecode.mockReset();
+    mockState.state.matteResultFree.mockReset();
+  });
+
+  it('copies 8-bit stride-padded and 16-bit tight mattes and frees auxType buffer', async () => {
+    const decoder = new LibheifDecoder();
+    await decoder.initialize();
+    mockState.state.matteDecode.mockImplementationOnce(() =>
+      serializeMatte({
+        width: 3,
+        height: 2,
+        bitDepth: 8,
+        stride: 4,
+        data: new Uint8Array([10, 20, 30, 40, 50, 60]),
+        auxType: 'urn:com:apple:photo:2018:aux:portraiteffectsmatte',
+      })
+    );
+    const m8 = await decoder.decodeMatte(
+      new Uint8Array([1, 2, 3]),
+      'urn:com:apple:photo:2018:aux:portraiteffectsmatte'
+    );
+    expect(m8).toEqual({
+      width: 3,
+      height: 2,
+      bitDepth: 8,
+      data: new Uint8Array([10, 20, 30, 40, 50, 60]),
+      auxType: 'urn:com:apple:photo:2018:aux:portraiteffectsmatte',
+    });
+    expect(mockState.state.free).toHaveBeenCalledWith(INPUT_SLOT + 128);
+    expect(mockState.state.matteResultFree).toHaveBeenCalledTimes(1);
+
+    mockState.state.matteDecode.mockImplementationOnce(() =>
+      serializeMatte({
+        width: 2,
+        height: 1,
+        bitDepth: 16,
+        data: new Uint16Array([1000, 60000]),
+      })
+    );
+    const m16 = await decoder.decodeMatte(new Uint8Array([1, 2, 3]));
+    expect(m16).toEqual({
+      width: 2,
+      height: 1,
+      bitDepth: 16,
+      data: new Uint16Array([1000, 60000]),
+      auxType: '',
+    });
+  });
+
+  it('returns null when absent and rejects errors, invalid headers, and auxType alloc failures', async () => {
+    const decoder = new LibheifDecoder();
+    await decoder.initialize();
+    mockState.state.matteDecode.mockImplementationOnce(() => serializeMatte(null));
+    expect(await decoder.decodeMatte(new Uint8Array([1, 2, 3]))).toBeNull();
+
+    mockState.state.matteDecode.mockImplementationOnce(() => serializeMatte({ error: 'bad\x07matte' }));
+    await expect(decoder.decodeMatte(new Uint8Array([1, 2, 3]))).rejects.toMatchObject({
+      code: 'decode_failed',
+      message: expect.stringContaining('bad matte'),
+    });
+
+    mockState.state.matteDecode.mockImplementationOnce(() =>
+      serializeMatte({ width: 2, height: 0, bitDepth: 7 })
+    );
+    await expect(decoder.decodeMatte(new Uint8Array([1, 2, 3]))).rejects.toMatchObject({
+      code: 'decode_failed',
+      message: expect.stringContaining('2x0, bit depth 7'),
+    });
+
+    mockState.state.malloc
+      .mockReset()
+      .mockImplementationOnce(() => INPUT_SLOT)
+      .mockImplementationOnce(() => 0);
+    await expect(
+      decoder.decodeMatte(new Uint8Array([1, 2, 3]), 'urn:com:apple:photo:2018:aux:portraiteffectsmatte')
+    ).rejects.toMatchObject({ code: 'decode_failed' });
+
+    // Free fault on auxType buffer is swallowed cleanly.
+    mockState.state.malloc
+      .mockReset()
+      .mockImplementationOnce(() => INPUT_SLOT)
+      .mockImplementationOnce(() => INPUT_SLOT + 128);
+    mockState.state.free.mockImplementationOnce(() => {
+      throw new Error('free fault');
+    });
+    mockState.state.matteDecode.mockImplementationOnce(() => serializeMatte(null));
+    expect(
+      await decoder.decodeMatte(new Uint8Array([1, 2, 3]), 'urn:com:apple:photo:2018:aux:portraiteffectsmatte')
+    ).toBeNull();
   });
 });

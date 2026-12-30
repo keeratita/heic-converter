@@ -224,7 +224,7 @@ em++ ${WRAPPER_SRC} \\
     -s MODULARIZE=1 \\
     -s ENVIRONMENT=\"web,worker,node\" \\
     -s EXPORT_NAME=\"createHeicDecoderModule\" \\
-    -s EXPORTED_FUNCTIONS=_malloc,_free,_heic_decode,_heic_decode_depth,_heic_image_count,_heic_decode_at,_heic_result_free,_heic_depth_result_free \\
+    -s EXPORTED_FUNCTIONS=_malloc,_free,_heic_decode,_heic_decode_depth,_heic_decode_matte,_heic_image_count,_heic_decode_at,_heic_result_free,_heic_depth_result_free,_heic_matte_result_free \\
     -s EXPORTED_RUNTIME_METHODS=HEAPU8 \\
     -s MALLOC=emmalloc \\
     -s FILESYSTEM=0 \\

@@ -7,12 +7,16 @@ import {
   throwIfAborted,
   validateDecodeOptions,
   validateDepthCapableDecoder,
+  validateMatteCapableDecoder,
+  validateMatteOptions,
 } from './validate';
 import type {
   DecodeAllOptions,
+  DecodeMatteOptions,
   DecodeOptions,
   DecodedDepth,
   DecodedImage,
+  DecodedMatte,
   HeicInput,
   IHeicDecoder,
 } from './types';
@@ -157,6 +161,55 @@ export async function decodeHeicDepth(
     throwIfAborted(signal);
     progress?.complete();
     return depth;
+  } finally {
+    if (!injected) {
+      try {
+        decoder.free();
+      } catch {
+        // Best-effort cleanup; there is nothing actionable if free() fails.
+      }
+    }
+  }
+}
+
+/**
+ * Decodes a named auxiliary monochrome matte attached to the primary image
+ * (defaults to Apple's portrait effects matte
+ * `urn:com:apple:photo:2018:aux:portraiteffectsmatte`), or returns `null` when
+ * the container carries no matching matte.
+ *
+ * Mirrors {@link decodeHeicDepth}'s validation/abort/progress/decoder-lifecycle
+ * contract.
+ */
+export async function decodeHeicMatte(
+  input: HeicInput,
+  options?: DecodeMatteOptions
+): Promise<DecodedMatte | null> {
+  validateMatteOptions(options);
+  validateMatteCapableDecoder(options?.decoder, Messages.MatteDecoderUnsupported);
+  const signal = options?.signal;
+  throwIfAborted(signal);
+
+  const buffer = await resolveInputBytes(input);
+  throwIfAborted(signal);
+
+  const injected = options?.decoder;
+  const decoder: IHeicDecoder = injected ?? new LibheifDecoder();
+  const progress = progressGateFor(options?.onProgress);
+  const decodeMatte = decoder.decodeMatte!;
+
+  try {
+    await initializeDecoder(decoder);
+    throwIfAborted(signal);
+    const matte = await decodeMatte.call(
+      decoder,
+      buffer,
+      options?.auxType,
+      progress ? progress.report : undefined
+    );
+    throwIfAborted(signal);
+    progress?.complete();
+    return matte;
   } finally {
     if (!injected) {
       try {

@@ -17,6 +17,8 @@ For installation, bundler/CDN setup, CSP headers, and task-oriented walkthroughs
   - [`heicFromLivp`](#heicfromlivpinput)
   - [`decodeHeic`](#decodeheicinput-options)
   - [`decodeHeicDepth`](#decodeheicdepthinput-options)
+  - [`decodeHeicMatte`](#decodeheicmatteinput-options)
+  - [`createPortraitPreview`](#createportraitpreviewimage-depth-options)
   - [`decodeHeicAll`](#decodeheicallinput-options)
 - [Shared options](#shared-options)
 - [Types](#types)
@@ -44,6 +46,8 @@ import {
   heicFromLivp,
   decodeHeic,
   decodeHeicDepth,
+  decodeHeicMatte,
+  createPortraitPreview,
   decodeHeicAll,
   LibheifDecoder,
   HeicConverterError,
@@ -58,6 +62,8 @@ import {
   type DecodedImage,
   type DecodeOptions,
   type DecodeAllOptions,
+  type DecodeMatteOptions,
+  type DecodedMatte,
   type DepthRepresentation,
   type DepthScale,
   type ExifEditOptions,
@@ -72,7 +78,10 @@ import {
   type LibheifDecoderOptions,
   type LivePhotoParts,
   type OutputShape,
+  type PortraitBokeh,
   type PortraitOptions,
+  type PortraitPreviewOptions,
+  type PortraitPreviewSession,
   type ResizeOptions,
   type WorkerBatchOptions,
   type WorkerConvertOptions,
@@ -94,6 +103,8 @@ import {
 | Function | [`heicFromLivp`](#heicfromlivpinput) | Unpack a `.livp` into still + video + ContentIdentifier, in memory |
 | Function | [`decodeHeic`](#decodeheicinput-options) | Decode to raw RGBA pixels — no encode stage |
 | Function | [`decodeHeicDepth`](#decodeheicdepthinput-options) | Decode the primary image's depth auxiliary map — raw samples + scale metadata |
+| Function | [`decodeHeicMatte`](#decodeheicmatteinput-options) | Decode Apple's portrait effects or semantic segmentation auxiliary matte |
+| Function | [`createPortraitPreview`](#createportraitpreviewimage-depth-options) | Create a reusable interactive WebGL bokeh preview session (2D pyramid fallback) |
 | Function | [`decodeHeicAll`](#decodeheicallinput-options) | Decode every top-level image of a container — multi-image raw decode |
 | Class | [`LibheifDecoder`](#libheifdecoder) | Default WASM decoder (`libheif` + `libde265`) |
 | Class | [`HeicConverterError`](#heicconvertererror) | The error type every failure is reported as |
@@ -113,7 +124,9 @@ import {
 | Type | [`ConvertItemResult`](#convertitemresult) | Per-item outcome of a `continueOnError` batch |
 | Type | [`DecodedImage`](#decodedimage) / [`IHeicDecoder`](#iheicdecoder) | Raw decode result and the decoder contract |
 | Type | [`DecodedDepth`](#decodeddepth--depthscale--depthrepresentation) / [`DepthScale`](#decodeddepth--depthscale--depthrepresentation) / [`DepthRepresentation`](#decodeddepth--depthscale--depthrepresentation) | Depth auxiliary map shape and metadata |
-| Type | [`PortraitOptions`](#portraitoptions) | Aperture option for [`ConvertOptions.portrait`](#portrait-blur-portrait) |
+| Type | [`PortraitOptions`](#portraitoptions) / [`PortraitBokeh`](#portraitoptions) | Aperture, focus, unblurred source, and bokeh options for [`ConvertOptions.portrait`](#portrait-blur-portrait) |
+| Type | [`PortraitPreviewOptions`](#createportraitpreviewimage-depth-options) / [`PortraitPreviewSession`](#createportraitpreviewimage-depth-options) | Options and handle returned by [`createPortraitPreview`](#createportraitpreviewimage-depth-options) |
+| Type | [`DecodedMatte`](#decodeheicmatteinput-options) / [`DecodeMatteOptions`](#decodeheicmatteinput-options) | Auxiliary matte shape and options for [`decodeHeicMatte`](#decodeheicmatteinput-options) |
 | Type | [`DecodeOptions`](#decodeoptions) | Option bag for [`decodeHeic`](#decodeheicinput-options) and [`decodeHeicDepth`](#decodeheicdepthinput-options) |
 | Type | [`DecodeAllOptions`](#decodealloptions) | Option bag for [`decodeHeicAll`](#decodeheicallinput-options) |
 | Type | [`LibheifDecoderOptions`](#libheifdecoderoptions) | `LibheifDecoder` constructor options |
@@ -431,6 +444,14 @@ import { decodeHeicAll } from '@keeratita/heic-converter';
 
 const images = await decodeHeicAll(file); // primary first, then container order
 ```
+
+### `decodeHeicMatte(input, options?)`
+
+Decodes a named auxiliary monochrome matte attached to the primary image (defaults to Apple's portrait effects matte `urn:com:apple:photo:2018:aux:portraiteffectsmatte`; also supports semantic mattes such as hair, skin, teeth, glasses, and sky) using `libheif`'s unmodified public auxiliary-image API. Returns `DecodedMatte` (`{ width, height, bitDepth, data, auxType }`) or `null` when no matching matte exists. `DecodeMatteOptions` extends `DecodeOptions` with `auxType?: string` (non-empty, ≤ 256 UTF-8 bytes).
+
+### `createPortraitPreview(image, depth, options?)`
+
+Creates a reusable `PortraitPreviewSession` (`{ width, height, renderer: 'webgl' | 'pyramid', hasMatte, render({ aperture, focus? }), dispose() }`) accepting `PortraitPreviewOptions` (`{ matte?: DecodedMatte, canvas?: HTMLCanvasElement | OffscreenCanvas }`). Uploads RGBA, depth (with exact 16-bit `LUMINANCE_ALPHA` packing — no float-texture extension required), and optional matte textures once so interactive slider updates render instantly via a strict-CSP WebGL Vogel-disc bokeh shader, falling back cleanly to the pure-JS pyramid renderer on a 2D canvas when WebGL is unavailable.
 
 ### `decodeHeicDepth(input, options?)`
 
@@ -831,7 +852,15 @@ The option bag accepted by [`ConvertOptions.portrait`](#portrait-blur-portrait):
 interface PortraitOptions {
   /** Simulated f-number in [1.4, 16]; smaller = more added blur, 16 = stored raster. */
   aperture: number;
+  /** Optional normalized nearness focus plane in [0, 1] (0 = far, 1 = near). */
+  focus?: number;
+  /** Optional unblurred original image (e.g. IMG_XXXX.HEIC) for bidirectional blur. */
+  source?: HeicInput;
+  /** 'pyramid' (default pure JS) or 'disc' (WebGL Vogel-disc bokeh with fallback). */
+  bokeh?: PortraitBokeh;
 }
+
+type PortraitBokeh = 'pyramid' | 'disc';
 ```
 
 `aperture` must be a finite number in `[1.4, 16]` inclusive; anything else rejects up front with `invalid_input`. The option adds depth-driven blur to the stored primary (which already carries the phone's baked Portrait blur) — see [Portrait blur](#portrait-blur-portrait) for the honest limits.

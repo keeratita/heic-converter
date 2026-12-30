@@ -396,6 +396,11 @@ describe('committed fixtures', () => {
       // — conversion renders the base layer (no gain-map tone mapping).
       hasGainMap: true,
       hasDepth: false,
+      matteTypes: [
+        'urn:com:apple:photo:2020:aux:semanticskymatte',
+        'urn:com:apple:photo:2019:aux:semanticskinmatte',
+        'urn:com:apple:photo:2018:aux:portraiteffectsmatte',
+      ],
       brand: 'heic',
     });
     // The container carries irot at rotation 0 (Apple writes it after

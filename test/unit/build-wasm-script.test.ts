@@ -39,7 +39,7 @@ describe('build-wasm.sh failure semantics', () => {
     // its release must stay in EXPORTED_FUNCTIONS or the generated glue drops
     // them and wrapper.ts initialize() fails closed.
     expect(script).toContain(
-      '-s EXPORTED_FUNCTIONS=_malloc,_free,_heic_decode,_heic_decode_depth,_heic_image_count,_heic_decode_at,_heic_result_free,_heic_depth_result_free'
+      '-s EXPORTED_FUNCTIONS=_malloc,_free,_heic_decode,_heic_decode_depth,_heic_decode_matte,_heic_image_count,_heic_decode_at,_heic_result_free,_heic_depth_result_free,_heic_matte_result_free'
     );
   });
 

@@ -36,9 +36,12 @@ const isCI = !!process.env.CI;
 // 24_500 (maxBytes), 23_500 (native-chunk fallback). Those modules moved into
 // lazy chunks without changing their public contracts.
 const EAGER_BUDGET_BYTES = 3_350;
-// Measured pre-refactor eager gzip: ESM 11,470 B, CJS 11,505 B. One tenth is
-// ~1,147 B; 1,150 leaves three bytes for varied zlib builds.
-const EAGER_GZ_BUDGET_BYTES = 1_150;
+// Measured pre-refactor eager gzip: ESM 11,470 B, CJS 11,505 B. After adding
+// the lazy `decodeHeicMatte`, `LibheifDecoder.decodeMatte`, and
+// `createPortraitPreview` facade wrappers (measured 2026-12-30: ESM 1,169 B,
+// CJS 1,140 B), 1,200 leaves ~31 B headroom while staying ~9.6× smaller than
+// the pre-refactor eager baseline.
+const EAGER_GZ_BUDGET_BYTES = 1_200;
 // A hoisted implementation leaves a re-export stub on the dynamic edge, so the
 // `import()` check alone passes.
 const DEFERRED_CHUNK_MIN_BYTES = 1_000;
@@ -63,9 +66,12 @@ const DEFERRED_MODULES: Array<{ prefix: string; min: number }> = [
   // The budget search is tiny (~270 B raw) — a floor above the sub-200 B
   // hoist-stub size, below the real chunk, with room for the ±30 B build jitter.
   { prefix: 'encode-budget', min: 220 },
-  // The Portrait depth-blur renderer (~4.2 KB raw) is fetched only when
+  // The Portrait depth-blur renderer (~4.6 KB raw) is fetched only when
   // `portrait` is requested.
   { prefix: 'portrait', min: DEFERRED_CHUNK_MIN_BYTES },
+  // The optional WebGL Vogel-disc bokeh renderer and interactive preview
+  // session (~10 KB raw) stay out of both the eager and first-decode graphs.
+  { prefix: 'portrait-webgl', min: DEFERRED_CHUNK_MIN_BYTES },
 ];
 
 // Deliberately loose (~15-20%): catches a dropped build flag, not version drift
@@ -109,31 +115,26 @@ const GLUE_MAX_GZ = 6_000;
 const WASM_MAX_GZ = 300_000;
 // First-decode payload (eager facade + static closure of convert-* + glue +
 // WASM, gzipped). The pre-Portrait baseline was 246,768 gz measured on node
-// 26.12.1; Portrait depth support plus review hardening grew it by an accepted
-// 7,830 gz to 254,598 (measured on node 26.12.1): +3,464 gz WASM (the 80-byte
-// DepthResult ABI, libheif depth-channel handling, and security hardening in
-// the single binary), +35 gz glue (two new exports), and +4,331 gz in the
-// shared lazy JS closure (wrapper depth decode + XMP parser,
-// validation/strategy/convert orchestration). The default
-// `decodeHeicDepth`/`portrait` APIs themselves stay dynamic; `portrait-*` is
-// asserted absent from the first-decode file set below. The 3,000 gz allowance
-// above the local measurement covers node/zlib-version drift for the ~635 KB
-// WASM (CI runs .nvmrc 26.8.1; the same WASM measured ~2.1 KB larger there).
+// 26.12.1; Portrait depth + auxiliary matte extraction grew it by an accepted
+// 12,786 gz to 259,554 (measured on node 26.15.1): 7,830 gz from the initial
+// DepthResult release plus 4,956 gz from the auxiliary matte ABI (+4,064 gz
+// WASM, +24 gz glue, and +868 gz in the lazy JS closure for matte/focus/source/
+// bokeh validation and orchestration). Both `portrait-*` and `portrait-webgl-*`
+// are asserted absent from the first-decode file set below. The 3,000 gz
+// allowance above the local measurement covers node/zlib-version drift.
 const PRE_PORTRAIT_FIRST_DECODE_GZ = 246_768;
-const ACCEPTED_PORTRAIT_FIRST_DECODE_GROWTH_GZ = 7_830;
+const ACCEPTED_PORTRAIT_FIRST_DECODE_GROWTH_GZ = 12_786;
 const NODE_ZLIB_DRIFT_ALLOWANCE_GZ = 3_000;
 const FIRST_DECODE_MAX_GZ =
   PRE_PORTRAIT_FIRST_DECODE_GZ +
   ACCEPTED_PORTRAIT_FIRST_DECODE_GROWTH_GZ +
-  NODE_ZLIB_DRIFT_ALLOWANCE_GZ; // 257,598
-// IIFE/CDN artifact ceilings. Measured 2026-12-21 after Portrait depth support
-// (`decodeHeicDepth`, depth-summary walker, lazy `portrait-*` renderer inlined):
-// 87,601 raw / 28,847 gz — every lazy module INLINED (esbuild IIFE cannot emit
-// chunk files). The headroom (~5% raw / ~7% gz) catches a module addition or a
-// lost minification; the artifact is a single-file CDN drop, so its ceilings are
-// deliberately looser than the per-chunk ones.
-const IIFE_MAX_BYTES = 92_000;
-const IIFE_MAX_GZ = 31_000;
+  NODE_ZLIB_DRIFT_ALLOWANCE_GZ; // 262,554
+// IIFE/CDN artifact ceilings. Measured 2026-12-30 after Portrait matte, focus,
+// unblurred source, and WebGL Vogel-disc preview support: 102,635 raw /
+// 33,300 gz — every lazy module INLINED. Headroom (~5% raw / ~8% gz) catches
+// accidental bloat or lost minification.
+const IIFE_MAX_BYTES = 108_000;
+const IIFE_MAX_GZ = 36_000;
 
 function chunkFile(prefix: string, ext = '.mjs'): string {
   // tsup chunk names are `<prefix>-<8-char hash><ext>`; pin the hash shape so
@@ -467,6 +468,10 @@ describe.skipIf(!isBuilt && !isCI)('bundle boundaries (requires npm run build)',
     expect(
       firstDecodeFiles.has(chunkFile('portrait')),
       'the Portrait renderer must stay out of the default first-decode closure'
+    ).toBe(false);
+    expect(
+      firstDecodeFiles.has(chunkFile('portrait-webgl')),
+      'the WebGL Portrait bokeh renderer must stay out of the default first-decode closure'
     ).toBe(false);
     const firstDecode =
       [...firstDecodeFiles].reduce((n, f) => n + gzOf(f), 0) + gzOf(glue) + gzOf('heic-decoder.wasm');

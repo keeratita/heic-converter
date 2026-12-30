@@ -25,6 +25,9 @@ export const MAX_BATCH_CONCURRENCY = 64;
 export const PORTRAIT_MIN_APERTURE = 1.4;
 export const PORTRAIT_MAX_APERTURE = 16;
 
+/** Maximum UTF-8 byte length accepted for `decodeHeicMatte({ auxType })`. */
+export const MAX_MATTE_AUX_TYPE_BYTES = 256;
+
 /** Validates every per-conversion option shared by all four entry points. */
 export function validateConvertOptions(options?: {
   to?: ImageFormat;
@@ -97,6 +100,27 @@ export function validateBatchOptions(options?: {
  */
 export function validateDecodeOptions(options?: { signal?: AbortSignal }): void {
   validateSignal(options?.signal);
+}
+
+/** Validates options for `decodeHeicMatte` (signal + optional auxType URI). */
+export function validateMatteOptions(options?: {
+  signal?: AbortSignal;
+  auxType?: string;
+}): void {
+  validateSignal(options?.signal);
+  const auxType = options?.auxType;
+  if (auxType !== undefined) {
+    if (
+      typeof auxType !== 'string' ||
+      auxType.length === 0 ||
+      new TextEncoder().encode(auxType).byteLength > MAX_MATTE_AUX_TYPE_BYTES
+    ) {
+      throw new HeicConverterError(
+        'invalid_input',
+        Messages.MatteAuxTypeInvalid(MAX_MATTE_AUX_TYPE_BYTES)
+      );
+    }
+  }
 }
 
 /** @throws `invalid_concurrency` for a `concurrency` outside 1..MAX_BATCH_CONCURRENCY. */
@@ -197,8 +221,21 @@ export function validateDepthCapableDecoder(
   }
 }
 
+/**
+ * Shared matte-capability check mirroring {@link validateDepthCapableDecoder}.
+ */
+export function validateMatteCapableDecoder(
+  decoder: IHeicDecoder | null | undefined,
+  message: string
+): void {
+  if (decoder != null && typeof decoder.decodeMatte !== 'function') {
+    throw new HeicConverterError('invalid_input', message);
+  }
+}
+
 // Validates the whole `portrait` object up front (before input I/O): a plain
-// object with a finite numeric aperture inside the simulated f-stop range.
+// object with a finite numeric aperture inside the simulated f-stop range,
+// optional finite focus in [0, 1], and optional bokeh in 'pyramid' | 'disc'.
 function validatePortrait(value: unknown, decoder: IHeicDecoder | null | undefined): void {
   if (value === undefined) return;
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
@@ -207,7 +244,8 @@ function validatePortrait(value: unknown, decoder: IHeicDecoder | null | undefin
       Messages.PortraitInvalid(value, PORTRAIT_MIN_APERTURE, PORTRAIT_MAX_APERTURE)
     );
   }
-  const aperture = (value as { aperture?: unknown }).aperture;
+  const raw = value as { aperture?: unknown; focus?: unknown; bokeh?: unknown };
+  const aperture = raw.aperture;
   if (
     typeof aperture !== 'number' ||
     !Number.isFinite(aperture) ||
@@ -218,6 +256,15 @@ function validatePortrait(value: unknown, decoder: IHeicDecoder | null | undefin
       'invalid_input',
       Messages.PortraitInvalid(aperture, PORTRAIT_MIN_APERTURE, PORTRAIT_MAX_APERTURE)
     );
+  }
+  if (
+    raw.focus !== undefined &&
+    (typeof raw.focus !== 'number' || !Number.isFinite(raw.focus) || raw.focus < 0 || raw.focus > 1)
+  ) {
+    throw new HeicConverterError('invalid_input', Messages.PortraitFocusInvalid(raw.focus));
+  }
+  if (raw.bokeh !== undefined && raw.bokeh !== 'pyramid' && raw.bokeh !== 'disc') {
+    throw new HeicConverterError('invalid_input', Messages.PortraitBokehInvalid(raw.bokeh));
   }
   // An injected decoder must implement depth decoding; the bundled
   // LibheifDecoder does, the native strategy is pinned away for portrait.

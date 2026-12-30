@@ -114,6 +114,12 @@ export interface HeicInfo {
    */
   depth?: HeicDepthSummary;
   /**
+   * Apple auxiliary matte URIs linked to the primary image via `auxl` (e.g.
+   * `urn:com:apple:photo:2018:aux:portraiteffectsmatte` or semantic mattes),
+   * omitted when none are present. Pixels are accessible via `decodeHeicMatte()`.
+   */
+  matteTypes?: string[];
+  /**
    * Shooting-metadata summary read from the Exif item during the same
    * whole-buffer signature scan that produces {@link HeicInfo.orientation} —
    * O(n) over the input like the transform scan, not a header-only parse.

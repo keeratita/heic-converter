@@ -205,10 +205,44 @@
             position: relative;
         }
 
-        .preview img {
+        .preview img,
+        .preview canvas {
             max-width: 100%;
             height: auto;
             display: none;
+        }
+
+        .portrait-extras {
+            margin-top: 10px;
+            display: grid;
+            gap: 8px;
+        }
+
+        .portrait-focus-row {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+        }
+
+        .portrait-focus-row input[type="checkbox"] {
+            width: auto;
+        }
+
+        .portrait-focus-row label {
+            margin: 0;
+        }
+
+        .portrait-source-row {
+            display: flex;
+            gap: 8px;
+            align-items: center;
+        }
+
+        .portrait-source-row button {
+            width: auto;
+            white-space: nowrap;
+            padding: 8px 12px;
+            font-size: 0.85rem;
         }
 
         .preview span {
@@ -375,12 +409,42 @@
                 </div>
             </div>
             <p id="portraitHelp" class="foot portrait-note">
-                Lower f-numbers add more blur; f/16 leaves the stored image unchanged. Blur already baked into the photo
-                cannot be reduced.
+                Lower f-numbers add more blur; f/16 leaves the stored image unchanged. Supply an unblurred original
+                below for true bidirectional blur adjustment.
             </p>
             <p id="portraitNote" class="foot portrait-note" aria-live="polite">
                 Drop an iPhone Portrait HEIC with a depth map to add depth-driven background blur.
             </p>
+            <div class="portrait-extras">
+                <div class="row">
+                    <div>
+                        <label for="portraitBokeh">Bokeh style</label>
+                        <select id="portraitBokeh" disabled>
+                            <option value="pyramid" selected>Pyramid (CPU, fast)</option>
+                            <option value="disc">Disc bokeh (WebGL)</option>
+                        </select>
+                    </div>
+                    <div>
+                        <div class="portrait-focus-row">
+                            <label for="portraitFocus">Focus plane: <span id="portraitFocusVal">Auto</span></label>
+                            <label><input id="portraitFocusAuto" type="checkbox" checked disabled> Auto</label>
+                        </div>
+                        <input id="portraitFocus" type="range" min="0" max="1" step="0.01" value="0.9" disabled
+                            aria-valuetext="Auto">
+                    </div>
+                </div>
+                <div>
+                    <label for="portraitSource">Unblurred original (optional, e.g. IMG_XXXX.HEIC)</label>
+                    <div class="portrait-source-row">
+                        <input id="portraitSource" type="file" accept=".heic,.heif,image/heic,image/heif" disabled>
+                        <button id="portraitSourceClear" type="button" disabled>Clear</button>
+                    </div>
+                    <p id="portraitSourceNote" class="foot portrait-note"></p>
+                </div>
+                <div>
+                    <button id="portraitLiveBtn" type="button" disabled>Start live preview (WebGL)</button>
+                </div>
+            </div>
 
             <div class="row single-col">
                 <button id="convert" disabled>Convert image</button>
@@ -403,6 +467,7 @@
             <div class="preview" id="preview">
                 <span id="previewHint">Your converted image preview appears here.</span>
                 <img id="previewImg" alt="Converted image preview">
+                <canvas id="portraitLiveCanvas" aria-label="Live portrait bokeh preview"></canvas>
             </div>
             <div class="meta" id="outputMeta" hidden>
                 <div><strong>Format:</strong> <span id="outFormat">-</span></div>

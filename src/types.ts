@@ -111,6 +111,25 @@ export interface DecodedDepth {
 }
 
 /**
+ * Decoded monochrome auxiliary matte returned by `decodeHeicMatte()` (such as
+ * Apple's portrait effects matte `urn:com:apple:photo:2018:aux:portraiteffectsmatte`
+ * or semantic segmentation mattes for hair, skin, teeth, glasses, and sky).
+ *
+ * Apple mattes use `1.0` (white) for the foreground/selected region and `0.0`
+ * (black) for the background.
+ */
+export interface DecodedMatte {
+  width: number;
+  height: number;
+  /** Storage bits per sample: 8 (`Uint8Array`) or 16 (`Uint16Array`). */
+  bitDepth: 8 | 16;
+  /** Raw stored samples, row-major, stride padding stripped. */
+  data: Uint8Array | Uint16Array;
+  /** Auxiliary type URI matched in the container's `auxC` property. */
+  auxType: string;
+}
+
+/**
  * Decoder contract used by {@link ConvertOptions.decoder} /
  * {@link ConvertManyOptions.decoder} and implemented by `LibheifDecoder`.
  *
@@ -151,6 +170,17 @@ export interface IHeicDecoder {
     data: Uint8Array,
     onProgress?: (percent: number) => void
   ): Promise<DecodedDepth | null>;
+
+  /**
+   * Optional auxiliary matte decode (e.g. Apple's portrait effects matte or
+   * semantic segmentation mattes). Returns `null` when the container carries
+   * no matching matte. Implemented by `LibheifDecoder`.
+   */
+  decodeMatte?(
+    data: Uint8Array,
+    auxType?: string,
+    onProgress?: (percent: number) => void
+  ): Promise<DecodedMatte | null>;
 
   /** Cleans up allocated resources. Idempotent: safe to call multiple times. */
   free(): void;
@@ -287,19 +317,42 @@ export interface ExifEditOptions {
   strip?: Array<'gps' | 'serial'>;
 }
 
+/** Blur kernel style for Portrait depth rendering. */
+export type PortraitBokeh = 'pyramid' | 'disc';
+
 /**
  * Portrait-effect options for {@link ConvertOptions.portrait}.
  *
  * `aperture` is a simulated f-number in `[1.4, 16]`. Smaller values add more
  * depth-driven background blur; `16` returns the stored raster unchanged. The
  * stored primary of an iPhone Portrait HEIC already contains the default
- * portrait blur, so this option only **adds** blur relative to that image — it
- * cannot undo baked blur or truly refocus, and does not reproduce Apple's
- * proprietary renderer pixel-for-pixel.
+ * portrait blur, so this option only **adds** blur relative to that image
+ * unless {@link PortraitOptions.source} provides the unblurred original.
  */
 export interface PortraitOptions {
   /** Simulated f-number in `[1.4, 16]`; smaller = more added blur. */
   aperture: number;
+  /**
+   * Optional normalized nearness focus plane in `[0, 1]` (`0` = far,
+   * `1` = near). Defaults to the 90th-percentile nearness heuristic. On a
+   * baked Portrait HEIC without {@link PortraitOptions.source}, shifting focus
+   * only keeps that plane untouched while blurring other depths.
+   */
+  focus?: number;
+  /**
+   * Optional unblurred original image (e.g. `IMG_XXXX.HEIC`) supplying the
+   * sharp primary pixels while the main `input` supplies the depth map and
+   * optional portrait matte. Enables bidirectional blur from sharp (`f/16`)
+   * to shallow (`f/1.4`). Should match the framing and orientation of `input`.
+   */
+  source?: HeicInput;
+  /**
+   * Bokeh renderer style: `'pyramid'` (default, fast pure-JS premultiplied-alpha
+   * pyramid) or `'disc'` (WebGL Vogel-disc bokeh shader with depth-aware bleed
+   * suppression, falling back to `'pyramid'` when WebGL is unavailable).
+   * @default 'pyramid'
+   */
+  bokeh?: PortraitBokeh;
 }
 
 export interface ConvertOptions extends ResizeOptions {
@@ -546,6 +599,15 @@ export interface DecodeOptions {
    * preempted mid-call. An aborted signal rejects with code `aborted`.
    */
   signal?: AbortSignal;
+}
+
+/** Options for `decodeHeicMatte`. */
+export interface DecodeMatteOptions extends DecodeOptions {
+  /**
+   * Auxiliary image type URI to decode. Defaults to Apple's portrait effects
+   * matte (`urn:com:apple:photo:2018:aux:portraiteffectsmatte`).
+   */
+  auxType?: string;
 }
 
 /**

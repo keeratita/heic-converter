@@ -12,6 +12,9 @@
  *   rotation alignment (decoded primary 96x128, depth 48x64).
  * - `portrait-depth-imir.heic` — 128x96 primary and 64x48 depth item both
  *   associated with one vertical `imir` property; exercises mirror alignment.
+ * - `portrait-depth-matte.heic` — 128x128 primary + 64x64 depth aux + 64x64
+ *   Apple portrait effects matte (`urn:com:apple:photo:2018:aux:portraiteffectsmatte`,
+ *   left half foreground 255 / right half background 0).
  *
  * Run with `node test/fixtures/make-portrait-fixtures.mjs` from the repo root.
  * Requires the host `heif-enc` (libheif 1.23.x, as with `multi-image.heic`).
@@ -221,12 +224,15 @@ try {
     depthHeight,
     transform,
     exif,
+    matte,
   }) {
     const id = seq++;
     const primaryPng = join(tmp, `${id}-primary.png`);
     const depthPng = join(tmp, `${id}-depth.png`);
+    const mattePng = join(tmp, `${id}-matte.png`);
     const primaryHeic = join(tmp, `${id}-primary.heic`);
     const depthHeic = join(tmp, `${id}-depth.heic`);
+    const matteHeic = join(tmp, `${id}-matte.heic`);
 
     // RGB primary: four colored quadrants with a high-frequency stripe
     // pattern so the primary is unambiguously color (4:2:0) and non-flat.
@@ -253,6 +259,16 @@ try {
 
     const primary = sourceParts(primaryHeic);
     const depth = sourceParts(depthHeic);
+    let mattePart = null;
+    if (matte) {
+      // Apple portrait effects matte polarity: 255 = foreground (sharp), 0 = background.
+      writeFileSync(
+        mattePng,
+        png(matte.width, matte.height, 0, (x) => (x < matte.width / 2 ? 255 : 0))
+      );
+      execFileSync('heif-enc', ['-q', '90', mattePng, '-o', matteHeic], { stdio: 'ignore' });
+      mattePart = sourceParts(matteHeic);
+    }
     const xmp = XMP;
     const exifBytes = exif ? exifPayload(exif.orientation, exif.make, exif.model) : null;
 
@@ -262,7 +278,20 @@ try {
       0,
       Buffer.concat([Buffer.from('urn:mpeg:hevc:2015:auxid:2\0', 'ascii'), SEI])
     );
-    const props = [...primary.props, ...depth.props, auxC];
+    const matteAuxC = mattePart
+      ? fullBox(
+          'auxC',
+          0,
+          0,
+          Buffer.from('urn:com:apple:photo:2018:aux:portraiteffectsmatte\0', 'ascii')
+        )
+      : null;
+    const props = [
+      ...primary.props,
+      ...depth.props,
+      auxC,
+      ...(mattePart ? [...mattePart.props, matteAuxC] : []),
+    ];
     const sharedAssoc = [];
     if (transform) {
       const payload = transform.type === 'irot' ? Buffer.from([transform.rotationCCW / 90]) : Buffer.from([transform.axis]);
@@ -275,6 +304,14 @@ try {
       prop.toString('ascii', 4, 8) === 'hvcC',
     ]);
     const auxIdx = primary.props.length + depth.props.length + 1; // 1-based auxC index
+    const mBase = auxIdx;
+    const mIdx = mattePart
+      ? mattePart.props.map((prop, i) => [
+          mBase + i + 1,
+          prop.toString('ascii', 4, 8) === 'hvcC',
+        ])
+      : [];
+    const matteAuxIdx = mattePart ? mBase + mattePart.props.length + 1 : 0;
     const ipco = box('ipco', Buffer.concat(props));
     const assoc = (id2, entries) =>
       Buffer.concat([
@@ -282,16 +319,12 @@ try {
         Buffer.from([entries.length]),
         Buffer.from(entries.map(([idx, essential]) => idx | (essential ? 0x80 : 0))),
       ]);
-    const ipma = fullBox(
-      'ipma',
-      0,
-      0,
-      Buffer.concat([
-        BE.u32(2),
-        assoc(1, [...pIdx, ...sharedAssoc]),
-        assoc(2, [...dIdx, [auxIdx, true], ...sharedAssoc]),
-      ])
-    );
+    const ipmaEntries = [
+      assoc(1, [...pIdx, ...sharedAssoc]),
+      assoc(2, [...dIdx, [auxIdx, true], ...sharedAssoc]),
+      ...(mattePart ? [assoc(5, [...mIdx, [matteAuxIdx, true], ...sharedAssoc])] : []),
+    ];
+    const ipma = fullBox('ipma', 0, 0, Buffer.concat([BE.u32(ipmaEntries.length), ...ipmaEntries]));
     const iprp = box('iprp', Buffer.concat([ipco, ipma]));
 
     const pitm = fullBox('pitm', 0, 0, BE.u16(1));
@@ -328,18 +361,15 @@ try {
           ])
         )
       : null;
-    const iinf = fullBox(
-      'iinf',
-      0,
-      0,
-      Buffer.concat([
-        BE.u16(exifBytes ? 4 : 3),
-        infePrimary,
-        infeDepth,
-        infeXmp,
-        ...(infeExif ? [infeExif] : []),
-      ])
-    );
+    const infeMatte = mattePart ? infeItem(mattePart.infe, 5, 1) : null;
+    const infeList = [
+      infePrimary,
+      infeDepth,
+      infeXmp,
+      ...(infeExif ? [infeExif] : []),
+      ...(infeMatte ? [infeMatte] : []),
+    ];
+    const iinf = fullBox('iinf', 0, 0, Buffer.concat([BE.u16(infeList.length), ...infeList]));
 
     const refEntry = (type, from, to) =>
       Buffer.concat([BE.u32(12 + 2 * to.length), BE.ident(type), BE.u16(from), BE.u16(to.length), ...to.map(BE.u16)]);
@@ -351,14 +381,22 @@ try {
         refEntry('auxl', 2, [1]),
         refEntry('cdsc', 3, [2]),
         ...(exifBytes ? [refEntry('cdsc', 4, [1])] : []),
+        ...(mattePart ? [refEntry('auxl', 5, [1])] : []),
       ])
     );
 
-    const payloads = [primary.payload, depth.payload, xmp, ...(exifBytes ? [exifBytes] : [])];
+    const itemsWithPayloads = [
+      [1, primary.payload],
+      [2, depth.payload],
+      [3, xmp],
+      ...(exifBytes ? [[4, exifBytes]] : []),
+      ...(mattePart ? [[5, mattePart.payload]] : []),
+    ];
+    const payloads = itemsWithPayloads.map(([, p]) => p);
     const buildIloc = (offsets) => {
-      const items = payloads.map((payload, i) =>
+      const items = itemsWithPayloads.map(([itemId, payload], i) =>
         Buffer.concat([
-          BE.u16(i + 1),
+          BE.u16(itemId),
           BE.u16(0), // data_reference_index
           BE.u32(offsets[i]), // base_offset (4-byte base_offset_size)
           BE.u16(1), // extent_count
@@ -366,7 +404,7 @@ try {
           BE.u32(payload.length), // extent_length
         ])
       );
-      return fullBox('iloc', 0, 0, Buffer.concat([Buffer.from([0x44, 0x40]), BE.u16(payloads.length), ...items]));
+      return fullBox('iloc', 0, 0, Buffer.concat([Buffer.from([0x44, 0x40]), BE.u16(items.length), ...items]));
     };
     const buildMeta = (offsets) =>
       fullBox(
@@ -423,6 +461,14 @@ try {
     depthWidth: 64,
     depthHeight: 48,
     transform: { type: 'imir', axis: 0 }, // vertical mirror
+  });
+  buildFixture({
+    outPath: join(here, 'portrait-depth-matte.heic'),
+    primaryWidth: 128,
+    primaryHeight: 128,
+    depthWidth: 64,
+    depthHeight: 64,
+    matte: { width: 64, height: 64 },
   });
 } finally {
   rmSync(tmp, { recursive: true, force: true });

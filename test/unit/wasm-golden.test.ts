@@ -108,6 +108,15 @@ const FIXTURE_GOLDENS: Record<string, FixtureGolden> = {
     exifBytes: 0,
     rgbaSha256: '5a073ec1b0a3391031b452a99b44948ebcdfe2ffe5a36deda3f1d925b56f5351',
   },
+  // Synthetic Portrait matte fixture: 128x128 primary + 64x64 depth + 64x64
+  // Apple portrait effects matte (left half foreground 255, right half 0).
+  'portrait-depth-matte.heic': {
+    width: 128,
+    height: 128,
+    orientation: null,
+    exifBytes: 0,
+    rgbaSha256: '8eb4917c7234d4b44557fa1949965f516e7d3ea4f63f6ef0bce3abced20e09ad',
+  },
   // Real iPhone 17 Pro Max capture: 24.5 MP tiled HEVC grid + `tmap` gain map
   // + Apple UDR aux items. GPS IFD zeroed in place by `zero-gps.mjs` (pixels
   // unaffected — this row is the proof); provenance in test/fixtures/README.md.

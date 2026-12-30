@@ -155,14 +155,33 @@ export const Messages = {
     `HEIC depth decode returned an invalid header (${width}x${height}, bit depth ${bitDepth}; input: ${bytes} bytes)`,
   DepthDecoderUnsupported:
     'The provided decoder does not support depth decoding (decodeDepth is not implemented); use LibheifDecoder',
+  MatteDecodeFailedWithDetail: (detail: string, bytes: number): string =>
+    `HEIC matte decoding failed: ${detail} (input: ${bytes} bytes)`,
+  MatteDecodeHeaderInvalid: (
+    width: number,
+    height: number,
+    bitDepth: number,
+    bytes: number
+  ): string =>
+    `HEIC matte decode returned an invalid header (${width}x${height}, bit depth ${bitDepth}; input: ${bytes} bytes)`,
+  MatteDecoderUnsupported:
+    'The provided decoder does not support matte decoding (decodeMatte is not implemented); use LibheifDecoder',
+  MatteAuxTypeInvalid: (maxBytes: number): string =>
+    `auxType must be a non-empty string no longer than ${maxBytes} UTF-8 bytes`,
   PortraitInvalid: (value: unknown, min: number, max: number): string =>
     `portrait.aperture must be a finite number between ${min} and ${max}, got: ${value}`,
+  PortraitFocusInvalid: (value: unknown): string =>
+    `portrait.focus must be a finite number between 0 and 1, got: ${value}`,
+  PortraitBokehInvalid: (value: unknown): string =>
+    `portrait.bokeh must be 'pyramid' or 'disc', got: ${value}`,
   PortraitRequiresDepthDecoder:
     'portrait requires a decoder implementing decodeDepth (use LibheifDecoder); custom decoders without depth support cannot render Portrait effects',
   NoDepthMap:
     'portrait option requires a HEIC with a depth map, but the input has no depth channel',
   PortraitDepthInvalid: (width: number, height: number, expected: number, actual: number): string =>
     `portrait depth plane must have positive integer dimensions and matching data length: got ${width}x${height}, expected ${expected} samples, got ${actual}`,
+  PortraitMatteInvalid: (width: number, height: number, expected: number, actual: number): string =>
+    `portrait matte plane must have positive integer dimensions and matching data length: got ${width}x${height}, expected ${expected} samples, got ${actual}`,
   PortraitChunkLoadFailed: (message: string): string =>
     `Failed to load the Portrait renderer chunk (dist/portrait-*.mjs): ${message}`,
   ProgressCallbackThrew: (message: string): string =>

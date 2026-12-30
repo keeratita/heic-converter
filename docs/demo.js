@@ -1,4 +1,12 @@
-import { convertHeic, convertHeicInWorker, getHeicInfo } from './dist/index.mjs';
+import {
+  convertHeic,
+  convertHeicInWorker,
+  createPortraitPreview,
+  decodeHeic,
+  decodeHeicDepth,
+  decodeHeicMatte,
+  getHeicInfo,
+} from './dist/index.mjs';
 
 const dropzone = document.getElementById('dropzone');
 const fileInput = document.getElementById('fileInput');
@@ -15,6 +23,15 @@ const portraitModeEl = document.getElementById('portraitMode');
 const portraitApertureEl = document.getElementById('portraitAperture');
 const portraitApertureVal = document.getElementById('portraitApertureVal');
 const portraitNoteEl = document.getElementById('portraitNote');
+const portraitBokehEl = document.getElementById('portraitBokeh');
+const portraitFocusAutoEl = document.getElementById('portraitFocusAuto');
+const portraitFocusEl = document.getElementById('portraitFocus');
+const portraitFocusVal = document.getElementById('portraitFocusVal');
+const portraitSourceEl = document.getElementById('portraitSource');
+const portraitSourceClearBtn = document.getElementById('portraitSourceClear');
+const portraitSourceNoteEl = document.getElementById('portraitSourceNote');
+const portraitLiveBtn = document.getElementById('portraitLiveBtn');
+const portraitLiveCanvas = document.getElementById('portraitLiveCanvas');
 const convertBtn = document.getElementById('convert');
 const cancelBtn = document.getElementById('cancel');
 const progressEl = document.getElementById('progress');
@@ -28,8 +45,12 @@ const download = document.getElementById('download');
 
 /** @type {File | null} */
 let selectedFile = null;
+/** @type {File | null} */
+let portraitSourceFile = null;
 /** @type {string | null} */
 let objectUrl = null;
+/** @type {import('./dist/index.mjs').PortraitPreviewSession | null} */
+let liveSession = null;
 // Monotonic run id: a new selection invalidates in-flight conversions, so
 // stale results never overwrite the current UI.
 let conversionId = 0;
@@ -62,13 +83,57 @@ function setApertureText(value) {
   portraitApertureEl.setAttribute('aria-valuetext', label);
 }
 
+function disposeLivePreview() {
+  if (liveSession) {
+    liveSession.dispose();
+    liveSession = null;
+  }
+  portraitLiveCanvas.style.display = 'none';
+}
+
+function setFocusText() {
+  if (portraitFocusAutoEl.checked) {
+    portraitFocusVal.textContent = 'Auto';
+    portraitFocusEl.setAttribute('aria-valuetext', 'Auto');
+    return;
+  }
+  const label = Number(portraitFocusEl.value).toFixed(2);
+  portraitFocusVal.textContent = label;
+  portraitFocusEl.setAttribute('aria-valuetext', label);
+}
+
+function renderLivePreviewIfActive() {
+  if (!liveSession) return;
+  liveSession.render({
+    aperture: Number(portraitApertureEl.value),
+    focus: portraitFocusAutoEl.checked ? undefined : Number(portraitFocusEl.value),
+  });
+}
+
+function syncPortraitExtraControls(enabled) {
+  const active = enabled && portraitAvailable && portraitModeEl.value === 'on';
+  portraitApertureEl.disabled = !active;
+  portraitBokehEl.disabled = !active;
+  portraitFocusAutoEl.disabled = !active;
+  portraitFocusEl.disabled = !active || portraitFocusAutoEl.checked;
+  portraitSourceEl.disabled = !active;
+  portraitSourceClearBtn.disabled = !active || !portraitSourceFile;
+  portraitLiveBtn.disabled = !active;
+}
+
 function resetPortraitState(
   note = 'Drop an iPhone Portrait HEIC with a depth map to add depth-driven background blur.'
 ) {
+  disposeLivePreview();
   portraitAvailable = false;
+  portraitSourceFile = null;
+  portraitSourceEl.value = '';
+  portraitSourceNoteEl.textContent = '';
   portraitModeEl.value = 'off';
   portraitModeEl.disabled = true;
-  portraitApertureEl.disabled = true;
+  portraitFocusAutoEl.checked = true;
+  setFocusText();
+  syncPortraitExtraControls(false);
   portraitNoteEl.textContent = note;
 }
 
@@ -127,11 +192,15 @@ function applyPortraitInfo(info, inspectError) {
       details.push(`recorded ${formatAperture(depth.simulatedAperture)} on the phone`);
     }
   }
+  if (info.matteTypes?.length) {
+    details.push(`${info.matteTypes.length} matte(s)`);
+  }
   portraitNoteEl.textContent =
     `Depth map detected${details.length ? ` (${details.join(', ')})` : ''}.`;
 }
 
 function resetOutput() {
+  disposeLivePreview();
   if (objectUrl) {
     URL.revokeObjectURL(objectUrl);
     objectUrl = null;
@@ -155,8 +224,7 @@ function setControlsEnabled(enabled) {
   maxWidthEl.disabled = !enabled;
   workerEl.disabled = !enabled;
   portraitModeEl.disabled = !enabled || !portraitAvailable;
-  portraitApertureEl.disabled =
-    !enabled || !portraitAvailable || portraitModeEl.value !== 'on';
+  syncPortraitExtraControls(enabled);
   cancelBtn.hidden = enabled;
 }
 
@@ -288,12 +356,89 @@ qualityEl.addEventListener('input', () => {
 });
 
 portraitModeEl.addEventListener('change', () => {
-  portraitApertureEl.disabled =
-    !portraitAvailable || portraitModeEl.value !== 'on';
+  if (portraitModeEl.value !== 'on') {
+    disposeLivePreview();
+  }
+  syncPortraitExtraControls(true);
 });
 
 portraitApertureEl.addEventListener('input', () => {
   setApertureText(portraitApertureEl.value);
+  renderLivePreviewIfActive();
+});
+
+portraitFocusAutoEl.addEventListener('change', () => {
+  setFocusText();
+  syncPortraitExtraControls(true);
+  renderLivePreviewIfActive();
+});
+
+portraitFocusEl.addEventListener('input', () => {
+  setFocusText();
+  renderLivePreviewIfActive();
+});
+
+portraitSourceEl.addEventListener('change', () => {
+  disposeLivePreview();
+  portraitSourceFile = portraitSourceEl.files?.[0] ?? null;
+  portraitSourceNoteEl.textContent = portraitSourceFile
+    ? `Using unblurred source: ${portraitSourceFile.name}`
+    : '';
+  syncPortraitExtraControls(true);
+});
+
+portraitSourceClearBtn.addEventListener('click', () => {
+  disposeLivePreview();
+  portraitSourceFile = null;
+  portraitSourceEl.value = '';
+  portraitSourceNoteEl.textContent = '';
+  syncPortraitExtraControls(true);
+});
+
+portraitLiveBtn.addEventListener('click', async () => {
+  if (!selectedFile || !portraitAvailable || portraitModeEl.value !== 'on') return;
+  const id = ++conversionId;
+  disposeLivePreview();
+  setControlsEnabled(false);
+  setStatus('Preparing live preview...');
+  try {
+    const primaryFile = portraitSourceFile ?? selectedFile;
+    const [image, depth, matte] = await Promise.all([
+      decodeHeic(primaryFile),
+      decodeHeicDepth(selectedFile),
+      decodeHeicMatte(selectedFile),
+    ]);
+    if (id !== conversionId) return;
+    if (!depth) {
+      setStatus('Live preview unavailable: file has no depth map.', 'error');
+      return;
+    }
+    const session = await createPortraitPreview(image, depth, {
+      matte: matte ?? undefined,
+      canvas: portraitLiveCanvas,
+    });
+    if (id !== conversionId) {
+      session.dispose();
+      return;
+    }
+    liveSession = session;
+    previewHint.hidden = true;
+    previewImg.style.display = 'none';
+    portraitLiveCanvas.style.display = 'block';
+    renderLivePreviewIfActive();
+    setStatus(
+      `Live preview active (${session.renderer}${session.hasMatte ? ' + matte' : ''}). Drag aperture/focus sliders.`,
+      'ok'
+    );
+  } catch (error) {
+    if (id !== conversionId) return;
+    console.error('[heic-converter] live preview failed', error);
+    setStatus(`Live preview failed: ${formatConversionError(error)}`, 'error');
+  } finally {
+    if (id === conversionId) {
+      setControlsEnabled(true);
+    }
+  }
 });
 
 convertBtn.addEventListener('click', async () => {
@@ -309,12 +454,20 @@ convertBtn.addEventListener('click', async () => {
   const maxWidth = Number(maxWidthEl.value);
   const useWorker = workerEl.value === 'worker';
   const usePortrait = portraitAvailable && portraitModeEl.value === 'on';
+  const portraitOptions = usePortrait
+    ? {
+        aperture: Number(portraitApertureEl.value),
+        ...(portraitFocusAutoEl.checked ? {} : { focus: Number(portraitFocusEl.value) }),
+        ...(portraitSourceFile ? { source: portraitSourceFile } : {}),
+        ...(portraitBokehEl.value === 'disc' ? { bokeh: 'disc' } : {}),
+      }
+    : undefined;
 
   const options = {
     to: format,
     quality,
     ...(maxWidth > 0 ? { maxWidth } : {}),
-    ...(usePortrait ? { portrait: { aperture: Number(portraitApertureEl.value) } } : {}),
+    ...(portraitOptions ? { portrait: portraitOptions } : {}),
     onProgress: (percent) => {
       // A stale conversion must not keep writing to the progress bar.
       if (id !== conversionId) {

@@ -669,13 +669,18 @@ if (depth) {
 }
 
 // Add depth-driven background blur (browser conversion; pins libheif).
+// Optional: focus (0=far..1=near), source (unblurred original HEIC),
+// bokeh ('pyramid' default or 'disc' WebGL Vogel-disc shader with fallback).
 const jpeg = await convertHeic(file, {
   to: 'jpeg',
-  portrait: { aperture: 2 },
+  portrait: { aperture: 2, focus: 0.85, bokeh: 'disc' },
 });
+
+// Decode Apple's portrait effects matte (or pass { auxType } for semantic mattes).
+const matte = await decodeHeicMatte(file);
 ```
 
-**Honest semantics — additive blur only.** iPhone Portrait HEICs store a primary image that already contains the phone's default Portrait blur; there is no unblurred master, and newer files (e.g. recent iPhone 17 Pro Max captures) often carry neither a portrait-effects matte nor `SimulatedAperture` XMP. `portrait.aperture` (finite, `[1.4, 16]`) therefore only **adds** blur: `16` returns the stored pixels unchanged, smaller values blur pixels away from the estimated subject focus plane progressively more. It cannot undo baked-in blur, truly refocus, or match Apple's proprietary renderer. The renderer is a lazy pure-JS chunk (`dist/portrait-*.mjs`, fetched only when `portrait` is set) using a premultiplied-alpha blur pyramid; a failed chunk fetch rejects with `module_load_failed` (original failure on `cause`). The option pins the libheif strategy (native decode exposes no depth), validates up front (`invalid_input` for bad values or an injected decoder without `decodeDepth`), and rejects a no-depth file with the additive `no_depth` code. All other conversion options (orientation, crop, resize, EXIF, background) compose normally; blur is applied to stored pixels before those transforms. In Node.js, use `decodeHeicDepth()` and encode externally.
+**Portrait notes.** iPhone Portrait HEICs store a primary image that already contains the phone's default Portrait blur. Without `portrait.source`, `portrait.aperture` (finite, `[1.4, 16]`) only **adds** blur relative to that raster (`16` leaves it unchanged). Pass `portrait.source` (the paired unblurred original such as `IMG_XXXX.HEIC`) to enable full bidirectional blur from sharp (`f/16`) to shallow (`f/1.4`). When the container includes Apple's portrait effects matte (`urn:com:apple:photo:2018:aux:portraiteffectsmatte`), `convertHeic` extracts it via `libheif`'s unmodified auxiliary-image API to protect foreground/hair edges (`info.matteTypes` lists detected Apple matte URIs without booting WASM). `portrait.focus` (`[0, 1]`) adjusts the normalized nearness focus plane, `portrait.bokeh: 'disc'` uses the lazy CSP-safe WebGL Vogel-disc bokeh chunk (`dist/portrait-webgl-*.mjs`, falling back to `dist/portrait-*.mjs`), and `createPortraitPreview(image, depth, { matte, canvas })` enables instant interactive slider previews. In Node.js, use `decodeHeicDepth()` / `decodeHeicMatte()` and encode externally.
 
 ### 18. CDN / IIFE Build (`<script>` tag)
 

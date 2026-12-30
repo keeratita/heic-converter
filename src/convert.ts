@@ -30,6 +30,7 @@ import type {
   ConvertResult,
   DecodedDepth,
   DecodedImage,
+  DecodedMatte,
   HeicInput,
   IHeicDecoder,
   OutputShape,
@@ -261,6 +262,14 @@ export async function convertHeic<S extends OutputShape = 'blob'>(
   const buffer = await resolveInputBytes(input);
   throwIfAborted(signal);
 
+  // Optional unblurred original supplying primary pixels while `buffer` keeps
+  // supplying the Portrait depth map (and optional portrait matte).
+  const sourceBuffer =
+    options?.portrait?.source !== undefined
+      ? await resolveInputBytes(options.portrait.source)
+      : buffer;
+  throwIfAborted(signal);
+
   // 3. Select the decode strategy (policy lives in src/strategy.ts): an
   // injected instance (incl. the pooled lease) wins; else nativeDecode when
   // the policy allows. Owned instances stay exclusive here.
@@ -293,7 +302,7 @@ export async function convertHeic<S extends OutputShape = 'blob'>(
     const initAndDecode = async (candidate: IHeicDecoder): Promise<DecodedImage> => {
       await initializeDecoder(candidate);
       throwIfAborted(signal);
-      return candidate.decode(buffer, progress ? progress.report : undefined);
+      return candidate.decode(sourceBuffer, progress ? progress.report : undefined);
     };
 
     let decoded: DecodedImage;
@@ -330,6 +339,7 @@ export async function convertHeic<S extends OutputShape = 'blob'>(
     // Decoded without progress events so the primary's withheld 100% gate
     // stays monotonic.
     let decodedDepth: DecodedDepth | null = null;
+    let decodedMatte: DecodedMatte | null = null;
     if (options?.portrait !== undefined) {
       // validateConvertOptions already rejected an injected decoder without
       // decodeDepth; the bundled LibheifDecoder always implements it.
@@ -338,6 +348,10 @@ export async function convertHeic<S extends OutputShape = 'blob'>(
       throwIfAborted(signal);
       if (decodedDepth === null) {
         throw new HeicConverterError('no_depth', Messages.NoDepthMap);
+      }
+      if (typeof decoder.decodeMatte === 'function') {
+        decodedMatte = await decoder.decodeMatte(buffer);
+        throwIfAborted(signal);
       }
     }
 
@@ -355,30 +369,57 @@ export async function convertHeic<S extends OutputShape = 'blob'>(
     // and the existing transform stage handles display geometry. The renderer
     // is a lazy chunk loaded only when the option is requested.
     if (options?.portrait !== undefined && decodedDepth !== null) {
-      let portraitModule: typeof import('./render/portrait');
-      try {
-        portraitModule = await import('./render/portrait');
-      } catch (cause) {
-        throw new HeicConverterError(
-          'module_load_failed',
-          /* v8 ignore next 1 -- hosts reject dynamic imports with Errors; the String(cause) arm is unreproducible */
-          Messages.PortraitChunkLoadFailed(cause instanceof Error ? cause.message : String(cause)),
-          { cause }
-        );
+      let blurred: Uint8ClampedArray | null = null;
+      if (options.portrait.bokeh === 'disc') {
+        const webglModule = await import('./render/portrait-webgl').catch(() => null);
+        throwIfAborted(signal);
+        if (webglModule) {
+          try {
+            blurred = webglModule.renderPortraitWebGL(
+              { data: decoded.data, width: decoded.width, height: decoded.height },
+              decodedDepth,
+              {
+                aperture: options.portrait.aperture,
+                focus: options.portrait.focus,
+                matte: decodedMatte ?? undefined,
+              }
+            );
+          } catch {
+            blurred = null;
+          }
+        }
       }
-      throwIfAborted(signal);
-      try {
-        const blurred = portraitModule.applyPortraitBlur(
-          { data: decoded.data, width: decoded.width, height: decoded.height },
-          decodedDepth,
-          // Only library-owned decoders hand us a disposable buffer; an injected
-          // decoder may retain and reuse its DecodedImage across calls.
-          { aperture: options.portrait.aperture, inPlace: ownsDecoder }
-        );
-        decoded = { ...decoded, data: blurred };
-      } catch (error) {
-        rethrowRenderError(error);
+      if (blurred === null) {
+        let portraitModule: typeof import('./render/portrait');
+        try {
+          portraitModule = await import('./render/portrait');
+        } catch (cause) {
+          throw new HeicConverterError(
+            'module_load_failed',
+            /* v8 ignore next 1 -- hosts reject dynamic imports with Errors; the String(cause) arm is unreproducible */
+            Messages.PortraitChunkLoadFailed(cause instanceof Error ? cause.message : String(cause)),
+            { cause }
+          );
+        }
+        throwIfAborted(signal);
+        try {
+          blurred = portraitModule.applyPortraitBlur(
+            { data: decoded.data, width: decoded.width, height: decoded.height },
+            decodedDepth,
+            // Only library-owned decoders hand us a disposable buffer; an injected
+            // decoder may retain and reuse its DecodedImage across calls.
+            {
+              aperture: options.portrait.aperture,
+              focus: options.portrait.focus,
+              matte: decodedMatte ?? undefined,
+              inPlace: ownsDecoder,
+            }
+          );
+        } catch (error) {
+          rethrowRenderError(error);
+        }
       }
+      decoded = { ...decoded, data: blurred };
     }
     throwIfAborted(signal);
 

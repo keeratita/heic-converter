@@ -5,9 +5,11 @@ import type {
   ConvertOptions,
   ConvertResult,
   DecodeAllOptions,
+  DecodeMatteOptions,
   DecodeOptions,
   DecodedDepth,
   DecodedImage,
+  DecodedMatte,
   HeicInput,
   IHeicDecoder,
   ImageFormat,
@@ -17,6 +19,7 @@ import type {
 import type { LibheifDecoderOptions } from './wasm/wrapper';
 import type { WorkerBatchOptions, WorkerConvertOptions } from './worker';
 import type { HeicInfo } from './inspect';
+import type { PortraitPreviewOptions, PortraitPreviewSession } from './render/portrait-webgl';
 
 export type {
   ConvertItemResult,
@@ -25,9 +28,11 @@ export type {
   ConvertResult,
   CropOptions,
   DecodeAllOptions,
+  DecodeMatteOptions,
   DecodeOptions,
   DecodedDepth,
   DecodedImage,
+  DecodedMatte,
   DepthRepresentation,
   DepthScale,
   ExifEditOptions,
@@ -37,9 +42,11 @@ export type {
   ImageFormat,
   LivePhotoParts,
   OutputShape,
+  PortraitBokeh,
   PortraitOptions,
   ResizeOptions,
 } from './types';
+export type { PortraitPreviewOptions, PortraitPreviewSession } from './render/portrait-webgl';
 export { HeicConverterError };
 export type { HeicConverterErrorCode } from './errors';
 export type { LibheifDecoderOptions } from './wasm/wrapper';
@@ -142,6 +149,14 @@ export class LibheifDecoder implements IHeicDecoder {
     return (this.impl ??= new module.LibheifDecoder(this.options));
   }
 
+  private async requireImpl(): Promise<WrapperDecoder> {
+    const impl = await this.connect();
+    if (!impl) {
+      throw new HeicConverterError('decode_failed', DECODER_FREED);
+    }
+    return impl;
+  }
+
   /**
    * Initializes the WebAssembly module (the raw C-ABI decoder surface).
    * Safe to call concurrently: the module is loaded at most once per instance;
@@ -164,11 +179,7 @@ export class LibheifDecoder implements IHeicDecoder {
     data: Uint8Array,
     onProgress?: (percent: number) => void
   ): Promise<DecodedImage> {
-    const impl = await this.connect();
-    if (!impl) {
-      throw new HeicConverterError('decode_failed', DECODER_FREED);
-    }
-    return impl.decode(data, onProgress);
+    return (await this.requireImpl()).decode(data, onProgress);
   }
 
   /**
@@ -182,11 +193,7 @@ export class LibheifDecoder implements IHeicDecoder {
     onProgress?: (percent: number) => void,
     signal?: AbortSignal
   ): Promise<DecodedImage[]> {
-    const impl = await this.connect();
-    if (!impl) {
-      throw new HeicConverterError('decode_failed', DECODER_FREED);
-    }
-    return impl.decodeAll(data, onProgress, signal);
+    return (await this.requireImpl()).decodeAll(data, onProgress, signal);
   }
 
   /**
@@ -197,11 +204,19 @@ export class LibheifDecoder implements IHeicDecoder {
     data: Uint8Array,
     onProgress?: (percent: number) => void
   ): Promise<DecodedDepth | null> {
-    const impl = await this.connect();
-    if (!impl) {
-      throw new HeicConverterError('decode_failed', DECODER_FREED);
-    }
-    return impl.decodeDepth(data, onProgress);
+    return (await this.requireImpl()).decodeDepth(data, onProgress);
+  }
+
+  /**
+   * Decodes a named auxiliary monochrome matte (defaults to Apple's portrait
+   * effects matte URI) into owned samples, or `null` when absent.
+   */
+  async decodeMatte(
+    data: Uint8Array,
+    auxType?: string,
+    onProgress?: (percent: number) => void
+  ): Promise<DecodedMatte | null> {
+    return (await this.requireImpl()).decodeMatte(data, auxType, onProgress);
   }
 
   /**
@@ -607,6 +622,34 @@ export function decodeHeicDepth(
   options?: DecodeOptions
 ): Promise<DecodedDepth | null> {
   return loadDecode().then((m) => m.decodeHeicDepth(input, options));
+}
+
+/**
+ * Decodes a named auxiliary monochrome matte (defaults to Apple's portrait
+ * effects matte `urn:com:apple:photo:2018:aux:portraiteffectsmatte`), or
+ * resolves `null` when the container carries no matching matte.
+ */
+export function decodeHeicMatte(
+  input: HeicInput,
+  options?: DecodeMatteOptions
+): Promise<DecodedMatte | null> {
+  return loadDecode().then((m) => m.decodeHeicMatte(input, options));
+}
+
+/**
+ * Creates a reusable interactive Portrait preview session backed by WebGL
+ * Vogel-disc bokeh (falling back to the pure-JS pyramid renderer when WebGL
+ * is unavailable). Uploads the decoded image, depth map, and optional matte
+ * once so aperture/focus slider updates run without re-decoding.
+ */
+export function createPortraitPreview(
+  image: DecodedImage,
+  depth: DecodedDepth,
+  options?: PortraitPreviewOptions
+): Promise<PortraitPreviewSession> {
+  return load(import('./render/portrait-webgl'), 'preview').then((m) =>
+    m.createPortraitPreview(image, depth, options)
+  );
 }
 
 /**

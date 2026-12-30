@@ -21,6 +21,7 @@ const portraitMock = vi.hoisted(() => ({
       return out;
     }
   ),
+  webglRender: vi.fn<() => Uint8ClampedArray | null>(() => null),
 }));
 
 vi.mock('../../src/render/canvas', async (importOriginal) => {
@@ -54,6 +55,10 @@ vi.mock('../../src/render/portrait', () => ({
   applyPortraitBlur: portraitMock.apply,
 }));
 
+vi.mock('../../src/render/portrait-webgl', () => ({
+  renderPortraitWebGL: portraitMock.webglRender,
+}));
+
 import { convertHeic, convertMany } from '../../src/index';
 
 const INPUT = new Uint8Array([0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70]);
@@ -71,6 +76,8 @@ describe('convertHeic - portrait option', () => {
   beforeEach(() => {
     resetConvertMocks();
     portraitMock.apply.mockClear();
+    portraitMock.webglRender.mockReset();
+    portraitMock.webglRender.mockReturnValue(null);
   });
 
   it('rejects invalid portrait option values up front before decoder work', async () => {
@@ -318,5 +325,103 @@ describe('convertHeic - portrait option', () => {
     expect(mockState.decoderInstances).toHaveLength(1);
     expect(mockState.decoderInstances[0].decodeDepth).toHaveBeenCalledTimes(2);
     expect(portraitMock.apply).toHaveBeenCalledTimes(2);
+  });
+
+  it('rejects invalid portrait.focus and portrait.bokeh values up front', async () => {
+    for (const focus of [-0.01, 1.01, NaN, Infinity, '0.5']) {
+      await expect(
+        convertHeic(INPUT, {
+          portrait: { aperture: 2, focus: focus as unknown as number },
+        })
+      ).rejects.toMatchObject({ code: 'invalid_input' });
+    }
+    for (const bokeh of ['hex', 123, null]) {
+      await expect(
+        convertHeic(INPUT, {
+          portrait: { aperture: 2, bokeh: bokeh as unknown as 'pyramid' },
+        })
+      ).rejects.toMatchObject({ code: 'invalid_input' });
+    }
+    expect(mockState.decoderInstances).toHaveLength(0);
+  });
+
+  it('decodes primary from portrait.source while reading depth and matte from main input, and handles disc bokeh', async () => {
+    const sourceInput = new Uint8Array([9, 8, 7, 6]);
+    const fakeMatte = {
+      width: 2,
+      height: 2,
+      bitDepth: 8 as const,
+      data: new Uint8Array([255, 255, 0, 0]),
+      auxType: 'urn:com:apple:photo:2018:aux:portraiteffectsmatte',
+    };
+    const webglOut = new Uint8ClampedArray(16).fill(111);
+    const decode = vi.fn().mockResolvedValue({ width: 2, height: 2, data: new Uint8ClampedArray(16) });
+    const decodeDepth = vi.fn().mockResolvedValue(DEPTH);
+    const decodeMatte = vi.fn().mockResolvedValue(fakeMatte);
+    const decoder = {
+      initialize: vi.fn().mockResolvedValue(undefined),
+      decode,
+      decodeDepth,
+      decodeMatte,
+      free: vi.fn(),
+    };
+
+    // WebGL disc bokeh succeeds -> bypasses CPU pyramid renderer.
+    portraitMock.webglRender.mockReturnValueOnce(webglOut);
+    await convertHeic(INPUT, {
+      portrait: { aperture: 2, focus: 0.4, source: sourceInput, bokeh: 'disc' },
+      decoder,
+    });
+    expect(decode).toHaveBeenCalledWith(sourceInput, undefined);
+    expect(decodeDepth).toHaveBeenCalledWith(INPUT);
+    expect(decodeMatte).toHaveBeenCalledWith(INPUT);
+    expect(portraitMock.webglRender).toHaveBeenCalledWith(
+      expect.objectContaining({ width: 2, height: 2 }),
+      DEPTH,
+      { aperture: 2, focus: 0.4, matte: fakeMatte }
+    );
+    expect(portraitMock.apply).not.toHaveBeenCalled();
+
+    // WebGL throws -> falls back to CPU pyramid renderer with matte and focus.
+    portraitMock.webglRender.mockImplementationOnce(() => {
+      throw new Error('gl lost');
+    });
+    await convertHeic(INPUT, {
+      portrait: { aperture: 2, focus: 0.6, bokeh: 'disc' },
+      decoder,
+    });
+    expect(portraitMock.apply).toHaveBeenCalledWith(
+      expect.objectContaining({ width: 2, height: 2 }),
+      DEPTH,
+      { aperture: 2, focus: 0.6, matte: fakeMatte, inPlace: false }
+    );
+
+    // WebGL returns null with no matte -> falls back with matte: undefined.
+    decodeMatte.mockResolvedValueOnce(null);
+    portraitMock.webglRender.mockReturnValueOnce(null);
+    await convertHeic(INPUT, { portrait: { aperture: 2, bokeh: 'disc' }, decoder });
+    expect(portraitMock.webglRender).toHaveBeenLastCalledWith(
+      expect.objectContaining({ width: 2, height: 2 }),
+      DEPTH,
+      { aperture: 2, focus: undefined, matte: undefined }
+    );
+  });
+
+  it('falls back to CPU pyramid when the WebGL bokeh chunk fails to load', async () => {
+    vi.resetModules();
+    vi.doMock('../../src/render/portrait-webgl', () => {
+      throw new Error('chunk 404');
+    });
+    const { convertHeic: convertFresh } = await import('../../src/convert');
+    const decoder = {
+      initialize: vi.fn().mockResolvedValue(undefined),
+      decode: vi.fn().mockResolvedValue({ width: 2, height: 2, data: new Uint8ClampedArray(16) }),
+      decodeDepth: vi.fn().mockResolvedValue(DEPTH),
+      free: vi.fn(),
+    };
+    await expect(
+      convertFresh(INPUT, { portrait: { aperture: 2, bokeh: 'disc' }, decoder })
+    ).resolves.toBeInstanceOf(Blob);
+    vi.doUnmock('../../src/render/portrait-webgl');
   });
 });

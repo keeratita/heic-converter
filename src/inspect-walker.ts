@@ -56,6 +56,8 @@ const DEPTH_AUX_TYPES = new Set([
   'urn:mpeg:hevc:2015:auxid:2',
   'urn:mpeg:mpegB:cicp:systems:auxiliary:depth',
 ]);
+const APPLE_MATTE_AUX_PREFIX = 'urn:com:apple:photo:';
+const MAX_MATTE_TYPES = 16;
 const MAX_DEPTH_XMP_BYTES = 64 * 1024;
 const MAX_ILOC_ITEMS = 4096;
 const MAX_ILOC_EXTENTS = 64;
@@ -367,6 +369,7 @@ export function peekContainer(b: Uint8Array, brand: string): HeicInfo | null {
   }
 
   const depthInfo = readDepthSummary(b, primaryId, irefEntries, items, props, assoc, locations);
+  const matteTypes = readMatteTypes(primaryId, irefEntries, props, assoc);
 
   // One pass over the container collects the transform verdict (the same
   // whole-file fourcc scan the C++ wrapper runs, so peek and decode agree by
@@ -419,6 +422,7 @@ export function peekContainer(b: Uint8Array, brand: string): HeicInfo | null {
     hasGainMap: state.hasGainMap,
     hasDepth: depthInfo.hasDepth,
     ...(depthInfo.depth !== undefined ? { depth: depthInfo.depth } : {}),
+    ...(matteTypes.length > 0 ? { matteTypes } : {}),
     brand,
   };
 }
@@ -628,6 +632,34 @@ function readDepthSummary(
     }
   }
   return { hasDepth: true, depth: summary };
+}
+
+// Lists unique Apple portrait/semantic matte auxC URIs attached to the primary
+// image via `auxl`, capped to bound untrusted containers.
+function readMatteTypes(
+  primaryId: number,
+  irefEntries: Array<{ type: string; from: number; tos: number[] }>,
+  props: Property[],
+  assoc: Map<number, Set<number>>
+): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const entry of irefEntries) {
+    if (entry.type !== 'auxl' || !entry.tos.includes(primaryId)) continue;
+    const aux = findProperty(props, assoc, entry.from, 'auxC');
+    const auxType = aux?.auxType;
+    if (
+      auxType !== undefined &&
+      auxType.startsWith(APPLE_MATTE_AUX_PREFIX) &&
+      auxType.endsWith('matte') &&
+      !seen.has(auxType)
+    ) {
+      seen.add(auxType);
+      out.push(auxType);
+      if (out.length >= MAX_MATTE_TYPES) break;
+    }
+  }
+  return out;
 }
 
 /**

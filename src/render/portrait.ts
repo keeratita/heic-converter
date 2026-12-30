@@ -15,7 +15,7 @@
 import { HeicConverterError } from '../errors';
 import { Messages } from '../messages/core';
 import { PORTRAIT_MIN_APERTURE, PORTRAIT_MAX_APERTURE } from '../validate';
-import type { DecodedDepth } from '../types';
+import type { DecodedDepth, DecodedMatte } from '../types';
 
 export interface PortraitImage {
   data: Uint8ClampedArray;
@@ -25,8 +25,13 @@ export interface PortraitImage {
 
 export interface PortraitBlurOptions {
   aperture: number;
-  /** Optional normalized disparity focus plane in [0, 1] (tests/future use). */
+  /** Optional normalized disparity focus plane in [0, 1] (0 = far, 1 = near). */
   focus?: number;
+  /**
+   * Optional Apple portrait effects / foreground matte (1 = sharp foreground,
+   * 0 = background eligible for blur). Protects subject/hair edges cleanly.
+   */
+  matte?: DecodedMatte;
   /**
    * Internal conversion fast path: render into the caller's owned RGBA buffer
    * instead of allocating a second full-resolution copy. Default false keeps
@@ -205,11 +210,10 @@ function defaultFocus(depth: DecodedDepth, min: number, max: number, invert: boo
   return sampleNearness(rawValue, min, max, invert);
 }
 
-// Bilinear depth lookup mapped from image pixel centers to depth pixel
-// coordinates; the map is low resolution, so bilinear upsampling avoids
-// stair-step blur bands.
-function sampleDepth(
-  depth: DecodedDepth,
+// Bilinear lookup on a monochrome plane (depth or matte), mapped from image
+// pixel centers to plane coordinates so low-resolution maps stay smooth.
+function sampleMonochrome(
+  plane: { width: number; height: number; data: Uint8Array | Uint16Array },
   min: number,
   max: number,
   imageW: number,
@@ -218,25 +222,25 @@ function sampleDepth(
   y: number,
   invert: boolean
 ): number {
-  const dw = depth.width;
-  const dh = depth.height;
-  const dx = ((x + 0.5) / imageW) * dw - 0.5;
-  const dy = ((y + 0.5) / imageH) * dh - 0.5;
+  const pw = plane.width;
+  const ph = plane.height;
+  const px = ((x + 0.5) / imageW) * pw - 0.5;
+  const py = ((y + 0.5) / imageH) * ph - 0.5;
   // Clamp the continuous coordinate before splitting into cell and fraction;
   // clamping only the cell index would blend toward the second texel at edges.
-  const cx = Math.max(0, Math.min(dw - 1, dx));
-  const cy = Math.max(0, Math.min(dh - 1, dy));
+  const cx = Math.max(0, Math.min(pw - 1, px));
+  const cy = Math.max(0, Math.min(ph - 1, py));
   const x0 = Math.floor(cx);
   const y0 = Math.floor(cy);
-  const x1 = Math.min(dw - 1, x0 + 1);
-  const y1 = Math.min(dh - 1, y0 + 1);
+  const x1 = Math.min(pw - 1, x0 + 1);
+  const y1 = Math.min(ph - 1, y0 + 1);
   const fx = cx - x0;
   const fy = cy - y0;
-  const data = depth.data;
-  const v00 = sampleNearness(data[y0 * dw + x0], min, max, invert);
-  const v10 = sampleNearness(data[y0 * dw + x1], min, max, invert);
-  const v01 = sampleNearness(data[y1 * dw + x0], min, max, invert);
-  const v11 = sampleNearness(data[y1 * dw + x1], min, max, invert);
+  const data = plane.data;
+  const v00 = sampleNearness(data[y0 * pw + x0], min, max, invert);
+  const v10 = sampleNearness(data[y0 * pw + x1], min, max, invert);
+  const v01 = sampleNearness(data[y1 * pw + x0], min, max, invert);
+  const v11 = sampleNearness(data[y1 * pw + x1], min, max, invert);
   const top = v00 + (v10 - v00) * fx;
   const bottom = v01 + (v11 - v01) * fx;
   return top + (bottom - top) * fy;
@@ -314,6 +318,22 @@ export function applyPortraitBlur(
       Messages.PortraitDepthInvalid(depth.width, depth.height, depthLength, depth.data.length)
     );
   }
+  const matte = options.matte;
+  if (matte !== undefined) {
+    const matteLength = matte.width * matte.height;
+    if (
+      !Number.isInteger(matte.width) ||
+      !Number.isInteger(matte.height) ||
+      matte.width <= 0 ||
+      matte.height <= 0 ||
+      matte.data.length !== matteLength
+    ) {
+      throw new HeicConverterError(
+        'decode_failed',
+        Messages.PortraitMatteInvalid(matte.width, matte.height, matteLength, matte.data.length)
+      );
+    }
+  }
   const inPlace = options.inPlace === true;
   const aperture = options.aperture;
   if (
@@ -342,8 +362,11 @@ export function applyPortraitBlur(
   const step = maxRadius / (MAX_BLUR_LEVELS - 1);
   const { min, max } = depthRange(depth);
   const invert = depth.representation === 'uniform-z';
-  const focus =
-    options.focus !== undefined ? clamp01(options.focus) : defaultFocus(depth, min, max, invert);
+  const hasExplicitFocus = options.focus !== undefined;
+  const focus = hasExplicitFocus
+    ? clamp01(options.focus!)
+    : defaultFocus(depth, min, max, invert);
+  const matteMax = matte ? (matte.bitDepth === 8 ? 255 : 65535) : 1;
 
   // Build blurred pyramid levels for fixed CoC radii step, 2*step, 3*step.
   const levels: SmallLevel[] = [];
@@ -365,8 +388,18 @@ export function applyPortraitBlur(
   for (let y = 0; y < height; y++) {
     for (let x = 0; x < width; x++) {
       const o = (y * width + x) * 4;
-      const disparity = sampleDepth(depth, min, max, width, height, x, y, invert);
-      const radius = strength * Math.abs(disparity - focus) * maxRadius;
+      const disparity = sampleMonochrome(depth, min, max, width, height, x, y, invert);
+      let radius = strength * Math.abs(disparity - focus) * maxRadius;
+      if (matte !== undefined && radius > 0) {
+        const matteAlpha = sampleMonochrome(matte, 0, matteMax, width, height, x, y, false);
+        // Apple's portrait effects matte encodes 1 = foreground subject (keep
+        // sharp), 0 = background. With an explicit focus dragged well behind
+        // the subject, relax matte damping so the subject can blur naturally.
+        const protect = hasExplicitFocus
+          ? matteAlpha * (1 - clamp01((disparity - focus) * 4))
+          : matteAlpha;
+        radius *= 1 - protect;
+      }
       if (radius <= 0) {
         if (!inPlace) {
           out[o] = src[o];
