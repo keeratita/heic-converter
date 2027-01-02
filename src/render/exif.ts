@@ -7,7 +7,7 @@
  * losing metadata always beats emitting a corrupt image.
  */
 
-import type { ExifEdits, ExifEditOptions } from '../types';
+import type { ExifEditSpec } from '../exif-policy';
 
 // The marker preceding the TIFF structure in JPEG APP1: "Exif\0\0".
 const EXIF_MARKER = new Uint8Array([0x45, 0x78, 0x69, 0x66, 0x00, 0x00]);
@@ -301,36 +301,6 @@ export function injectExifIntoPng(png: Uint8Array, exifBlock: Uint8Array): Uint8
 // Rewrites happen in place at the TIFF level (fixed-size fields only); tag
 // creation and relayout are out of scope. Every failure path returns or skips
 // without throwing, matching the injectors' metadata-is-best-effort contract.
-
-/** Strip targets recognised by {@link ExifEditSpec.strip}. */
-export type ExifStripTarget = 'gps' | 'serial';
-
-/** Resolved edit request consumed by {@link editExifBlock}. */
-export interface ExifEditSpec {
-  set?: ExifEdits;
-  strip?: ExifStripTarget[];
-}
-
-/**
- * Merges the user's `exif` option with the `'safe'` preserveExif preset into
- * one edit spec. The strip list is the union of the preset and explicit
- * targets; `set` is passed through. Pure: the input options are never mutated.
- */
-export function resolveExifEdits(options: {
-  exif?: ExifEditOptions;
-  preserveExif?: boolean | 'safe';
-}): ExifEditSpec {
-  const set = options.exif?.set ?? {};
-  const strip = new Set<ExifStripTarget>();
-  if (options.preserveExif === 'safe') {
-    strip.add('gps');
-    strip.add('serial');
-  }
-  for (const target of options.exif?.strip ?? []) {
-    strip.add(target);
-  }
-  return { set, strip: [...strip] };
-}
 
 // Byte width of one TIFF type value; holes/unknown types are undefined.
 const TIFF_TYPE_SIZES = [0, 1, 1, 2, 4, 8, 1, 1, 2, 4, 8, 4, 8];

@@ -27,41 +27,56 @@ export const MAX_NATIVE_DECODE_DIMENSION = 16384;
  */
 export const MAX_NATIVE_DECODE_PIXELS = 64 * 1024 * 1024;
 
-// Per-realm refusal flag, sticky only for an environment-class failure
+// Per-realm refusal state, sticky only for an environment-class failure
 // (missing platform APIs at `initialize()`). Decode-class failures — corrupt
 // file, absurd declared size, transient 2D pressure — are input properties,
 // so `convertHeic` retries them without caching: one bad upload must not cost
 // the page its native acceleration. Success is not cached: there is no
 // pre-decode API that tells a decodable file from a corrupt one.
-let nativeHeicRefused = false;
-let refusedWarned = false;
+const NATIVE_UNAVAILABLE_WARNING =
+  '@keeratita/heic-converter: native HEIC decoding is unavailable in this environment ' +
+  '(missing createImageBitmap or OffscreenCanvas) — conversions will use the bundled ' +
+  'decoder on this page.';
 
-/** @internal Whether this realm has refused native decoding (decoder selection). */
+/** Constructible refusal state: production holds one instance; tests build fresh realms. */
+export interface NativeRefusalState {
+  /** Whether this realm has refused native decoding (decoder selection). */
+  isRefused(): boolean;
+  /**
+   * Records an environment-class native failure so later calls skip the
+   * attempt. The once-only warn is the breadcrumb: without it the page
+   * silently loses the native-first default with nothing naming the cause.
+   */
+  markRefused(): void;
+}
+
+export function createNativeRefusalState(): NativeRefusalState {
+  let refused = false;
+  let warned = false;
+  return {
+    isRefused: (): boolean => refused,
+    markRefused: (): void => {
+      refused = true;
+      if (!warned) {
+        warned = true;
+        // Resolve console.warn at call time (not module load) so hosts/tests
+        // that replace console.warn still observe the breadcrumb.
+        console.warn(NATIVE_UNAVAILABLE_WARNING);
+      }
+    }
+  };
+}
+
+const defaultRefusalState = createNativeRefusalState();
+
+/** @internal Whether the default realm has refused native decoding. */
 export function isNativeHeicRefused(): boolean {
-  return nativeHeicRefused;
+  return defaultRefusalState.isRefused();
 }
 
-/**
- * @internal Record an environment-class native failure so later calls skip
- * the attempt. The once-only warn is the breadcrumb: without it the page
- * silently loses the native-first default with nothing naming the cause.
- */
+/** @internal Record an environment-class native failure for the default realm. */
 export function markNativeHeicRefused(): void {
-  nativeHeicRefused = true;
-  if (!refusedWarned) {
-    refusedWarned = true;
-    console.warn(
-      '@keeratita/heic-converter: native HEIC decoding is unavailable in this environment ' +
-        '(missing createImageBitmap or OffscreenCanvas) — conversions will use the bundled ' +
-        'decoder on this page.'
-    );
-  }
-}
-
-/** @internal Clear the refusal verdict and its breadcrumb (tests only). */
-export function __resetNativeHeicProbe(): void {
-  nativeHeicRefused = false;
-  refusedWarned = false;
+  defaultRefusalState.markRefused();
 }
 
 /**

@@ -6,9 +6,8 @@ import {
   MAX_NATIVE_DECODE_DIMENSION,
   MAX_NATIVE_DECODE_PIXELS,
   NativeHeicDecoder,
-  __resetNativeHeicProbe,
+  createNativeRefusalState,
   isNativeHeicRefused,
-  markNativeHeicRefused,
 } from '../../src/wasm/native';
 
 /**
@@ -39,7 +38,6 @@ const makeCtx = (rgba: Uint8ClampedArray) => ({
 const INPUT = new Uint8Array([0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70]);
 
 beforeEach(() => {
-  __resetNativeHeicProbe();
   bitmaps = [];
   getContextImpl = () => makeCtx(new Uint8ClampedArray(10 * 8 * 4));
   createImageBitmapMock = vi.fn(async () => {
@@ -236,20 +234,35 @@ describe('NativeHeicDecoder', () => {
     expect(Number(dimension![1])).toBe(MAX_NATIVE_DECODE_DIMENSION);
   });
 
-  it('refuses the realm only on mark, warns once, and clears on reset', () => {
+  it('marks a fresh realm once and keeps factory refusal states isolated', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     try {
-      expect(isNativeHeicRefused()).toBe(false);
-      markNativeHeicRefused();
-      markNativeHeicRefused(); // second mark (later conversions) must not repeat the breadcrumb
-      expect(isNativeHeicRefused()).toBe(true);
+      expect(isNativeHeicRefused()).toBe(false); // this static realm stays untouched
+
+      // A freshly reset module realm owns its own default refusal state: the
+      // once-only breadcrumb fires there, and the original realm stays clean.
+      vi.resetModules();
+      const freshModule = await import('../../src/wasm/native');
+      freshModule.markNativeHeicRefused();
+      freshModule.markNativeHeicRefused(); // second mark must not repeat the breadcrumb
+      expect(freshModule.isNativeHeicRefused()).toBe(true);
       expect(warn).toHaveBeenCalledOnce();
       expect(warn.mock.calls[0][0]).toContain('native HEIC decoding is unavailable');
-
-      __resetNativeHeicProbe();
       expect(isNativeHeicRefused()).toBe(false);
-      markNativeHeicRefused(); // fresh realm after reset warns again
+
+      // Independently constructed states do not observe one another.
+      const first = createNativeRefusalState();
+      const second = createNativeRefusalState();
+      expect(first.isRefused()).toBe(false);
+      expect(second.isRefused()).toBe(false);
+      first.markRefused();
+      expect(first.isRefused()).toBe(true);
+      expect(second.isRefused()).toBe(false);
+      expect(freshModule.isNativeHeicRefused()).toBe(true);
       expect(warn).toHaveBeenCalledTimes(2);
+      second.markRefused();
+      expect(second.isRefused()).toBe(true);
+      expect(warn).toHaveBeenCalledTimes(3);
     } finally {
       warn.mockRestore();
     }

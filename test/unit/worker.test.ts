@@ -1,11 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { HeicConverterError } from '../../src/errors';
+import { convertHeicInWorker, convertManyInWorker } from '../../src/worker';
 import {
-  convertHeicInWorker,
-  convertManyInWorker,
-  __semaphoreTestHooks,
-  __resetWorkerPool,
-} from '../../src/worker';
+  defaultMaxWorkers,
+  MAX_PARKED_WORKERS,
+  WorkerPool,
+  workerPool,
+  WORKER_POOL_IDLE_MS
+} from '../../src/worker-pool';
 
 class MockWorker {
   static instances: MockWorker[] = [];
@@ -74,7 +76,7 @@ describe('convertHeicInWorker', () => {
     MockWorker.constructionError = null;
     MockWorker.postError = null;
     // A worker parked by a previous case would be adopted here (same URL).
-    __resetWorkerPool();
+    workerPool.disposeAll();
     globalThis.Worker = MockWorker as unknown as typeof Worker;
   });
 
@@ -820,8 +822,8 @@ describe('convertHeicInWorker', () => {
       }
       await Promise.all(promises);
 
-      const parked = __semaphoreTestHooks.workerSlots.get('/worker.js|classic')?.parked ?? [];
-      expect(parked).toHaveLength(__semaphoreTestHooks.MAX_PARKED_WORKERS);
+      const parked = workerPool.slots.get('/worker.js|classic')?.parked ?? [];
+      expect(parked).toHaveLength(MAX_PARKED_WORKERS);
       expect(MockWorker.instances[0].terminated).toBe(true); // oldest evicted
       expect(MockWorker.instances[1].terminated).toBe(false);
       expect(MockWorker.instances[2].terminated).toBe(false);
@@ -870,47 +872,51 @@ describe('convertHeicInWorker', () => {
   });
 });
 
-// Direct unit tests for the per-URL worker-slot semaphore. These exercise
-// state-machine branches (double release, cancelled/ignored grants) that the
-// public API cannot reach, via the `@internal` test hooks.
-describe('worker slot semaphore (internal hooks)', () => {
-  const { reserveWorkerSlot, workerSlots } = __semaphoreTestHooks;
+// Direct unit tests for the per-URL worker-slot semaphore. These construct
+// fresh WorkerPool instances and exercise state-machine branches (double
+// release, cancelled/ignored grants) that the public API cannot reach.
+describe('worker slot semaphore (WorkerPool)', () => {
   const KEY = 'semaphore-test-key';
+  let pool: WorkerPool;
+
+  beforeEach(() => {
+    pool = new WorkerPool();
+  });
 
   afterEach(() => {
-    __resetWorkerPool();
+    pool.disposeAll();
   });
 
   it('grants immediately when below the cap and prunes the entry when idle', () => {
     let captured: (() => void) | undefined;
-    reserveWorkerSlot(KEY, 1, (release) => {
+    pool.reserve(KEY, 1, (release) => {
       captured = release;
     });
-    expect(workerSlots.get(KEY)?.active).toBe(1);
+    expect(pool.slots.get(KEY)?.active).toBe(1);
 
     captured!();
-    expect(workerSlots.has(KEY)).toBe(false);
+    expect(pool.slots.has(KEY)).toBe(false);
   });
 
   it('is a no-op on double release', () => {
     const releases: Array<() => void> = [];
-    reserveWorkerSlot(KEY, 2, (release) => releases.push(release));
-    reserveWorkerSlot(KEY, 2, (release) => releases.push(release));
-    expect(workerSlots.get(KEY)?.active).toBe(2);
+    pool.reserve(KEY, 2, (release) => releases.push(release));
+    pool.reserve(KEY, 2, (release) => releases.push(release));
+    expect(pool.slots.get(KEY)?.active).toBe(2);
 
     releases[0]();
     releases[0](); // second release must not decrement again
-    expect(workerSlots.get(KEY)?.active).toBe(1);
+    expect(pool.slots.get(KEY)?.active).toBe(1);
   });
 
   it('queues beyond the cap and drains in order', () => {
     const order: number[] = [];
     const releases: Array<() => void> = [];
-    reserveWorkerSlot(KEY, 1, (release) => {
+    pool.reserve(KEY, 1, (release) => {
       order.push(0);
       releases.push(release);
     });
-    reserveWorkerSlot(KEY, 1, (release) => {
+    pool.reserve(KEY, 1, (release) => {
       order.push(1);
       releases.push(release);
     });
@@ -919,43 +925,43 @@ describe('worker slot semaphore (internal hooks)', () => {
     releases[0](); // drains the queued reservation synchronously
     expect(order).toEqual([0, 1]);
     releases[1]();
-    expect(workerSlots.has(KEY)).toBe(false);
+    expect(pool.slots.has(KEY)).toBe(false);
   });
 
   it('drops a queued reservation released before it starts', () => {
     const releases: Array<() => void> = [];
-    reserveWorkerSlot(KEY, 1, (release) => releases.push(release));
-    const releaseQueued = reserveWorkerSlot(KEY, 1, (release) => releases.push(release));
-    expect(workerSlots.get(KEY)?.waiters).toHaveLength(1);
+    pool.reserve(KEY, 1, (release) => releases.push(release));
+    const releaseQueued = pool.reserve(KEY, 1, (release) => releases.push(release));
+    expect(pool.slots.get(KEY)?.waiters).toHaveLength(1);
 
     releaseQueued(); // cancelled while still queued
-    expect(workerSlots.get(KEY)?.waiters).toHaveLength(0);
+    expect(pool.slots.get(KEY)?.waiters).toHaveLength(0);
 
     releases[0](); // queued reservation must not start
     expect(releases).toHaveLength(1);
-    expect(workerSlots.has(KEY)).toBe(false);
+    expect(pool.slots.has(KEY)).toBe(false);
   });
 
   it('tolerates release after its grant was already dequeued', () => {
     let releaseFirst: (() => void) | undefined;
-    reserveWorkerSlot(KEY, 1, (release) => {
+    pool.reserve(KEY, 1, (release) => {
       releaseFirst = release;
     });
-    const releaseQueued = reserveWorkerSlot(KEY, 1, () => {
+    const releaseQueued = pool.reserve(KEY, 1, () => {
       throw new Error('must not start');
     });
-    workerSlots.get(KEY)!.waiters.length = 0; // grant no longer in line
+    pool.slots.get(KEY)!.waiters.length = 0; // grant no longer in line
     expect(() => releaseQueued()).not.toThrow();
-    expect(workerSlots.get(KEY)?.active).toBe(1);
+    expect(pool.slots.get(KEY)?.active).toBe(1);
     releaseFirst!();
   });
 
   it('ignores a grant invoked after its release', () => {
     let started = false;
-    const release = reserveWorkerSlot(KEY, 0, () => {
+    const release = pool.reserve(KEY, 0, () => {
       started = true;
     });
-    const queuedGrant = workerSlots.get(KEY)!.waiters[0];
+    const queuedGrant = pool.slots.get(KEY)!.waiters[0];
 
     release();
     queuedGrant(); // must be ignored
@@ -965,7 +971,7 @@ describe('worker slot semaphore (internal hooks)', () => {
   it('parks a recycled worker and hands it to the next grant', () => {
     const recycledWorkers: Array<Worker | undefined> = [];
     const releases: Array<(recycle?: Worker) => void> = [];
-    reserveWorkerSlot(KEY, 1, (_release, recycled) => {
+    pool.reserve(KEY, 1, (_release, recycled) => {
       recycledWorkers.push(recycled);
       releases.push(_release);
     });
@@ -973,9 +979,9 @@ describe('worker slot semaphore (internal hooks)', () => {
 
     const idle = { terminate: vi.fn() } as unknown as Worker;
     releases[0](idle); // clean exchange → parked, entry kept warm
-    expect(workerSlots.get(KEY)?.parked).toEqual([idle]);
+    expect(pool.slots.get(KEY)?.parked).toEqual([idle]);
 
-    reserveWorkerSlot(KEY, 1, (_release, recycled) => {
+    pool.reserve(KEY, 1, (_release, recycled) => {
       recycledWorkers.push(recycled);
       releases.push(_release);
     });
@@ -987,16 +993,16 @@ describe('worker slot semaphore (internal hooks)', () => {
     vi.useFakeTimers();
     try {
       const releases: Array<(recycle?: Worker) => void> = [];
-      reserveWorkerSlot(KEY, 1, (_release) => {
+      pool.reserve(KEY, 1, (_release) => {
         releases.push(_release);
       });
       const idle = { terminate: vi.fn() } as unknown as Worker;
       releases[0](idle);
-      expect(workerSlots.has(KEY)).toBe(true);
+      expect(pool.slots.has(KEY)).toBe(true);
 
-      vi.advanceTimersByTime(__semaphoreTestHooks.WORKER_POOL_IDLE_MS);
+      vi.advanceTimersByTime(WORKER_POOL_IDLE_MS);
       expect(idle.terminate).toHaveBeenCalledOnce();
-      expect(workerSlots.has(KEY)).toBe(false);
+      expect(pool.slots.has(KEY)).toBe(false);
     } finally {
       vi.useRealTimers();
     }
@@ -1006,25 +1012,25 @@ describe('worker slot semaphore (internal hooks)', () => {
     vi.useFakeTimers();
     try {
       const releases: Array<(recycle?: Worker) => void> = [];
-      reserveWorkerSlot(KEY, 1, (_release) => {
+      pool.reserve(KEY, 1, (_release) => {
         releases.push(_release);
       });
       const idle = { terminate: vi.fn() } as unknown as Worker;
       releases[0](idle);
 
       // Re-engage just before the prune would fire.
-      vi.advanceTimersByTime(__semaphoreTestHooks.WORKER_POOL_IDLE_MS - 1);
-      reserveWorkerSlot(KEY, 1, (_release, recycled) => {
+      vi.advanceTimersByTime(WORKER_POOL_IDLE_MS - 1);
+      pool.reserve(KEY, 1, (_release, recycled) => {
         expect(recycled).toBe(idle);
         releases.push(_release);
       });
-      vi.advanceTimersByTime(__semaphoreTestHooks.WORKER_POOL_IDLE_MS * 2);
+      vi.advanceTimersByTime(WORKER_POOL_IDLE_MS * 2);
       expect(idle.terminate).not.toHaveBeenCalled(); // lease still active
 
       releases[1](idle); // released again → armed again → pruned
-      vi.advanceTimersByTime(__semaphoreTestHooks.WORKER_POOL_IDLE_MS);
+      vi.advanceTimersByTime(WORKER_POOL_IDLE_MS);
       expect(idle.terminate).toHaveBeenCalledOnce();
-      expect(workerSlots.has(KEY)).toBe(false);
+      expect(pool.slots.has(KEY)).toBe(false);
     } finally {
       vi.useRealTimers();
     }
@@ -1033,11 +1039,11 @@ describe('worker slot semaphore (internal hooks)', () => {
   it('a released worker handed to a queued waiter is adopted, not duplicated', () => {
     const adopted: Array<Worker | undefined> = [];
     const releases: Array<(recycle?: Worker) => void> = [];
-    reserveWorkerSlot(KEY, 1, (_release, recycled) => {
+    pool.reserve(KEY, 1, (_release, recycled) => {
       adopted.push(recycled);
       releases.push(_release);
     });
-    reserveWorkerSlot(KEY, 1, (_release, recycled) => {
+    pool.reserve(KEY, 1, (_release, recycled) => {
       adopted.push(recycled);
       releases.push(_release);
     });
@@ -1046,12 +1052,33 @@ describe('worker slot semaphore (internal hooks)', () => {
     const idle = { terminate: vi.fn() } as unknown as Worker;
     releases[0](idle); // frees the slot and parks the worker in one step
     expect(adopted[1]).toBe(idle); // the hand-off went straight to the waiter
-    expect(workerSlots.get(KEY)?.active).toBe(1);
+    expect(pool.slots.get(KEY)?.active).toBe(1);
+  });
+  it('disposeAll terminates parked workers, cancels idle prunes, and clears slots', () => {
+    vi.useFakeTimers();
+    try {
+      const releases: Array<(recycle?: Worker) => void> = [];
+      pool.reserve(KEY, 1, (release) => {
+        releases.push(release);
+      });
+      const idle = { terminate: vi.fn() } as unknown as Worker;
+      releases[0](idle);
+      expect(pool.slots.has(KEY)).toBe(true);
+
+      pool.disposeAll();
+      expect(idle.terminate).toHaveBeenCalledOnce();
+      expect(pool.slots.has(KEY)).toBe(false);
+
+      // The cancelled idle prune must not fire again or act on a stale slot.
+      vi.advanceTimersByTime(WORKER_POOL_IDLE_MS * 2);
+      expect(idle.terminate).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
 describe('defaultMaxWorkers', () => {
-  const { defaultMaxWorkers } = __semaphoreTestHooks;
   let originalNavigator: PropertyDescriptor | undefined;
 
   beforeEach(() => {
@@ -1100,7 +1127,7 @@ describe('convertHeicInWorker - cancellation and output shapes', () => {
     MockWorker.instances.length = 0;
     MockWorker.constructionError = null;
     MockWorker.postError = null;
-    __resetWorkerPool();
+    workerPool.disposeAll();
     globalThis.Worker = MockWorker as unknown as typeof Worker;
   });
 
@@ -1208,7 +1235,7 @@ describe('convertManyInWorker', () => {
     MockWorker.constructionError = null;
     MockWorker.postError = null;
     // Drop slot entries (and their idle-prune timers) left by earlier cases.
-    __resetWorkerPool();
+    workerPool.disposeAll();
     globalThis.Worker = MockWorker as unknown as typeof Worker;
   });
 
@@ -1550,26 +1577,31 @@ describe('worker entry-point validation (main thread)', () => {
   });
 });
 
-describe('reserveWorkerSlot (semaphore)', () => {
+describe('workerPool.reserve (semaphore)', () => {
+  let pool: WorkerPool;
+
+  beforeEach(() => {
+    pool = new WorkerPool();
+  });
+
   afterEach(() => {
-    __resetWorkerPool();
+    pool.disposeAll();
   });
 
   it('cancelling a queued waiter never grants past max', () => {
-    const { reserveWorkerSlot, workerSlots } = __semaphoreTestHooks;
     const key = 'semaphore-cancel-queued';
     const granted: number[] = [];
     const done: Array<() => void> = [];
 
-    const releaseA = reserveWorkerSlot(key, 1, (finish) => {
+    const releaseA = pool.reserve(key, 1, (finish) => {
       granted.push(1);
       done.push(finish);
     });
-    const releaseB = reserveWorkerSlot(key, 1, (finish) => {
+    const releaseB = pool.reserve(key, 1, (finish) => {
       granted.push(2);
       done.push(finish);
     });
-    const releaseC = reserveWorkerSlot(key, 1, (finish) => {
+    const releaseC = pool.reserve(key, 1, (finish) => {
       granted.push(3);
       done.push(finish);
     });
@@ -1586,18 +1618,17 @@ describe('reserveWorkerSlot (semaphore)', () => {
     // entry is collected.
     releaseC();
     expect(granted).toEqual([1, 3]);
-    expect(workerSlots.has(key)).toBe(false);
+    expect(pool.slots.has(key)).toBe(false);
   });
 
   it('release is idempotent', () => {
-    const { reserveWorkerSlot, workerSlots } = __semaphoreTestHooks;
     const key = 'semaphore-idempotent';
     const done: Array<() => void> = [];
-    const release = reserveWorkerSlot(key, 1, (finish) => done.push(finish));
-    expect(workerSlots.get(key)?.active).toBe(1);
+    const release = pool.reserve(key, 1, (finish) => done.push(finish));
+    expect(pool.slots.get(key)?.active).toBe(1);
     release();
     release();
-    expect(workerSlots.get(key)?.active ?? 0).toBe(0);
-    expect(workerSlots.has(key)).toBe(false);
+    expect(pool.slots.get(key)?.active ?? 0).toBe(0);
+    expect(pool.slots.has(key)).toBe(false);
   });
 });

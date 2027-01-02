@@ -39,6 +39,110 @@ export async function initializeDecoder(decoder: IHeicDecoder): Promise<void> {
   }
 }
 
+/** Auxiliary channels decoded from the main input before the decoder is freed. */
+export interface PortraitAuxiliaries {
+  depth: DecodedDepth;
+  matte: DecodedMatte | null;
+}
+
+/**
+ * Decodes the primary image's depth channel and optional portrait-effects
+ * matte from the live decoder. The caller runs this before `free()`; a
+ * container without depth rejects with `no_depth`, and cancellation is
+ * honored between the two calls.
+ */
+export async function decodePortraitAux(
+  decoder: IHeicDecoder,
+  buffer: Uint8Array,
+  signal: AbortSignal | undefined
+): Promise<PortraitAuxiliaries> {
+  // validateConvertOptions already rejected an injected decoder without
+  // decodeDepth; the bundled LibheifDecoder always implements it.
+  const decodeDepth = decoder.decodeDepth!;
+  const depth = await decodeDepth.call(decoder, buffer);
+  throwIfAborted(signal);
+  if (depth === null) {
+    throw new HeicConverterError('no_depth', Messages.NoDepthMap);
+  }
+  let matte: DecodedMatte | null = null;
+  if (typeof decoder.decodeMatte === 'function') {
+    matte = await decoder.decodeMatte(buffer);
+    throwIfAborted(signal);
+  }
+  return { depth, matte };
+}
+
+interface OneShotDecodeRequest<T, D extends IHeicDecoder> {
+  input: HeicInput;
+  options?: DecodeOptions;
+  /** Runs before any input I/O: option validation plus any capability check. */
+  validate: () => void;
+  /** Selects the decoder for this call and states who owns (must free) it. */
+  acquire: () => { decoder: D; owned: boolean };
+  /** The single decode call against the selected decoder. */
+  decode: (
+    decoder: D,
+    bytes: Uint8Array,
+    signal: AbortSignal | undefined,
+    onProgress: ((percent: number) => void) | undefined
+  ) => Promise<T>;
+}
+
+// Injected instances belong to the caller; the library frees only what it
+// created (the same lifecycle contract `convertHeic` follows).
+function selectOneShotDecoder(options?: DecodeOptions): {
+  decoder: IHeicDecoder;
+  owned: boolean;
+} {
+  const injected = options?.decoder;
+  if (injected) {
+    return { decoder: injected, owned: false };
+  }
+  return { decoder: new LibheifDecoder(), owned: true };
+}
+
+// The one owned-decoder session behind every one-shot raw-decode entry point:
+// validate before I/O, abort at each boundary, initialize, call, cancel-before-
+// completion, progress.complete only on success, and guarded free of owned
+// decoders in finally (injected decoders stay the caller's).
+async function runOneShotDecode<T, D extends IHeicDecoder>(
+  request: OneShotDecodeRequest<T, D>
+): Promise<T> {
+  request.validate();
+  const signal = request.options?.signal;
+  throwIfAborted(signal);
+
+  const buffer = await resolveInputBytes(request.input);
+  throwIfAborted(signal);
+
+  const { decoder, owned } = request.acquire();
+  const progress = progressGateFor(request.options?.onProgress);
+
+  try {
+    await initializeDecoder(decoder);
+    throwIfAborted(signal);
+    const result = await request.decode(
+      decoder,
+      buffer,
+      signal,
+      progress ? progress.report : undefined
+    );
+    throwIfAborted(signal);
+    // Aborted decodes must not report completion: check cancellation before
+    // releasing the withheld 100%.
+    progress?.complete();
+    return result;
+  } finally {
+    if (owned) {
+      try {
+        decoder.free();
+      } catch {
+        // Best-effort cleanup; there is nothing actionable if free() fails.
+      }
+    }
+  }
+}
+
 /**
  * Decodes HEIC image data to raw RGBA pixels — the {@link IHeicDecoder.decode}
  * `DecodedImage` contract as a one-shot entry point — without the render and
@@ -87,37 +191,13 @@ export async function decodeHeic(
 ): Promise<DecodedImage> {
   // Validate before any I/O, like every entry point: a bad option surfaces
   // its own code instead of an item-level or wrapped error.
-  validateDecodeOptions(options);
-  const signal = options?.signal;
-  throwIfAborted(signal);
-
-  const buffer = await resolveInputBytes(input);
-  throwIfAborted(signal);
-
-  // Injected instances belong to the caller; the library frees only what it
-  // created (the same lifecycle contract `convertHeic` follows).
-  const injected = options?.decoder;
-  const decoder: IHeicDecoder = injected ?? new LibheifDecoder();
-  const progress = progressGateFor(options?.onProgress);
-
-  try {
-    await initializeDecoder(decoder);
-    throwIfAborted(signal);
-    const decoded = await decoder.decode(buffer, progress ? progress.report : undefined);
-    throwIfAborted(signal);
-    // Aborted decodes must not report completion: check cancellation before
-    // releasing the withheld 100%.
-    progress?.complete();
-    return decoded;
-  } finally {
-    if (!injected) {
-      try {
-        decoder.free();
-      } catch {
-        // Best-effort cleanup; there is nothing actionable if free() fails.
-      }
-    }
-  }
+  return runOneShotDecode({
+    input,
+    options,
+    validate: () => validateDecodeOptions(options),
+    acquire: () => selectOneShotDecoder(options),
+    decode: (decoder, bytes, _signal, onProgress) => decoder.decode(bytes, onProgress)
+  });
 }
 
 /**
@@ -139,37 +219,21 @@ export async function decodeHeicDepth(
   input: HeicInput,
   options?: DecodeOptions
 ): Promise<DecodedDepth | null> {
-  validateDecodeOptions(options);
-  validateDepthCapableDecoder(options?.decoder, Messages.DepthDecoderUnsupported);
-  const signal = options?.signal;
-  throwIfAborted(signal);
-
-  const buffer = await resolveInputBytes(input);
-  throwIfAborted(signal);
-
-  const injected = options?.decoder;
-  const decoder: IHeicDecoder = injected ?? new LibheifDecoder();
-  const progress = progressGateFor(options?.onProgress);
-  // Capability was validated above (including nullish decoder -> fresh
-  // LibheifDecoder); the non-null assertion mirrors convertHeic's portrait path.
-  const decodeDepth = decoder.decodeDepth!;
-
-  try {
-    await initializeDecoder(decoder);
-    throwIfAborted(signal);
-    const depth = await decodeDepth.call(decoder, buffer, progress ? progress.report : undefined);
-    throwIfAborted(signal);
-    progress?.complete();
-    return depth;
-  } finally {
-    if (!injected) {
-      try {
-        decoder.free();
-      } catch {
-        // Best-effort cleanup; there is nothing actionable if free() fails.
-      }
+  return runOneShotDecode({
+    input,
+    options,
+    validate: () => {
+      validateDecodeOptions(options);
+      validateDepthCapableDecoder(options?.decoder, Messages.DepthDecoderUnsupported);
+    },
+    acquire: () => selectOneShotDecoder(options),
+    decode: (decoder, bytes, _signal, onProgress) => {
+      // Capability was validated above (including nullish decoder -> fresh
+      // LibheifDecoder); the non-null assertion mirrors convertHeic's portrait path.
+      const decodeDepth = decoder.decodeDepth!;
+      return decodeDepth.call(decoder, bytes, onProgress);
     }
-  }
+  });
 }
 
 /**
@@ -185,40 +249,19 @@ export async function decodeHeicMatte(
   input: HeicInput,
   options?: DecodeMatteOptions
 ): Promise<DecodedMatte | null> {
-  validateMatteOptions(options);
-  validateMatteCapableDecoder(options?.decoder, Messages.MatteDecoderUnsupported);
-  const signal = options?.signal;
-  throwIfAborted(signal);
-
-  const buffer = await resolveInputBytes(input);
-  throwIfAborted(signal);
-
-  const injected = options?.decoder;
-  const decoder: IHeicDecoder = injected ?? new LibheifDecoder();
-  const progress = progressGateFor(options?.onProgress);
-  const decodeMatte = decoder.decodeMatte!;
-
-  try {
-    await initializeDecoder(decoder);
-    throwIfAborted(signal);
-    const matte = await decodeMatte.call(
-      decoder,
-      buffer,
-      options?.auxType,
-      progress ? progress.report : undefined
-    );
-    throwIfAborted(signal);
-    progress?.complete();
-    return matte;
-  } finally {
-    if (!injected) {
-      try {
-        decoder.free();
-      } catch {
-        // Best-effort cleanup; there is nothing actionable if free() fails.
-      }
+  return runOneShotDecode({
+    input,
+    options,
+    validate: () => {
+      validateMatteOptions(options);
+      validateMatteCapableDecoder(options?.decoder, Messages.MatteDecoderUnsupported);
+    },
+    acquire: () => selectOneShotDecoder(options),
+    decode: (decoder, bytes, _signal, onProgress) => {
+      const decodeMatte = decoder.decodeMatte!;
+      return decodeMatte.call(decoder, bytes, options?.auxType, onProgress);
     }
-  }
+  });
 }
 
 /**
@@ -274,36 +317,17 @@ export async function decodeHeicAll(
   input: HeicInput,
   options?: DecodeAllOptions
 ): Promise<DecodedImage[]> {
-  validateDecodeOptions(options);
-  const signal = options?.signal;
-  throwIfAborted(signal);
-
-  const buffer = await resolveInputBytes(input);
-  throwIfAborted(signal);
-
-  const decoder = new LibheifDecoder();
-  const progress = progressGateFor(options?.onProgress);
-
-  try {
-    await initializeDecoder(decoder);
-    throwIfAborted(signal);
+  return runOneShotDecode<DecodedImage[], LibheifDecoder>({
+    input,
+    options,
+    // No decoder injection: the multi-image surface belongs to
+    // LibheifDecoder and stays libheif-only.
+    validate: () => validateDecodeOptions(options),
+    acquire: () => ({ decoder: new LibheifDecoder(), owned: true }),
     // decodeAll maps each image's 0-100 events into one global percentage;
     // the gate withholds the final 100 until the whole loop succeeds. The
     // signal rides along so the loop can honor cancellation at image
     // boundaries instead of burning the whole container.
-    const images = await decoder.decodeAll(
-      buffer,
-      progress ? progress.report : undefined,
-      signal
-    );
-    throwIfAborted(signal);
-    progress?.complete();
-    return images;
-  } finally {
-    try {
-      decoder.free();
-    } catch {
-      // Best-effort cleanup; there is nothing actionable if free() fails.
-    }
-  }
+    decode: (decoder, bytes, signal, onProgress) => decoder.decodeAll(bytes, onProgress, signal)
+  });
 }

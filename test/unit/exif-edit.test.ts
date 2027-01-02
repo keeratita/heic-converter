@@ -3,7 +3,6 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import {
   EXIF_TAGS,
-  resolveExifEdits,
   editExifBlock as editExifBlockFull,
 } from '../../src/render/exif';
 
@@ -151,50 +150,6 @@ describe('EXIF_TAGS', () => {
     }
     const gpsPointer = entryOf(file.subarray(tiffAt), le, ifd0, EXIF_TAGS.gpsIfd);
     expect(entriesOf(file.subarray(tiffAt), le, gpsPointer.offset).length).toBeGreaterThan(0);
-  });
-});
-
-describe('resolveExifEdits', () => {
-  it('returns an empty no-op spec when nothing is requested', () => {
-    expect(resolveExifEdits({})).toEqual({ set: {}, strip: [] });
-    expect(resolveExifEdits({ preserveExif: false, exif: {} })).toEqual({ set: {}, strip: [] });
-  });
-
-  it('passes set edits through and collects explicit strip targets', () => {
-    const set = { fNumber: 2.8, iso: 400 };
-    const spec = resolveExifEdits({
-      preserveExif: true,
-      exif: { set, strip: ['gps', 'serial'] },
-    });
-    expect(spec.set).toBe(set);
-    expect(spec.strip).toEqual(['gps', 'serial']);
-  });
-
-  it('maps preserveExif "safe" to the gps + serial preset', () => {
-    expect(resolveExifEdits({ preserveExif: 'safe' })).toEqual({
-      set: {},
-      strip: ['gps', 'serial'],
-    });
-  });
-
-  it('unions the safe preset with explicit strip targets without duplicates', () => {
-    expect(
-      resolveExifEdits({ preserveExif: 'safe', exif: { strip: ['serial', 'gps'] } })
-    ).toEqual({ set: {}, strip: ['gps', 'serial'] });
-    expect(resolveExifEdits({ preserveExif: 'safe', exif: { strip: ['gps'] } })).toEqual({
-      set: {},
-      strip: ['gps', 'serial'],
-    });
-  });
-
-  it('never mutates the input options', () => {
-    const options = {
-      preserveExif: 'safe' as const,
-      exif: { set: { make: 'A' }, strip: ['serial' as const] },
-    };
-    const snapshot = JSON.stringify(options);
-    resolveExifEdits(options);
-    expect(JSON.stringify(options)).toBe(snapshot);
   });
 });
 

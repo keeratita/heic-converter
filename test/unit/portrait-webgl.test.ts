@@ -7,7 +7,9 @@ import {
   createPortraitPreview,
   renderPortraitWebGL,
 } from '../../src/render/portrait-webgl';
+import { applyPortraitBlur } from '../../src/render/portrait';
 import type { DecodedDepth, DecodedImage, DecodedMatte } from '../../src/types';
+import { MATTE_FOCUS_RELIEF_FACTOR } from '../../src/render/portrait-optics';
 
 function makeImage(width = 8, height = 8): DecodedImage {
   const data = new Uint8ClampedArray(width * height * 4);
@@ -233,6 +235,80 @@ describe('renderPortraitWebGL', () => {
     expect(gl1.uniform1f).toHaveBeenCalledWith({ name: 'uInvert' }, 0);
   });
 
+  it('anchors the GLSL matte relief factor and CoC terms to the shared optics literal', () => {
+    const gl = makeMockGl();
+    globalThis.OffscreenCanvas = class {
+      width: number;
+      height: number;
+      constructor(w: number, h: number) {
+        this.width = w;
+        this.height = h;
+      }
+      getContext(id: string) {
+        return id === 'webgl2' ? gl : null;
+      }
+    } as unknown as typeof OffscreenCanvas;
+
+    renderPortraitWebGL(makeImage(4, 4), makeDepth(2, 2), {
+      aperture: 2,
+      matte: makeMatte(2, 2, 8),
+    });
+
+    const fragmentSource = gl.shaderSource.mock.calls
+      .map((call) => call[1] as string)
+      .find((source) => source.includes('uniform sampler2D uMatte'));
+    // The GLSL literal must stay an integer-formatted parity pin for the shared
+    // JS factor: changing the constant without updating the shader fails here.
+    expect(MATTE_FOCUS_RELIEF_FACTOR).toBe(4);
+    expect(fragmentSource).toContain('clamp((nearness - uFocus) * 4.0, 0.0, 1.0)');
+    expect(fragmentSource).toContain('uStrength * abs(nearness - uFocus) * uMaxRadius');
+    expect(fragmentSource).toContain('r *= (1.0 - protect)');
+  });
+
+  it('wires shared optical inputs into the WebGL uniforms', () => {
+    const gl = makeMockGl();
+    globalThis.OffscreenCanvas = class {
+      width: number;
+      height: number;
+      constructor(w: number, h: number) {
+        this.width = w;
+        this.height = h;
+      }
+      getContext(id: string) {
+        return id === 'webgl2' ? gl : null;
+      }
+    } as unknown as typeof OffscreenCanvas;
+
+    const image = makeImage(400, 300);
+    renderPortraitWebGL(
+      image,
+      {
+        width: 2,
+        height: 2,
+        bitDepth: 8,
+        data: new Uint8Array([0, 255, 51, 204]),
+        representation: 'uniform-z',
+        scale: { intMinValue: 100, intMaxValue: 300 },
+      },
+      { aperture: 2, focus: 0.25, matte: makeMatte(2, 2, 8) }
+    );
+
+    const uniforms: Record<string, number> = {};
+    for (const [location, value] of gl.uniform1f.mock.calls as Array<
+      [{ name: string }, number]
+    >) {
+      uniforms[location.name] = value;
+    }
+    expect(uniforms.uDepthMin).toBe(100);
+    expect(uniforms.uDepthMax).toBe(300);
+    expect(uniforms.uInvert).toBe(1);
+    expect(uniforms.uHasFocus).toBe(1);
+    expect(uniforms.uFocus).toBe(0.25);
+    expect(uniforms.uStrength).toBeCloseTo((1 / 2 - 1 / 16) / (1 / 1.4 - 1 / 16), 12);
+    expect(uniforms.uMaxRadius).toBeCloseTo(Math.min(400, 300) * 0.008, 12);
+    expect(uniforms.uHasMatte).toBe(1);
+  });
+
   it('returns null on every WebGL initialization failure branch', () => {
     const scenarios: Array<() => unknown> = [
       () => {
@@ -283,16 +359,54 @@ describe('createPortraitPreview', () => {
   it('supports reusable WebGL preview sessions and idempotent dispose', async () => {
     const gl = makeMockGl();
     const canvas = makeMockCanvas((id) => (id === 'webgl2' ? gl : null));
-    const session = await createPortraitPreview(makeImage(4, 4), makeDepth(2, 2), {
+    const depth = makeDepth(2, 2);
+    (depth.data as Uint8Array).fill(128); // constant depth → exact default focus 128/255
+    const session = await createPortraitPreview(makeImage(4, 4), depth, {
       canvas,
       matte: makeMatte(2, 2),
     });
+    const writtenUniforms = (): Record<string, number> => {
+      const values: Record<string, number> = {};
+      for (const [location, value] of gl.uniform1f.mock.calls as Array<
+        [{ name: string }, number]
+      >) {
+        values[location.name] = value;
+      }
+      return values;
+    };
+
     expect(session.renderer).toBe('webgl');
     expect(session.hasMatte).toBe(true);
     expect(session.width).toBe(4);
     expect(session.height).toBe(4);
+
+    gl.uniform1f.mockClear();
     expect(session.render({ aperture: 2.8, focus: 0.7 })).toBe(canvas);
-    expect(gl.drawArrays).toHaveBeenCalledTimes(1);
+    expect(writtenUniforms().uHasFocus).toBe(1);
+    expect(writtenUniforms().uFocus).toBe(0.7);
+
+    // Default-focus renders resolve the session's optics lazily once, then
+    // reuse them across slider updates.
+    gl.uniform1f.mockClear();
+    expect(session.render({ aperture: 2.8 })).toBe(canvas);
+    expect(writtenUniforms().uHasFocus).toBe(0);
+    expect(writtenUniforms().uFocus).toBeCloseTo(128 / 255, 12);
+    gl.uniform1f.mockClear();
+    expect(session.render({ aperture: 2.8 })).toBe(canvas);
+    expect(writtenUniforms().uFocus).toBeCloseTo(128 / 255, 12);
+
+    // f/16 short-circuits before resolving any optics or writing focus/depth
+    // uniforms (only the flip flag and strength are needed by the shader).
+    gl.uniform1f.mockClear();
+    expect(session.render({ aperture: 16 })).toBe(canvas);
+    expect(
+      (gl.uniform1f.mock.calls as Array<[{ name: string }, number]>).map(
+        ([location]) => location.name
+      )
+    ).toEqual(['uFlipY', 'uStrength']);
+    expect(writtenUniforms().uStrength).toBe(0);
+    expect(gl.drawArrays).toHaveBeenCalledTimes(4);
+
     session.dispose();
     session.dispose();
     expect(gl.deleteProgram).toHaveBeenCalledTimes(1);
@@ -303,13 +417,22 @@ describe('createPortraitPreview', () => {
     const canvas = makeMockCanvas((id) => (id === '2d' ? { putImageData } : null));
     // With ImageData absent (Node default).
     delete (globalThis as { ImageData?: unknown }).ImageData;
-    const sessionNoImgData = await createPortraitPreview(makeImage(8, 8), makeDepth(4, 4), {
+    const depth = makeDepth(4, 4);
+    const sessionNoImgData = await createPortraitPreview(makeImage(8, 8), depth, {
       canvas,
     });
     expect(sessionNoImgData.renderer).toBe('pyramid');
     expect(sessionNoImgData.hasMatte).toBe(false);
     sessionNoImgData.render({ aperture: 2 });
-    expect(putImageData).toHaveBeenCalledTimes(1);
+    // Second default-focus render reuses the cached default focus plane.
+    sessionNoImgData.render({ aperture: 2 });
+    expect(putImageData).toHaveBeenCalledTimes(2);
+    // Cached and uncached default-focus renders produce identical pixels.
+    const expected = applyPortraitBlur(makeImage(8, 8), depth, { aperture: 2 });
+    for (const call of putImageData.mock.calls) {
+      const rendered = (call[0] as { data: Uint8ClampedArray }).data;
+      expect(Array.from(rendered)).toEqual(Array.from(expected));
+    }
     sessionNoImgData.dispose();
 
     // With ImageData constructor present.
@@ -320,7 +443,8 @@ describe('createPortraitPreview', () => {
       canvas,
     });
     sessionWithImgData.render({ aperture: 16 });
-    expect(putImageData).toHaveBeenCalledTimes(2);
+    sessionWithImgData.render({ aperture: 2, focus: 0.5 });
+    expect(putImageData).toHaveBeenCalledTimes(4);
 
     // Also verify the public entry facade delegates to the lazy WebGL chunk.
     const fromEntry = await createPortraitPreviewFromEntry(makeImage(4, 4), makeDepth(2, 2), {

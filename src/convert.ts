@@ -1,39 +1,34 @@
 import { LibheifDecoder } from './wasm';
 import { DecoderPool } from './wasm/pool';
 import { batchPoolEligible, pickDecodeStrategy } from './strategy';
-import { initializeDecoder } from './decode';
+import { decodePortraitAux, initializeDecoder } from './decode';
+import type { PortraitAuxiliaries } from './decode';
 import {
+  asRenderEncodeError,
   renderAndEncode,
-  assertEncodeEnvironment,
-  assertEncodeCapability,
-  assertBackgroundColor,
   blobToBase64,
   notifyExifChunkLoadFailure,
   notifyExifStripWithheld,
 } from './render/canvas';
+import { renderPortrait } from './render/portrait-stage';
 import { Messages } from './messages/core';
 import { progressCallbackFor, progressGateFor } from './progress';
 import { HeicConverterError } from './errors';
 import { resolveInputBytes } from './input';
 import { runBoundedBatch } from './batch';
-import {
-  throwIfAborted,
-  formatCarriesExif,
-  validateBatchOptions,
-  validateConcurrency,
-  validateConvertOptions,
-} from './validate';
+import { planExif } from './exif-policy';
+import { assertBrowserAdmission } from './preconditions';
+import { throwIfAborted, validateConcurrency } from './validate';
 import type {
   ConvertItemResult,
   ConvertManyOptions,
   ConvertOptions,
   ConvertResult,
-  DecodedDepth,
   DecodedImage,
-  DecodedMatte,
   HeicInput,
   IHeicDecoder,
   OutputShape,
+  PortraitOptions,
 } from './types';
 import { DEFAULT_QUALITY } from './types';
 import type { WorkerBatchOptions, WorkerConvertOptions } from './worker';
@@ -223,33 +218,20 @@ export async function convertHeic<S extends OutputShape = 'blob'>(
   input: HeicInput,
   options?: ConvertOptions & { output?: S }
 ): Promise<ConvertResult<S>> {
-  // 1. Validate options first so invalid values fail before any I/O or decode.
+  // Admission gates run once here: validate, probe environment and format
+  // capability, parse background, check abort — one ordered module shared by
+  // all entry points so the sequence cannot drift.
+  await assertBrowserAdmission(options, 'single');
+  return convertValidated<S>(input, options);
+}
+
+// The conversion core assumes the admission gates have passed; `convertMany`
+// calls it directly per item so a batch crosses the gates once, not per item.
+async function convertValidated<S extends OutputShape = 'blob'>(
+  input: HeicInput,
+  options?: ConvertOptions & { output?: S }
+): Promise<ConvertResult<S>> {
   const format = options?.to ?? 'jpeg';
-  function rethrowRenderError(error: unknown): never {
-    // Pass library errors through unchanged so their specific code
-    // (invalid_crop, format_unsupported, ...) survives; wrap anything else.
-    if (error instanceof HeicConverterError) {
-      throw error;
-    }
-    throw new HeicConverterError(
-      'render_encode_failed',
-      Messages.RenderEncodeFailed(
-        format,
-        error instanceof Error ? error.message : String(error)
-      ),
-      { cause: error }
-    );
-  }
-  validateConvertOptions(options);
-  // Probe the environment before the expensive WASM load so the error names
-  // the real cause (no canvas), and run the AVIF probe here too — unsupported
-  // engines never pay for a decode (renderAndEncode keeps a defensive
-  // re-check for worker realms).
-  assertEncodeEnvironment();
-  await assertEncodeCapability(format);
-  // The background color's SEMANTIC parse is a pre-decode gate too: an
-  // unparsable CSS color rejects before any decoder work.
-  assertBackgroundColor(options?.background);
   const signal = options?.signal;
   throwIfAborted(signal);
 
@@ -338,21 +320,12 @@ export async function convertHeic<S extends OutputShape = 'blob'>(
     // it is released; the depth plane is an owned copy that survives free().
     // Decoded without progress events so the primary's withheld 100% gate
     // stays monotonic.
-    let decodedDepth: DecodedDepth | null = null;
-    let decodedMatte: DecodedMatte | null = null;
+    let portraitState: { options: PortraitOptions; aux: PortraitAuxiliaries } | null = null;
     if (options?.portrait !== undefined) {
-      // validateConvertOptions already rejected an injected decoder without
-      // decodeDepth; the bundled LibheifDecoder always implements it.
-      const decodeDepth = decoder.decodeDepth!;
-      decodedDepth = await decodeDepth.call(decoder, buffer);
-      throwIfAborted(signal);
-      if (decodedDepth === null) {
-        throw new HeicConverterError('no_depth', Messages.NoDepthMap);
-      }
-      if (typeof decoder.decodeMatte === 'function') {
-        decodedMatte = await decoder.decodeMatte(buffer);
-        throwIfAborted(signal);
-      }
+      portraitState = {
+        options: options.portrait,
+        aux: await decodePortraitAux(decoder, buffer, signal)
+      };
     }
 
     // Pixel data is heap-independent (see LibheifDecoder), so freeing the
@@ -360,91 +333,51 @@ export async function convertHeic<S extends OutputShape = 'blob'>(
     freeDecoder();
     throwIfAborted(signal);
 
-    // `preserveExif` is a `boolean | 'safe'` union; the render stage and the
-    // injection stage expect a boolean, so coerce once here.
-    const preserveExif = options?.preserveExif === true || options?.preserveExif === 'safe';
-
     // 4b. Portrait depth-driven blur runs on stored pixels before orientation,
     // crop, resize, and encode, so the depth map stays aligned with the primary
     // and the existing transform stage handles display geometry. The renderer
     // is a lazy chunk loaded only when the option is requested.
-    if (options?.portrait !== undefined && decodedDepth !== null) {
-      let blurred: Uint8ClampedArray | null = null;
-      if (options.portrait.bokeh === 'disc') {
-        const webglModule = await import('./render/portrait-webgl').catch(() => null);
-        throwIfAborted(signal);
-        if (webglModule) {
-          try {
-            blurred = webglModule.renderPortraitWebGL(
-              { data: decoded.data, width: decoded.width, height: decoded.height },
-              decodedDepth,
-              {
-                aperture: options.portrait.aperture,
-                focus: options.portrait.focus,
-                matte: decodedMatte ?? undefined,
-              }
-            );
-          } catch {
-            blurred = null;
-          }
-        }
-      }
-      if (blurred === null) {
-        let portraitModule: typeof import('./render/portrait');
-        try {
-          portraitModule = await import('./render/portrait');
-        } catch (cause) {
-          throw new HeicConverterError(
-            'module_load_failed',
-            /* v8 ignore next 1 -- hosts reject dynamic imports with Errors; the String(cause) arm is unreproducible */
-            Messages.PortraitChunkLoadFailed(cause instanceof Error ? cause.message : String(cause)),
-            { cause }
-          );
-        }
-        throwIfAborted(signal);
-        try {
-          blurred = portraitModule.applyPortraitBlur(
-            { data: decoded.data, width: decoded.width, height: decoded.height },
-            decodedDepth,
-            // Only library-owned decoders hand us a disposable buffer; an injected
-            // decoder may retain and reuse its DecodedImage across calls.
-            {
-              aperture: options.portrait.aperture,
-              focus: options.portrait.focus,
-              matte: decodedMatte ?? undefined,
-              inPlace: ownsDecoder,
-            }
-          );
-        } catch (error) {
-          rethrowRenderError(error);
-        }
-      }
+    if (portraitState !== null) {
+      const blurred = await renderPortrait({
+        decoded,
+        depth: portraitState.aux.depth,
+        matte: portraitState.aux.matte,
+        portrait: portraitState.options,
+        ownsDecoder,
+        signal,
+        format
+      });
       decoded = { ...decoded, data: blurred };
     }
     throwIfAborted(signal);
 
-    // 4c. Apply EXIF rewrites/strips before render+inject. `'safe'` rides the
-    // same pre-pass with the `{ strip: ['gps', 'serial'] }` preset (merged in
-    // `resolveExifEdits`); a plain `preserveExif: true` without `exif` hits
-    // the same path with an empty spec and keeps the original block. The gate
-    // skips formats whose output never carries the block (`formatCarriesExif`
-    // — webp/svg/avif ignore EXIF), so they never pay the chunk fetch nor
-    // warn about it. STRIP requests fail CLOSED: when the machinery could not
-    // run (chunk fetch failed) or the strip could not be verified (malformed
-    // structure, hostile overlap, incomplete scan), injection is withheld —
-    // shipping no metadata beats shipping unstripped metadata. Set-only
-    // requests keep the documented degrade-to-unedited behavior.
+    // 4c. Apply EXIF rewrites/strips before render+inject. The pre-pass
+    // decision — resolved spec, pre-pass gate and fail-closed strip rule —
+    // comes from one pure policy plan; `'safe'` rides the same pre-pass with
+    // the `{ strip: ['gps', 'serial'] }` preset. The gate skips formats that
+    // never carry the block, so they never pay the chunk fetch nor warn about
+    // it. A plain `preserveExif: true` without edits keeps the original block.
+    // STRIP requests fail CLOSED: when the machinery could not run (chunk
+    // fetch failed) or the strip could not be verified (malformed structure,
+    // hostile overlap, incomplete scan), injection is withheld — shipping no
+    // metadata beats shipping unstripped metadata. Set-only requests keep the
+    // documented degrade-to-unedited behavior. The render stage normalizes
+    // tag 274 through its own shared orientation predicate.
+    const exifPlan = planExif(options, {
+      format,
+      hasExif: Boolean(decoded.exif)
+    });
     let withholdExif = false;
-    if ((preserveExif || options?.exif !== undefined) && decoded.exif && formatCarriesExif(format)) {
+    if (exifPlan.needsPrepass) {
       const exifModule = await import('./render/exif').catch(() => null);
       if (!exifModule) {
         notifyExifChunkLoadFailure();
-        if (options?.preserveExif === 'safe' || (options?.exif?.strip?.length ?? 0) > 0) {
+        if (exifPlan.failClosed) {
           withholdExif = true;
         }
       } else {
-        const spec = exifModule.resolveExifEdits(options);
-        const result = exifModule.editExifBlock(decoded.exif, spec);
+        // needsPrepass implies the decoded image carries an Exif block.
+        const result = exifModule.editExifBlock(decoded.exif!, exifPlan.spec);
         if (result.block !== decoded.exif) {
           decoded = { ...decoded, exif: result.block };
         }
@@ -484,13 +417,13 @@ export async function convertHeic<S extends OutputShape = 'blob'>(
         resizeOptions,
         options?.applyOrientation ?? true,
         options?.crop,
-        preserveExif && !withholdExif,
+        exifPlan.preserve && !withholdExif,
         options?.maxBytes,
         signal,
         ...renderTail
       );
     } catch (error) {
-      rethrowRenderError(error);
+      asRenderEncodeError(error, format);
     }
     // Aborted conversions must not report completion: check cancellation
     // before releasing the withheld 100%.
@@ -547,11 +480,7 @@ export async function convertMany<S extends OutputShape = 'blob'>(
   // Validate the shared options once, up front, so invalid values (and a
   // canvas-less or AVIF-incapable environment) surface their own error code
   // instead of being wrapped in batch_item_failed by the first failing item.
-  validateConvertOptions(options);
-  validateBatchOptions(options);
-  assertEncodeEnvironment();
-  await assertEncodeCapability(options?.to ?? 'jpeg');
-  assertBackgroundColor(options?.background);
+  await assertBrowserAdmission(options, 'batch');
 
   // Keep batch-only knobs out of the per-item options spread.
   const {
@@ -578,7 +507,7 @@ export async function convertMany<S extends OutputShape = 'blob'>(
       async (input, index) => {
         const leased = pool ? pool.acquire() : null;
         try {
-          return await convertHeic<S>(input as HeicInput, {
+          return await convertValidated<S>(input as HeicInput, {
             ...itemOptions,
             ...(leased ? { decoder: leased } : {}),
             // One typeof decision for the whole batch (progressCallbackFor:

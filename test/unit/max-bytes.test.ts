@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { renderAndEncode, __resetAvifProbe } from '../../src/render/canvas';
+import { createAvifCapabilityProbe, renderAndEncode } from '../../src/render/canvas';
 import { validateConvertOptions } from '../../src/validate';
 import { convertHeic, convertMany, convertHeicInWorker, convertManyInWorker } from '../../src/index';
 import { HeicConverterError } from '../../src/errors';
@@ -75,7 +75,6 @@ describe('renderAndEncode maxBytes search', () => {
     originalDocument = global.document;
     originalOffscreenCanvas = global.OffscreenCanvas;
     originalImageData = global.ImageData;
-    __resetAvifProbe();
     toBlobCalls = [];
 
     mockCtx = {
@@ -113,7 +112,6 @@ describe('renderAndEncode maxBytes search', () => {
     global.document = originalDocument;
     global.OffscreenCanvas = originalOffscreenCanvas;
     global.ImageData = originalImageData;
-    __resetAvifProbe();
   });
 
   /**
@@ -250,12 +248,32 @@ describe('renderAndEncode maxBytes search', () => {
 
   it('searches webp and avif like jpeg', async () => {
     for (const format of ['webp', 'avif'] as const) {
-      __resetAvifProbe();
+      toBlobCalls = [];
       installSizeModel((q) => Math.round(2000 * q));
-      const result = await renderAndEncode(createMockDecodedImage(100, 100), format, 0.92, undefined, true, undefined, false, 900);
+      const probe = createAvifCapabilityProbe();
+      const result = await renderAndEncode(
+        createMockDecodedImage(100, 100),
+        format,
+        0.92,
+        undefined,
+        true,
+        undefined,
+        false,
+        900,
+        undefined,
+        { avifProbe: probe }
+      );
       expect(result.size, format).toBeLessThanOrEqual(900);
       expect(result.type, format).toBe(format === 'webp' ? 'image/webp' : 'image/avif');
-      expect(toBlobCalls.length, format).toBeGreaterThan(1);
+      // Only quality-bearing calls are target encodes (the AVIF probe calls
+      // toBlob without a quality argument exactly once, for this fresh probe).
+      const encodes = toBlobCalls.filter((q) => Number.isFinite(q));
+      expect(encodes.length, format).toBeGreaterThan(1);
+      expect(encodes.length, format).toBeLessThanOrEqual(7);
+      expect(encodes[0], format).toBe(0.92);
+      expect(toBlobCalls.length, format).toBe(
+        encodes.length + (format === 'avif' ? 1 : 0)
+      );
     }
   });
 });

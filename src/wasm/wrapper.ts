@@ -116,6 +116,126 @@ function sanitizeDecoderDetail(detail: string): string {
   return cleaned.length > 200 ? `${cleaned.slice(0, 197)}...` : cleaned;
 }
 
+// Copies one packed plane out of the live heap, repacking when the row stride
+// exceeds the row bytes. Shared by the monochrome readers and RGBA `readResult`.
+function copyStridedPlane(
+  heap: Uint8Array,
+  planePtr: number,
+  rowBytes: number,
+  height: number,
+  stride: number
+): Uint8Array {
+  const storage = new Uint8Array(rowBytes * height);
+  if (stride === rowBytes) {
+    storage.set(heap.subarray(planePtr, planePtr + rowBytes * height));
+  } else {
+    for (let y = 0; y < height; y++) {
+      storage.set(heap.subarray(planePtr + y * stride, planePtr + y * stride + rowBytes), y * rowBytes);
+    }
+  }
+  return storage;
+}
+
+// One monochrome result protocol (depth/matte): the header layout is described
+// per channel, while the header walk, error/detail branch, bit-depth bounds
+// check, stride-aware plane copy and 16-bit wrap exist once here.
+interface MonoResultLayout {
+  headerBytes: number;
+  width: number;
+  height: number;
+  bitDepth: number;
+  plane: number;
+  stride: number;
+  error: number;
+  errorLen: number;
+  failedWithDetail: (detail: string, dataByteLength: number) => string;
+  invalidHeader: (
+    width: number,
+    height: number,
+    bitDepth: number,
+    dataByteLength: number
+  ) => string;
+}
+
+const DEPTH_RESULT_LAYOUT: MonoResultLayout = {
+  headerBytes: DEPTH_HEADER_BYTES,
+  width: DEPTH_WIDTH,
+  height: DEPTH_HEIGHT,
+  bitDepth: DEPTH_BIT_DEPTH,
+  plane: DEPTH_PLANE,
+  stride: DEPTH_STRIDE,
+  error: DEPTH_ERROR,
+  errorLen: DEPTH_ERROR_LEN,
+  failedWithDetail: Messages.DepthDecodeFailedWithDetail,
+  invalidHeader: Messages.DepthDecodeHeaderInvalid
+};
+
+const MATTE_RESULT_LAYOUT: MonoResultLayout = {
+  headerBytes: MATTE_HEADER_BYTES,
+  width: MATTE_WIDTH,
+  height: MATTE_HEIGHT,
+  bitDepth: MATTE_BIT_DEPTH,
+  plane: MATTE_PLANE,
+  stride: MATTE_STRIDE,
+  error: MATTE_ERROR,
+  errorLen: MATTE_ERROR_LEN,
+  failedWithDetail: Messages.MatteDecodeFailedWithDetail,
+  invalidHeader: Messages.MatteDecodeHeaderInvalid
+};
+
+interface MonochromeResult {
+  heap: Uint8Array;
+  header: DataView;
+  width: number;
+  height: number;
+  bitDepth: 8 | 16;
+  data: Uint8Array | Uint16Array;
+}
+
+function readMonochromeResult(
+  module: HeicDecoderModule,
+  resultPtr: number,
+  dataByteLength: number,
+  layout: MonoResultLayout
+): MonochromeResult | null {
+  const heap = module.HEAPU8;
+  const header = new DataView(heap.buffer, resultPtr, layout.headerBytes);
+  const width = header.getInt32(layout.width, true);
+  if (width === 0) {
+    const errorPtr = header.getUint32(layout.error, true);
+    const errorLen = header.getUint32(layout.errorLen, true);
+    if (errorPtr === 0 || errorLen === 0) {
+      return null;
+    }
+    const detail = new TextDecoder().decode(heap.subarray(errorPtr, errorPtr + errorLen));
+    // errorPtr/errorLen are both non-zero here, so the decoded detail is
+    // non-empty: the no-detail tail is the no-channel marker above, matching
+    // the C++ `make_*_error` encoding.
+    throw new HeicConverterError(
+      'decode_failed',
+      layout.failedWithDetail(sanitizeDecoderDetail(detail), dataByteLength)
+    );
+  }
+  const height = header.getInt32(layout.height, true);
+  const bitDepth = header.getInt32(layout.bitDepth, true);
+  if (height <= 0 || (bitDepth !== 8 && bitDepth !== 16)) {
+    throw new HeicConverterError(
+      'decode_failed',
+      layout.invalidHeader(width, height, bitDepth, dataByteLength)
+    );
+  }
+  const plane = header.getUint32(layout.plane, true);
+  const stride = header.getUint32(layout.stride, true);
+  const bytesPerSample = bitDepth / 8;
+  const rowBytes = width * bytesPerSample;
+  const storage = copyStridedPlane(heap, plane, rowBytes, height, stride);
+  const data =
+    bitDepth === 16
+      ? new Uint16Array(storage.buffer, storage.byteOffset, width * height)
+      : storage;
+  return { heap, header, width, height, bitDepth: bitDepth as 8 | 16, data };
+}
+
 // Yields a macrotask so `decodeAll()`'s loop lets the event loop breathe
 // between images: progress events paint and input drains mid-container.
 // MessageChannel's port round-trip is a macrotask that is NOT subject to
@@ -136,6 +256,48 @@ function yieldToEventLoop(): Promise<void> {
     };
     channel.port2.postMessage(0);
   });
+}
+
+// Host progress containment shared by the single-call and multi-image loops:
+// installs the C++ slot for ONE synchronous task, clamps percentages, records
+// the first host throw and nulls the slot (so remaining C++ events stop),
+// disables later arms, and restores the previous slot in finally so a
+// re-entrant decode keeps its own callback wired. A boolean sentinel keeps
+// `throw undefined` a real throw.
+interface ProgressTracker {
+  run<T>(emit: ((percent: number) => void) | undefined, task: () => T): T;
+  hasError(): boolean;
+  error(): unknown;
+}
+
+function createProgressTracker(module: HeicDecoderModule): ProgressTracker {
+  let errorSeen = false;
+  let error: unknown;
+  return {
+    run<T>(emit: ((percent: number) => void) | undefined, task: () => T): T {
+      const slot =
+        emit && !errorSeen
+          ? (percent: number): void => {
+              try {
+                emit(clampPercent(percent));
+              } catch (caught) {
+                errorSeen = true;
+                error = caught;
+                module.__progressCb = null;
+              }
+            }
+          : null;
+      const previousProgressCb = module.__progressCb ?? null;
+      module.__progressCb = slot;
+      try {
+        return task();
+      } finally {
+        module.__progressCb = previousProgressCb;
+      }
+    },
+    hasError: (): boolean => errorSeen,
+    error: (): unknown => error
+  };
 }
 
 export class LibheifDecoder implements IHeicDecoder {
@@ -345,26 +507,10 @@ export class LibheifDecoder implements IHeicDecoder {
       throw new HeicConverterError('decode_failed', Messages.DecoderFreedDuringDecode);
     }
 
-    // Contain host progress throws (they must never reach the C++ boundary)
-    // and normalize to the documented [0, 100] range. A throw disables this
-    // decode's remaining events — the containment the embind path gave with
-    // its per-call callback — so exactly one error is ever recorded (the
-    // slot dies on the first throw; a re-entrant decode() wires its own
-    // callback via save/restore). `throw undefined` is still a throw: the
-    // sentinel is a boolean, not a value test.
-    let progressErrorSeen = false;
-    let progressError: unknown;
-    const wrappedProgress = onProgress
-      ? (percent: number): void => {
-          try {
-            onProgress(clampPercent(percent));
-          } catch (error) {
-            progressErrorSeen = true;
-            progressError = error;
-            module.__progressCb = null;
-          }
-        }
-      : null;
+    // Contain host progress throws before the C++ boundary via the shared
+    // tracker (clamped percentages, first throw wins, slot dies on throw; a
+    // re-entrant decode() gets its own callback through install/restore).
+    const progress = createProgressTracker(module);
 
     let decoded: T;
     let inputPtr = 0;
@@ -373,17 +519,9 @@ export class LibheifDecoder implements IHeicDecoder {
       const uploaded = this.uploadInput(module, data);
       inputPtr = uploaded.inputPtr;
 
-      // The progress slot is installed and consumed within ONE synchronous
-      // task: the single JS thread serializes decodes sharing the module, so
-      // events never interleave, and save/restore keeps a host callback that
-      // re-enters `decode()` wired to its own events.
-      const previousProgressCb = module.__progressCb ?? null;
-      module.__progressCb = wrappedProgress;
-      try {
-        resultPtr = invoke(module, inputPtr, uploaded.input.byteLength);
-      } finally {
-        module.__progressCb = previousProgressCb;
-      }
+      resultPtr = progress.run(onProgress, () =>
+        invoke(module, inputPtr, uploaded.input.byteLength)
+      );
 
       if (resultPtr === 0) {
         // C++ returns 0 only when even the result allocation failed — a
@@ -395,7 +533,6 @@ export class LibheifDecoder implements IHeicDecoder {
     } catch (error) {
       throw this.typedDecodeFailure(error, data.byteLength);
     } finally {
-      module.__progressCb = null;
       // Release the library's resources. On a faulted module these calls can
       // trap again — the module is being discarded, so cleanup failure must
       // never replace the typed error in flight.
@@ -411,9 +548,9 @@ export class LibheifDecoder implements IHeicDecoder {
       }
     }
 
-    if (progressErrorSeen) {
+    if (progress.hasError()) {
       // Decode succeeded but the host callback threw — report it with cause.
-      throw progressCallbackError(progressError);
+      throw progressCallbackError(progress.error());
     }
     return decoded;
   }
@@ -426,48 +563,11 @@ export class LibheifDecoder implements IHeicDecoder {
     resultPtr: number,
     dataByteLength: number
   ): DecodedDepth | null {
-    const heap = module.HEAPU8;
-    const header = new DataView(heap.buffer, resultPtr, DEPTH_HEADER_BYTES);
-    const width = header.getInt32(DEPTH_WIDTH, true);
-    if (width === 0) {
-      const errorPtr = header.getUint32(DEPTH_ERROR, true);
-      const errorLen = header.getUint32(DEPTH_ERROR_LEN, true);
-      if (errorPtr === 0 || errorLen === 0) {
-        return null;
-      }
-      const detail = new TextDecoder().decode(heap.subarray(errorPtr, errorPtr + errorLen));
-      // errorPtr/errorLen are both non-zero here, so the decoded detail is
-      // non-empty: the no-detail tail is the no-depth marker above, matching
-      // the C++ `make_depth_error` encoding.
-      throw new HeicConverterError(
-        'decode_failed',
-        Messages.DepthDecodeFailedWithDetail(sanitizeDecoderDetail(detail), dataByteLength)
-      );
+    const core = readMonochromeResult(module, resultPtr, dataByteLength, DEPTH_RESULT_LAYOUT);
+    if (core === null) {
+      return null;
     }
-    const height = header.getInt32(DEPTH_HEIGHT, true);
-    const bitDepth = header.getInt32(DEPTH_BIT_DEPTH, true);
-    if (height <= 0 || (bitDepth !== 8 && bitDepth !== 16)) {
-      throw new HeicConverterError(
-        'decode_failed',
-        Messages.DepthDecodeHeaderInvalid(width, height, bitDepth, dataByteLength)
-      );
-    }
-    const plane = header.getUint32(DEPTH_PLANE, true);
-    const stride = header.getUint32(DEPTH_STRIDE, true);
-    const bytesPerSample = bitDepth / 8;
-    const rowBytes = width * bytesPerSample;
-    const storage = new Uint8Array(rowBytes * height);
-    if (stride === rowBytes) {
-      storage.set(heap.subarray(plane, plane + rowBytes * height));
-    } else {
-      for (let y = 0; y < height; y++) {
-        storage.set(heap.subarray(plane + y * stride, plane + y * stride + rowBytes), y * rowBytes);
-      }
-    }
-    const data =
-      bitDepth === 16
-        ? new Uint16Array(storage.buffer, storage.byteOffset, width * height)
-        : storage;
+    const { heap, header, width, height, bitDepth, data } = core;
     const decoded: DecodedDepth = { width, height, bitDepth, data };
 
     const rep = header.getInt32(DEPTH_REPRESENTATION, true);
@@ -504,45 +604,11 @@ export class LibheifDecoder implements IHeicDecoder {
     resultPtr: number,
     dataByteLength: number
   ): DecodedMatte | null {
-    const heap = module.HEAPU8;
-    const header = new DataView(heap.buffer, resultPtr, MATTE_HEADER_BYTES);
-    const width = header.getInt32(MATTE_WIDTH, true);
-    if (width === 0) {
-      const errorPtr = header.getUint32(MATTE_ERROR, true);
-      const errorLen = header.getUint32(MATTE_ERROR_LEN, true);
-      if (errorPtr === 0 || errorLen === 0) {
-        return null;
-      }
-      const detail = new TextDecoder().decode(heap.subarray(errorPtr, errorPtr + errorLen));
-      throw new HeicConverterError(
-        'decode_failed',
-        Messages.MatteDecodeFailedWithDetail(sanitizeDecoderDetail(detail), dataByteLength)
-      );
+    const core = readMonochromeResult(module, resultPtr, dataByteLength, MATTE_RESULT_LAYOUT);
+    if (core === null) {
+      return null;
     }
-    const height = header.getInt32(MATTE_HEIGHT, true);
-    const bitDepth = header.getInt32(MATTE_BIT_DEPTH, true);
-    if (height <= 0 || (bitDepth !== 8 && bitDepth !== 16)) {
-      throw new HeicConverterError(
-        'decode_failed',
-        Messages.MatteDecodeHeaderInvalid(width, height, bitDepth, dataByteLength)
-      );
-    }
-    const plane = header.getUint32(MATTE_PLANE, true);
-    const stride = header.getUint32(MATTE_STRIDE, true);
-    const bytesPerSample = bitDepth / 8;
-    const rowBytes = width * bytesPerSample;
-    const storage = new Uint8Array(rowBytes * height);
-    if (stride === rowBytes) {
-      storage.set(heap.subarray(plane, plane + rowBytes * height));
-    } else {
-      for (let y = 0; y < height; y++) {
-        storage.set(heap.subarray(plane + y * stride, plane + y * stride + rowBytes), y * rowBytes);
-      }
-    }
-    const data =
-      bitDepth === 16
-        ? new Uint16Array(storage.buffer, storage.byteOffset, width * height)
-        : storage;
+    const { heap, header, width, height, bitDepth, data } = core;
     const auxTypePtr = header.getUint32(MATTE_AUX_TYPE, true);
     const auxTypeLen = header.getUint32(MATTE_AUX_TYPE_LEN, true);
     const auxType =
@@ -595,14 +661,8 @@ export class LibheifDecoder implements IHeicDecoder {
     // stride-aware row copies otherwise (the copy budget the old C++ side
     // paid before handing JS an array).
     const rowBytes = width * 4;
-    const pixels = new Uint8ClampedArray(rowBytes * height);
-    if (stride === rowBytes) {
-      pixels.set(heap.subarray(plane, plane + rowBytes * height));
-    } else {
-      for (let y = 0; y < height; y++) {
-        pixels.set(heap.subarray(plane + y * stride, plane + y * stride + rowBytes), y * rowBytes);
-      }
-    }
+    const copy = copyStridedPlane(heap, plane, rowBytes, height, stride);
+    const pixels = new Uint8ClampedArray(copy.buffer, copy.byteOffset, copy.length);
     const decoded: DecodedImage = { width, height, data: pixels };
     if (orientation > 1) {
       decoded.orientation = orientation;
@@ -712,11 +772,12 @@ export class LibheifDecoder implements IHeicDecoder {
         );
       }
 
-      // A boolean sentinel, not a value test: a host callback that throws
-      // `undefined` must still trip the contract (recorded once, reported
-      // after the loop, and never re-armed).
-      let progressErrorSeen = false;
-      let progressError: unknown;
+      // The shared tracker carries the boolean sentinel (`throw undefined`
+      // still trips), clamps percentages and stops arming callbacks once the
+      // host throws. After a host throw `progress.run()` builds no slot for
+      // every later image, so the callback is never re-armed container-wide.
+      const progress = createProgressTracker(module);
+      const hostProgress = onProgress;
       const results: DecodedImage[] = [];
       let payloadBytes = 0;
       for (let index = 0; index < count; index++) {
@@ -730,34 +791,14 @@ export class LibheifDecoder implements IHeicDecoder {
             throw new HeicConverterError('aborted', Messages.Aborted);
           }
         }
-        // The progress slot is installed and consumed within ONE synchronous
-        // task per image (same reasoning as `decode()`): save/restore keeps a
-        // host callback that re-enters the wrapper wired to its own events.
-        // After a host throw the slot stays uninstalled for the remaining
-        // images, so the callback is never re-armed container-wide.
-        const previousProgressCb = module.__progressCb ?? null;
-        module.__progressCb =
-          onProgress && !progressErrorSeen
-            ? (percent: number): void => {
-                try {
-                  // Image i's 0-100 maps into the global [i, i+1)/count band.
-                  onProgress((index * 100 + clampPercent(percent)) / count);
-                } catch (error) {
-                  // The slot dies on the first throw, so exactly one error is
-                  // ever recorded here — and later images install no callback
-                  // at all (the gate above), container-wide.
-                  progressErrorSeen = true;
-                  progressError = error;
-                  module.__progressCb = null;
-                }
-              }
-            : null;
-        let resultPtr = 0;
-        try {
-          resultPtr = module._heic_decode_at(inputPtr, uploaded.input.byteLength, index);
-        } finally {
-          module.__progressCb = previousProgressCb;
-        }
+        // Image i's 0-100 maps into the global [i, i+1)/count band; the slot
+        // is installed and consumed within ONE synchronous task per image.
+        const resultPtr = progress.run(
+          hostProgress
+            ? (percent) => hostProgress((index * 100 + percent) / count)
+            : undefined,
+          () => module._heic_decode_at(inputPtr, uploaded.input.byteLength, index)
+        );
         if (resultPtr === 0) {
           // C++ returns 0 only when even the result allocation failed — a
           // broken module, same class as a trap. TypeError (not a
@@ -817,9 +858,9 @@ export class LibheifDecoder implements IHeicDecoder {
         }
       }
 
-      if (progressErrorSeen) {
+      if (progress.hasError()) {
         // Every image decoded but the host callback threw — report it with cause.
-        throw progressCallbackError(progressError);
+        throw progressCallbackError(progress.error());
       }
       return results;
     } catch (error) {
