@@ -862,4 +862,16 @@ describe('convertMany - AbortSignal', () => {
     expect((results[0] as { ok: boolean }).ok).toBe(true);
     expect((results[1] as { ok: boolean }).ok).toBe(false);
   });
+
+  it('crosses the admission gates once per batch, not per item', async () => {
+    const inputs = [new Uint8Array([1]), new Uint8Array([2]), new Uint8Array([3])];
+
+    await convertMany(inputs, { to: 'webp', background: '#000', concurrency: 3 });
+
+    expect(mockState.assertEncodeEnvironmentMock).toHaveBeenCalledTimes(1);
+    expect(mockState.assertEncodeCapabilityMock).toHaveBeenCalledTimes(1);
+    expect(mockState.assertEncodeCapabilityMock).toHaveBeenCalledWith('webp');
+    expect(mockState.assertBackgroundColorMock).toHaveBeenCalledTimes(1);
+    expect(mockState.assertBackgroundColorMock).toHaveBeenCalledWith('#000');
+  });
 });

@@ -26,10 +26,11 @@ const isCI = !!process.env.CI;
 // 2026-12-21 pre-Portrait: ESM 2,357 B raw / 1,064 gz, CJS 2,607 B raw /
 // 1,055 gz; after Portrait depth (`decodeHeicDepth` facade method + types,
 // no eager implementation): ESM 2,282 B raw / 877 gz, CJS 2,419 B / 878 gz —
-// more than 10× smaller than the pre-refactor 31,220/33,276 B raw and
-// 11,470/11,505 gz (the 10× test: budget ≤ 33,500 / 10 and gzip ≤ 1,150).
-// `EAGER_GZ_BUDGET_BYTES` pins the gzip axis too; the raw budget alone would
-// let a whitespace-friendly refactor hide a gzip regression.
+// roughly 10× smaller than the pre-refactor 31,220/33,276 B raw and
+// 11,470/11,505 gz (raw budget ≤ 3,350 ≈ 10.8×; gzip budget 1,200 ≈ 9.6× on
+// the pre-matte measurement below). `EAGER_GZ_BUDGET_BYTES` pins the gzip
+// axis too; the raw budget alone would let a whitespace-friendly refactor
+// hide a gzip regression.
 // History (recorded before the facade refactor): 33_000 (render options + strip
 // withhold), 32_000 (Live Photo wrappers), 31_500 (EXIF editing),
 // 28_500 (decodeAll hardening), 27_500 (decodeHeicAll), 25_500 (decodeHeic),
@@ -473,6 +474,41 @@ describe.skipIf(!isBuilt && !isCI)('bundle boundaries (requires npm run build)',
       firstDecodeFiles.has(chunkFile('portrait-webgl')),
       'the WebGL Portrait bokeh renderer must stay out of the default first-decode closure'
     ).toBe(false);
+    // Shared portrait optics lives in an anonymous `chunk-*` module (both
+    // renderers import it), so guard it by its exported binding rather than a
+    // prefix: moving the model onto the convert static graph fails here.
+    const opticsChunk = readdirSync(DIST).find(
+      (name) =>
+        name.endsWith('.mjs') &&
+        /export\{[^}]*resolvePortraitOptics/.test(readFileSync(`${DIST}/${name}`, 'utf8'))
+    );
+    expect(opticsChunk, 'expected a shared portrait-optics chunk in dist/').toBeTruthy();
+    const firstDecodeOptics = [...firstDecodeFiles].filter((file) =>
+      readFileSync(`${DIST}/${file}`, 'utf8').includes('resolvePortraitOptics')
+    );
+    expect(
+      firstDecodeOptics,
+      'the shared portrait-optics chunk must stay out of the default first-decode closure'
+    ).toEqual([]);
+    // Shared validation modules consult only the pure EXIF predicates; the
+    // conversion-only edit plan (planExif/resolveExifEdits) must stay out of
+    // the raw-decode and worker validation closures.
+    for (const relativePath of ['validate.ts', 'strategy.ts', 'render/canvas.ts']) {
+      const source = readFileSync(
+        fileURLToPath(new URL(`../../src/${relativePath}`, import.meta.url)),
+        'utf8'
+      );
+      expect(
+        source,
+        `${relativePath} imports exif-policy; use exif-rules for shared predicates`
+      ).not.toMatch(/from\s+['"](?:\.\/|\.\.\/)exif-policy['"]/);
+    }
+    for (const entryChunk of [chunkFile('decode'), chunkFile('worker')]) {
+      for (const file of staticGraph(entryChunk, ESM_DEP).keys()) {
+        const source = readFileSync(`${DIST}/${file}`, 'utf8');
+        expect(source, `${file} carries EXIF edit-plan code`).not.toMatch(/failClosed|planExif/);
+      }
+    }
     const firstDecode =
       [...firstDecodeFiles].reduce((n, f) => n + gzOf(f), 0) + gzOf(glue) + gzOf('heic-decoder.wasm');
     expect(

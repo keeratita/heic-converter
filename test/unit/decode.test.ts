@@ -474,4 +474,25 @@ describe('decodeHeicAll', () => {
     await decodeHeicAll(new Uint8Array([1]), { signal: controller.signal });
     expect(mockState.decoderInstances[0].decodeAll.mock.calls[0][2]).toBe(controller.signal);
   });
+
+  it('ignores a runtime-injected decoder and always owns a fresh LibheifDecoder', async () => {
+    // DecodeAllOptions has no decoder field, but unsound callers could still
+    // pass one; the multi-image surface must ignore it and own its instance.
+    const injected = {
+      initialize: vi.fn(async () => undefined),
+      decode: vi.fn(),
+      decodeAll: vi.fn(),
+      free: vi.fn(),
+    };
+
+    const images = await decodeHeicAll(new Uint8Array([1]), { decoder: injected } as never);
+
+    expect(images).toHaveLength(2);
+    expect(mockState.decoderInstances).toHaveLength(1);
+    expect(mockState.decoderInstances[0].decodeAll).toHaveBeenCalledTimes(1);
+    expect(mockState.decoderInstances[0].free).toHaveBeenCalledTimes(1);
+    expect(injected.initialize).not.toHaveBeenCalled();
+    expect(injected.decodeAll).not.toHaveBeenCalled();
+    expect(injected.free).not.toHaveBeenCalled();
+  });
 });

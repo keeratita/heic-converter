@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   expectRejectedUpFront,
   mockState,
@@ -17,7 +17,6 @@ import {
   rationalOf,
 } from './helpers/exif-block';
 import { EXIF_TAGS } from '../../src/render/exif';
-import { __resetExifStripWithheldWarning } from '../../src/render/canvas';
 
 vi.mock('../../src/render/canvas', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../src/render/canvas')>();
@@ -382,7 +381,10 @@ describe('convertHeic - exif option validation', () => {
 describe('convertHeic - exif pre-pass before render', () => {
   beforeEach(() => {
     resetConvertMocks();
-    __resetExifStripWithheldWarning();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
   });
 
   it('applies set edits and strips before render, passing a shallow copy with nine positional args', async () => {
@@ -543,31 +545,17 @@ describe('convertHeic - exif pre-pass before render', () => {
     );
   });
 
-  it('fails closed when a strip cannot be verified (incomplete scan)', async () => {
-    // One unknown-type tag makes the scan incomplete: the strip cannot be
-    // verified, so injection is withheld rather than shipping the unstripped
-    // block — the privacy contract fails closed.
-    const built = buildExif({
-      ifd0: {
-        entries: [
-          { tag: 0x1234, type: 13, count: 1 },
-          POINTER(EXIF_TAGS.exifIfd, 'exif'),
-          POINTER(EXIF_TAGS.gpsIfd, 'gps'),
-        ],
-      },
-      exif: { entries: [ASCII(EXIF_TAGS.bodySerialNumber, 'SERIAL-1', 12)] },
-      gps: { entries: [SHORT(1, 2)] },
-    });
-    const decoded = decodedWithBlock(built.block);
-    resetConvertMocks({ decodeImpl: async () => decoded });
+  it('treats a falsy injected exif value as absent', async () => {
+    const decoded = decodedWithBlock(buildExif(richSpec()).block);
+    const noExif = { ...decoded, exif: null as unknown as Uint8Array };
+    resetConvertMocks({ decodeImpl: async () => noExif });
 
-    await convertHeic(INPUT, { preserveExif: 'safe' });
+    await expect(convertHeic(INPUT, { preserveExif: 'safe' })).resolves.toBeInstanceOf(Blob);
 
     const args = mockState.renderAndEncodeMock.mock.calls[0] as unknown[];
     expect(args).toHaveLength(9);
-    expect(args[6]).toBe(false); // withheld
-    const passed = args[0] as typeof decoded;
-    expect(passed.exif).toBe(decoded.exif); // unedited, just not injected
+    expect(args[0]).toBe(noExif); // no pre-pass copy for a phantom block
+    expect(args[6]).toBe(true); // preserve gate on, no phantom strip withhold
   });
 
   it('warns once per realm when a structural strip refusal withholds injection', async () => {
@@ -590,6 +578,8 @@ describe('convertHeic - exif pre-pass before render', () => {
     expect((warn.mock.calls[0] as string[])[0]).toMatch(/strip could not be verified/);
     for (const call of mockState.renderAndEncodeMock.mock.calls) {
       expect((call as unknown[])[6]).toBe(false); // both conversions withheld
+      const passed = call[0] as typeof decoded;
+      expect(passed.exif).toBe(decoded.exif); // unedited, just not injected
     }
   });
 

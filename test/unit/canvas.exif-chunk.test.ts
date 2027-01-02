@@ -6,12 +6,11 @@ vi.mock('../../src/render/exif', () => {
   throw new Error('Failed to fetch dynamically imported module .../dist/exif-XXXX.js');
 });
 
-import {
-  renderAndEncode,
-  __resetExifChunkWarning,
-  notifyExifChunkLoadFailure,
-} from '../../src/render/canvas';
+import type * as CanvasModule from '../../src/render/canvas';
 import { CANVAS_JPEG, decodedImageWithExif } from './helpers/exif-fixtures';
+
+let renderAndEncode: typeof CanvasModule.renderAndEncode;
+let notifyExifChunkLoadFailure: typeof CanvasModule.notifyExifChunkLoadFailure;
 
 /** A failed lazy `./exif` import degrades to "no metadata", like the other fail-safe paths. */
 describe('renderAndEncode - preserveExif when the EXIF chunk cannot be loaded', () => {
@@ -19,7 +18,7 @@ describe('renderAndEncode - preserveExif when the EXIF chunk cannot be loaded', 
   let originalOffscreenCanvas: typeof OffscreenCanvas;
   let originalImageData: typeof ImageData;
 
-  beforeEach(() => {
+  beforeEach(async () => {
     originalDocument = global.document;
     originalOffscreenCanvas = global.OffscreenCanvas;
     originalImageData = global.ImageData;
@@ -47,6 +46,10 @@ describe('renderAndEncode - preserveExif when the EXIF chunk cannot be loaded', 
         this.data = new Uint8ClampedArray(w * h * 4);
       }
     } as unknown as typeof ImageData;
+    // Each test is a fresh realm: a new module instance starts with clean
+    // one-shot warning closures (no reset hook exists).
+    vi.resetModules();
+    ({ renderAndEncode, notifyExifChunkLoadFailure } = await import('../../src/render/canvas'));
   });
 
   afterEach(() => {
@@ -67,7 +70,6 @@ describe('renderAndEncode - preserveExif when the EXIF chunk cannot be loaded', 
   it('warns once that metadata was dropped, so a bad deploy is not silent success', async () => {
     // The equivalent worker failure surfaces as `worker_load_failed`; without
     // this, "no EXIF because the chunk 404s" looks like "no EXIF in the file".
-    __resetExifChunkWarning();
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     await renderAndEncode(decodedImageWithExif(), 'jpeg', 0.9, undefined, false, undefined, true);
     await renderAndEncode(decodedImageWithExif(), 'jpeg', 0.9, undefined, false, undefined, true);
@@ -80,7 +82,6 @@ describe('renderAndEncode - preserveExif when the EXIF chunk cannot be loaded', 
     // `convertHeic`'s edit pre-pass and `withExif` both report the same
     // missing chunk through this gate: whichever fails first, the conversion
     // must not warn twice for the same unavailable chunk.
-    __resetExifChunkWarning();
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     notifyExifChunkLoadFailure();
     await renderAndEncode(decodedImageWithExif(), 'jpeg', 0.9, undefined, false, undefined, true);

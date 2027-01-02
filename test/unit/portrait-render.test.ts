@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import { applyPortraitBlur } from '../../src/render/portrait';
+import {
+  resolvePortraitDefaultFocus,
+  resolvePortraitOptics,
+} from '../../src/render/portrait-optics';
 import { HeicConverterError } from '../../src/errors';
 import { meanRgbDiff } from './helpers/pixel-diff';
 import type { DecodedDepth, DepthRepresentation } from '../../src/types';
@@ -178,6 +182,72 @@ describe('applyPortraitBlur behavior', () => {
     const near = meanRgbDiff(image.data, out, image.width, (x) => x >= 27);
     expect(far).toBeGreaterThan(0.5);
     expect(far).toBeGreaterThan(near * 3);
+  });
+
+  it('caches the default focus without changing uniform-z scale or matte semantics', () => {
+    const image = makeImage(32, 24);
+    // uniform-z scaled integer depth: larger stored value = farther.
+    const depth: DecodedDepth = {
+      width: 4,
+      height: 2,
+      bitDepth: 8,
+      data: new Uint8Array([80, 80, 80, 120, 120, 150, 200, 200]),
+      representation: 'uniform-z',
+      scale: { intMinValue: 10, intMaxValue: 200 },
+    };
+    const matte = {
+      width: 4,
+      height: 2,
+      bitDepth: 8 as const,
+      data: new Uint8Array([0, 255, 255, 128, 0, 255, 64, 0]),
+      auxType: 'urn:com:apple:photo:2018:aux:portraiteffectsmatte',
+    };
+    const aperture = 1.4;
+    // The 8-sample 10th-percentile raw value is 80; uniform-z inverts it onto
+    // the scale [10, 200] → focus = 1 - (80 - 10) / (200 - 10).
+    const defaultFocus = resolvePortraitDefaultFocus(depth);
+    expect(defaultFocus).toBeCloseTo(1 - 70 / 190, 12);
+
+    const reference = applyPortraitBlur(image, depth, { aperture, matte });
+    const cached = applyPortraitBlur(image, depth, {
+      aperture,
+      matte,
+      resolvedDefaultFocus: defaultFocus,
+    });
+    expect(Array.from(cached)).toEqual(Array.from(reference));
+
+    const defaultOptics = resolvePortraitOptics(
+      depth,
+      { resolvedDefaultFocus: defaultFocus },
+      image,
+      0.006
+    );
+    expect(defaultOptics.focus).toBe(defaultFocus);
+    expect(defaultOptics.hasExplicitFocus).toBe(false);
+
+    // Explicit focus wins over a supplied cached plane, and still applies the
+    // relaxed explicit-focus matte damping rather than default protection.
+    const explicit = applyPortraitBlur(image, depth, {
+      aperture,
+      matte,
+      focus: 0.2,
+      resolvedDefaultFocus: 0.95,
+    });
+    const explicitReference = applyPortraitBlur(image, depth, {
+      aperture,
+      matte,
+      focus: 0.2,
+    });
+    expect(Array.from(explicit)).toEqual(Array.from(explicitReference));
+    const explicitOptics = resolvePortraitOptics(
+      depth,
+      { focus: 0.2, resolvedDefaultFocus: 0.95 },
+      image,
+      0.006
+    );
+    expect(explicitOptics.focus).toBe(0.2);
+    expect(explicitOptics.hasExplicitFocus).toBe(true);
+    expect(meanAbsDiff(explicit, reference)).toBeGreaterThan(0);
   });
 
   it('inverts uniform-z (larger stored value = farther) for focus and blur', () => {

@@ -3,10 +3,10 @@ import {
   renderAndEncode,
   canEncodeAvif,
   assertEncodeCapability,
-  __resetAvifProbe,
+  createAvifCapabilityProbe,
   AVIF_INDETERMINATE_COOLDOWN_MS,
 } from '../../src/render/canvas';
-import type { DecodedImage } from '../../src/types';
+import type { DecodedImage, ImageFormat } from '../../src/types';
 
 interface MockCanvasObject {
   width: number;
@@ -21,12 +21,33 @@ const decodedImage = (width: number, height: number): DecodedImage => ({
   data: new Uint8ClampedArray(width * height * 4).fill(255),
 });
 
+let probe: ReturnType<typeof createAvifCapabilityProbe>;
+
+const encode = (
+  image: DecodedImage,
+  format: ImageFormat,
+  quality = 0.92
+): Promise<Blob> =>
+  renderAndEncode(
+    image,
+    format,
+    quality,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    { avifProbe: probe }
+  );
+
 // AVIF encoding is not universal, and a naive implementation would silently emit
 // PNG (the spec's fallback for unknown types), so the module probes once with a
 // 1×1 canvas encode and rejects with `format_unsupported` instead. The cached
 // verdict is tri-state — `true` for real bytes, `false` only for a definitive
-// refusal, `undefined` when indeterminate — and only `=== false` denies. Every
-// test resets the cache.
+// refusal, `undefined` when indeterminate — and only `=== false` denies. Each
+// test builds a fresh probe instance through the capture seam; only the
+// default-wrapper test exercises the production singleton.
 describe('renderAndEncode - AVIF capability probe', () => {
   let mockCtx: {
     putImageData: ReturnType<typeof vi.fn>;
@@ -50,7 +71,7 @@ describe('renderAndEncode - AVIF capability probe', () => {
     originalDocument = global.document;
     originalOffscreenCanvas = global.OffscreenCanvas;
     originalImageData = global.ImageData;
-    __resetAvifProbe();
+    probe = createAvifCapabilityProbe();
 
     mockCtx = {
       putImageData: vi.fn(),
@@ -99,11 +120,10 @@ describe('renderAndEncode - AVIF capability probe', () => {
     global.document = originalDocument;
     global.OffscreenCanvas = originalOffscreenCanvas;
     global.ImageData = originalImageData;
-    __resetAvifProbe();
   });
 
   it('encodes AVIF when the canvas supports it, probing once and encoding with quality', async () => {
-    const blob = await renderAndEncode(decodedImage(100, 80), 'avif', 0.92);
+    const blob = await encode(decodedImage(100, 80), 'avif', 0.92);
 
     expect(blob.type).toBe('image/avif');
     // Call 1: probe (no quality); call 2: target encode with quality.
@@ -120,7 +140,7 @@ describe('renderAndEncode - AVIF capability probe', () => {
       callback(new Blob(['fake'], { type: 'image/png' }));
     };
 
-    const error = await renderAndEncode(decodedImage(100, 80), 'avif', 0.92).catch((e) => e);
+    const error = await encode(decodedImage(100, 80), 'avif', 0.92).catch((e) => e);
 
     expect(error).toMatchObject({ code: 'format_unsupported' });
     expect(error.message).toContain('avif');
@@ -139,11 +159,11 @@ describe('renderAndEncode - AVIF capability probe', () => {
     // `render_encode_failed`.
     toBlobImpl = (_index, callback) => callback(null);
 
-    const error = await renderAndEncode(decodedImage(100, 80), 'avif', 0.92).catch((e) => e);
+    const error = await encode(decodedImage(100, 80), 'avif', 0.92).catch((e) => e);
     expect(error).toMatchObject({ code: 'render_encode_failed' });
     // Probe canvas + target canvas: the refusal cache was never set.
     expect(createdCanvases).toHaveLength(2);
-    expect(await canEncodeAvif()).not.toBe(false);
+    expect(await probe.canEncode()).not.toBe(false);
   });
 
   it('treats a throwing probe canvas as indeterminate; the same throw surfaces at encode time', async () => {
@@ -154,15 +174,15 @@ describe('renderAndEncode - AVIF capability probe', () => {
       throw new Error('NotSupportedError');
     };
 
-    const error = await renderAndEncode(decodedImage(100, 80), 'avif', 0.92).catch((e) => e);
+    const error = await encode(decodedImage(100, 80), 'avif', 0.92).catch((e) => e);
     expect(error).toBeInstanceOf(Error);
     expect(error.message).toContain('NotSupportedError');
-    expect(await canEncodeAvif()).not.toBe(false);
+    expect(await probe.canEncode()).not.toBe(false);
   });
 
   it('caches the probe across conversions', async () => {
-    await renderAndEncode(decodedImage(100, 80), 'avif', 0.92);
-    await renderAndEncode(decodedImage(50, 50), 'avif', 0.92);
+    await encode(decodedImage(100, 80), 'avif', 0.92);
+    await encode(decodedImage(50, 50), 'avif', 0.92);
 
     // One probe canvas total + two target canvases.
     expect(createdCanvases).toHaveLength(3);
@@ -171,7 +191,7 @@ describe('renderAndEncode - AVIF capability probe', () => {
   });
 
   it('never probes for other formats', async () => {
-    await renderAndEncode(decodedImage(100, 80), 'jpeg', 0.92);
+    await encode(decodedImage(100, 80), 'jpeg', 0.92);
 
     expect(createdCanvases).toHaveLength(1);
     expect(toBlobCalls).toEqual([{ type: 'image/jpeg', quality: 0.92 }]);
@@ -186,7 +206,7 @@ describe('renderAndEncode - AVIF capability probe', () => {
       callback(new Blob(['blobby'], { type: effective ?? 'image/png' }));
     };
 
-    const error = await renderAndEncode(decodedImage(100, 80), 'avif', 0.92).catch((e) => e);
+    const error = await encode(decodedImage(100, 80), 'avif', 0.92).catch((e) => e);
     expect(error).toMatchObject({ code: 'format_unsupported' });
   });
 
@@ -197,7 +217,7 @@ describe('renderAndEncode - AVIF capability probe', () => {
         // Wedged engine: the `toBlob` callback never fires (backgrounded tab,
         // memory pressure). The deadline must unblock the probe.
       };
-      const first = canEncodeAvif();
+      const first = probe.canEncode();
       await vi.advanceTimersByTimeAsync(5000);
       // Indeterminate, not `false`: every awaiter of the wedged probe must not
       // be told the browser cannot encode AVIF.
@@ -207,7 +227,7 @@ describe('renderAndEncode - AVIF capability probe', () => {
       // passes, a healthy next probe succeeds.
       toBlobImpl = (_index, callback) => callback(new Blob(['ok'], { type: 'image/avif' }));
       await vi.advanceTimersByTimeAsync(AVIF_INDETERMINATE_COOLDOWN_MS + 1);
-      expect(await canEncodeAvif()).toBe(true);
+      expect(await probe.canEncode()).toBe(true);
       expect(toBlobCalls.filter((call) => call.type === 'image/avif')).toHaveLength(2);
     } finally {
       vi.useRealTimers();
@@ -220,20 +240,20 @@ describe('renderAndEncode - AVIF capability probe', () => {
       toBlobImpl = () => {
         // Wedged engine, same as above — the first call pays the 5s window.
       };
-      const first = canEncodeAvif();
+      const first = probe.canEncode();
       await vi.advanceTimersByTimeAsync(5000);
       expect(await first).toBeUndefined();
 
       // Inside the cooldown: no re-probe (each costs a starved window) and
       // no denial (only `=== false` denies).
       toBlobImpl = (_index, callback) => callback(new Blob(['ok'], { type: 'image/avif' }));
-      expect(await canEncodeAvif()).toBeUndefined();
-      expect(await canEncodeAvif()).toBeUndefined();
+      expect(await probe.canEncode()).toBeUndefined();
+      expect(await probe.canEncode()).toBeUndefined();
       expect(toBlobCalls.filter((call) => call.type === 'image/avif')).toHaveLength(1);
 
       // Past the cooldown the engine gets a fresh chance.
       await vi.advanceTimersByTimeAsync(AVIF_INDETERMINATE_COOLDOWN_MS + 1);
-      expect(await canEncodeAvif()).toBe(true);
+      expect(await probe.canEncode()).toBe(true);
       expect(toBlobCalls.filter((call) => call.type === 'image/avif')).toHaveLength(2);
     } finally {
       vi.useRealTimers();
@@ -241,15 +261,15 @@ describe('renderAndEncode - AVIF capability probe', () => {
   });
 
   it('caches a definitive probe result (no re-probing on repeated calls)', async () => {
-    await canEncodeAvif();
-    await canEncodeAvif();
+    await probe.canEncode();
+    await probe.canEncode();
     expect(toBlobCalls).toHaveLength(1);
   });
 
   it('assertEncodeCapability gates avif up-front and passes other formats through', async () => {
     toBlobImpl = (_index, callback) => callback(new Blob(['x'], { type: 'image/png' }));
 
-    const error = await assertEncodeCapability('avif').catch((e) => e);
+    const error = await assertEncodeCapability('avif', probe).catch((e) => e);
     expect(error).toMatchObject({ code: 'format_unsupported' });
     expect(await assertEncodeCapability('jpeg')).toBeUndefined();
     // A non-`avif` format never triggers a probe; only the rejected `avif` call did.
@@ -264,12 +284,22 @@ describe('renderAndEncode - AVIF capability probe', () => {
       toBlobImpl = () => {
         // Wedged engine: no callback, no rejection.
       };
-      const check = assertEncodeCapability('avif');
+      const check = assertEncodeCapability('avif', probe);
       await vi.advanceTimersByTimeAsync(5000);
       expect(await check).toBeUndefined();
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('default realm wrapper reports true and gates non-avif without probing', async () => {
+    // One call through the production singleton covers the default-probe path
+    // and the default argument of assertEncodeCapability; no reset needed in
+    // this file because every other test injects its own probe instance.
+    expect(await assertEncodeCapability('jpeg')).toBeUndefined();
+    expect(toBlobCalls).toHaveLength(0);
+    expect(await canEncodeAvif()).toBe(true);
+    expect(toBlobCalls).toHaveLength(1);
   });
 
   it('does not cache a canvas-creation failure as unsupported', async () => {
@@ -278,13 +308,13 @@ describe('renderAndEncode - AVIF capability probe', () => {
     (global.document.createElement as ReturnType<typeof vi.fn>).mockImplementationOnce(() => {
       throw new Error('canvas allocation failed');
     });
-    expect(await canEncodeAvif()).toBeUndefined();
+    expect(await probe.canEncode()).toBeUndefined();
 
     // Indeterminate starts the cooldown; the re-probe happens once it passes.
     vi.useFakeTimers();
     try {
       await vi.advanceTimersByTimeAsync(AVIF_INDETERMINATE_COOLDOWN_MS + 1);
-      expect(await canEncodeAvif()).toBe(true);
+      expect(await probe.canEncode()).toBe(true);
     } finally {
       vi.useRealTimers();
     }

@@ -767,6 +767,70 @@ describe('LibheifDecoder (mocked glue)', () => {
       expect(mockState.state.module.__progressCb).toBeNull();
     });
 
+    it('restores a pre-existing progress slot after decode', async () => {
+      // A re-entrant outer decode leaves its callback in the slot; this decode
+      // must save/restore it rather than clearing it on exit.
+      mockState.state.decode.mockReturnValue({
+        width: 1,
+        height: 1,
+        data: new Uint8Array([0, 0, 0, 255]),
+      });
+      const outerSlot = vi.fn();
+      mockState.state.module.__progressCb = outerSlot;
+      let installed: unknown = null;
+      mockState.state.heicDecode.mockImplementation((ptr: number, len: number) => {
+        installed = mockState.state.module.__progressCb;
+        return mockState.state.defaultHeicDecode(ptr, len);
+      });
+
+      const decoder = new LibheifDecoder();
+      await decoder.initialize();
+      await decoder.decode(new Uint8Array([1]), vi.fn());
+
+      expect(installed).toBeInstanceOf(Function);
+      expect(installed).not.toBe(outerSlot);
+      expect(mockState.state.module.__progressCb).toBe(outerSlot);
+      expect(outerSlot).not.toHaveBeenCalled();
+    });
+
+    it('keeps the outer progress slot wired across a nested synchronous decode', async () => {
+      mockState.state.decode.mockReturnValue({
+        width: 1,
+        height: 1,
+        data: new Uint8Array([0, 0, 0, 255]),
+      });
+      const outerDecoder = new LibheifDecoder();
+      const innerDecoder = new LibheifDecoder();
+      await outerDecoder.initialize();
+      await innerDecoder.initialize();
+
+      const outerEvents: number[] = [];
+      const innerEvents: number[] = [];
+      let outerSlot: unknown;
+      let restoredAfterInner: unknown;
+      let calls = 0;
+      mockState.state.heicDecode.mockImplementation((ptr: number, len: number) => {
+        calls += 1;
+        if (calls === 1) {
+          outerSlot = mockState.state.module.__progressCb;
+          (mockState.state.module.__progressCb as (p: number) => void)(10);
+          void innerDecoder.decode(new Uint8Array([2]), (p) => innerEvents.push(p));
+          restoredAfterInner = mockState.state.module.__progressCb;
+          (mockState.state.module.__progressCb as (p: number) => void)(20);
+          return mockState.state.defaultHeicDecode(ptr, len);
+        }
+        (mockState.state.module.__progressCb as (p: number) => void)(30);
+        return mockState.state.defaultHeicDecode(ptr, len);
+      });
+
+      await outerDecoder.decode(new Uint8Array([1]), (p) => outerEvents.push(p));
+
+      expect(outerEvents).toEqual(expect.arrayContaining([10, 20]));
+      expect(innerEvents).toEqual([30]);
+      expect(restoredAfterInner).toBe(outerSlot);
+      expect(mockState.state.module.__progressCb).toBeNull();
+    });
+
     it('should deliver the full event sequence in order', async () => {
       mockState.state.decode.mockImplementation(
         (_data: Uint8Array, fire: (percent: number) => void) => {

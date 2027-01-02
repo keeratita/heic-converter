@@ -15,7 +15,14 @@
  */
 import { HeicConverterError } from '../errors';
 import { Messages } from '../messages/core';
-import { PORTRAIT_MAX_APERTURE, PORTRAIT_MIN_APERTURE } from '../validate';
+import {
+  MATTE_FOCUS_RELIEF_FACTOR,
+  portraitStrength,
+  resolvePortraitDefaultFocus,
+  resolvePortraitOptics,
+  validatePortraitPlanes
+} from './portrait-optics';
+import type { PortraitOptics } from './portrait-optics';
 import type { DecodedDepth, DecodedImage, DecodedMatte } from '../types';
 
 export interface PortraitWebGLOptions {
@@ -122,7 +129,7 @@ float cocRadius(vec2 uv, float nearness) {
   if (uHasMatte > 0.5 && r > 0.0) {
     float m = matteAlpha(uv);
     float protect = uHasFocus > 0.5
-      ? m * (1.0 - clamp((nearness - uFocus) * 4.0, 0.0, 1.0))
+      ? m * (1.0 - clamp((nearness - uFocus) * ${MATTE_FOCUS_RELIEF_FACTOR.toFixed(1)}, 0.0, 1.0))
       : m;
     r *= (1.0 - protect);
   }
@@ -178,60 +185,6 @@ void main() {
 }
 `;
 
-function clamp01(value: number): number {
-  return value < 0 ? 0 : value > 1 ? 1 : value;
-}
-
-function apertureStrength(aperture: number): number {
-  if (
-    typeof aperture !== 'number' ||
-    !Number.isFinite(aperture) ||
-    aperture < PORTRAIT_MIN_APERTURE ||
-    aperture > PORTRAIT_MAX_APERTURE
-  ) {
-    throw new HeicConverterError(
-      'invalid_input',
-      Messages.PortraitInvalid(aperture, PORTRAIT_MIN_APERTURE, PORTRAIT_MAX_APERTURE)
-    );
-  }
-  return clamp01(
-    (1 / aperture - 1 / PORTRAIT_MAX_APERTURE) /
-      (1 / PORTRAIT_MIN_APERTURE - 1 / PORTRAIT_MAX_APERTURE)
-  );
-}
-
-function depthRange(depth: DecodedDepth): { min: number; max: number } {
-  const scale = depth.scale;
-  if (
-    scale?.intMinValue !== undefined &&
-    scale.intMaxValue !== undefined &&
-    scale.intMaxValue > scale.intMinValue
-  ) {
-    return { min: scale.intMinValue, max: scale.intMaxValue };
-  }
-  return { min: 0, max: depth.bitDepth === 8 ? 255 : 65535 };
-}
-
-function defaultFocus(depth: DecodedDepth, min: number, max: number, invert: boolean): number {
-  const maxRaw = depth.bitDepth === 8 ? 255 : 65535;
-  const hist = new Uint32Array(maxRaw + 1);
-  for (let i = 0; i < depth.data.length; i++) {
-    hist[depth.data[i]]++;
-  }
-  const target = depth.data.length * (invert ? 0.1 : 0.9);
-  let cum = 0;
-  let raw = maxRaw;
-  for (let i = 0; i < hist.length; i++) {
-    cum += hist[i];
-    if (cum >= target) {
-      raw = i;
-      break;
-    }
-  }
-  const norm = clamp01((raw - min) / (max - min));
-  return invert ? 1 - norm : norm;
-}
-
 function packMonochrome(plane: { width: number; height: number; bitDepth: 8 | 16; data: Uint8Array | Uint16Array }): Uint8Array {
   const count = plane.width * plane.height;
   const packed = new Uint8Array(count * 2);
@@ -260,48 +213,6 @@ function createCanvas(width: number, height: number): HTMLCanvasElement | Offscr
     return canvas;
   }
   return null;
-}
-
-function validateInputs(image: DecodedImage, depth: DecodedDepth, matte?: DecodedMatte): void {
-  const { width, height } = image;
-  if (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0) {
-    throw new HeicConverterError('render_encode_failed', Messages.InvalidDimensions(width, height));
-  }
-  const expected = width * height * 4;
-  if (image.data.length !== expected) {
-    throw new HeicConverterError(
-      'render_encode_failed',
-      Messages.DataLengthMismatch(expected, width, height, image.data.length)
-    );
-  }
-  const depthLen = depth.width * depth.height;
-  if (
-    !Number.isInteger(depth.width) ||
-    !Number.isInteger(depth.height) ||
-    depth.width <= 0 ||
-    depth.height <= 0 ||
-    depth.data.length !== depthLen
-  ) {
-    throw new HeicConverterError(
-      'decode_failed',
-      Messages.PortraitDepthInvalid(depth.width, depth.height, depthLen, depth.data.length)
-    );
-  }
-  if (matte !== undefined) {
-    const matteLen = matte.width * matte.height;
-    if (
-      !Number.isInteger(matte.width) ||
-      !Number.isInteger(matte.height) ||
-      matte.width <= 0 ||
-      matte.height <= 0 ||
-      matte.data.length !== matteLen
-    ) {
-      throw new HeicConverterError(
-        'decode_failed',
-        Messages.PortraitMatteInvalid(matte.width, matte.height, matteLen, matte.data.length)
-      );
-    }
-  }
 }
 
 interface GlState {
@@ -483,25 +394,32 @@ function drawGl(
   image: DecodedImage,
   depth: DecodedDepth,
   options: { aperture: number; focus?: number },
-  flipY: boolean
+  flipY: boolean,
+  getDefaultOptics?: () => PortraitOptics
 ): void {
   const { gl, uniforms } = state;
-  const { min, max } = depthRange(depth);
-  const invert = depth.representation === 'uniform-z';
-  const hasFocus = options.focus !== undefined;
-  const focus = hasFocus ? clamp01(options.focus!) : defaultFocus(depth, min, max, invert);
-  const strength = apertureStrength(options.aperture);
-  const maxRadius = Math.max(2, Math.min(image.width, image.height) * MAX_BLUR_RADIUS_FRACTION);
+  const strength = portraitStrength(options.aperture);
 
   gl.viewport(0, 0, image.width, image.height);
   gl.uniform1f(uniforms.uFlipY, flipY ? 1 : 0);
-  gl.uniform1f(uniforms.uDepthMin, min);
-  gl.uniform1f(uniforms.uDepthMax, max);
-  gl.uniform1f(uniforms.uInvert, invert ? 1 : 0);
-  gl.uniform1f(uniforms.uHasFocus, hasFocus ? 1 : 0);
-  gl.uniform1f(uniforms.uFocus, focus);
   gl.uniform1f(uniforms.uStrength, strength);
-  gl.uniform1f(uniforms.uMaxRadius, maxRadius);
+  if (strength <= 0) {
+    // The shader returns the unblurred center pixel at f/16 without reading
+    // any other uniform (and without paying for the default-focus histogram).
+    gl.drawArrays(gl.TRIANGLES, 0, 6);
+    return;
+  }
+  const optics =
+    options.focus === undefined && getDefaultOptics !== undefined
+      ? getDefaultOptics()
+      : resolvePortraitOptics(depth, { focus: options.focus }, image, MAX_BLUR_RADIUS_FRACTION);
+
+  gl.uniform1f(uniforms.uDepthMin, optics.min);
+  gl.uniform1f(uniforms.uDepthMax, optics.max);
+  gl.uniform1f(uniforms.uInvert, optics.invert ? 1 : 0);
+  gl.uniform1f(uniforms.uHasFocus, optics.hasExplicitFocus ? 1 : 0);
+  gl.uniform1f(uniforms.uFocus, optics.focus);
+  gl.uniform1f(uniforms.uMaxRadius, optics.maxRadius);
   gl.drawArrays(gl.TRIANGLES, 0, 6);
 }
 
@@ -524,8 +442,8 @@ export function renderPortraitWebGL(
   depth: DecodedDepth,
   options: PortraitWebGLOptions
 ): Uint8ClampedArray | null {
-  validateInputs(image, depth, options.matte);
-  const strength = apertureStrength(options.aperture);
+  validatePortraitPlanes(image, depth, options.matte);
+  const strength = portraitStrength(options.aperture);
   if (strength <= 0) {
     return new Uint8ClampedArray(image.data);
   }
@@ -562,7 +480,7 @@ export async function createPortraitPreview(
   options?: PortraitPreviewOptions
 ): Promise<PortraitPreviewSession> {
   const matte = options?.matte;
-  validateInputs(image, depth, matte);
+  validatePortraitPlanes(image, depth, matte);
   const canvas = options?.canvas ?? createCanvas(image.width, image.height);
   if (!canvas) {
     throw new HeicConverterError('unsupported_environment', Messages.CanvasUnsupported);
@@ -576,6 +494,13 @@ export async function createPortraitPreview(
   const pyramidRenderer = glState
     ? null
     : (await import('./portrait')).applyPortraitBlur;
+  // Correlated WebGL session state: default optics (including the default
+  // focus histogram) are resolved lazily only on the first default-focus
+  // render above strength zero, then reused across slider updates.
+  const glSession = glState
+    ? { glState, defaultOptics: null as PortraitOptics | null }
+    : null;
+  let cachedDefaultFocus: number | null = null;
   let disposed = false;
 
   const renderPyramid2d = (renderOptions: PortraitPreviewRenderOptions): void => {
@@ -586,6 +511,11 @@ export async function createPortraitPreview(
     if (!ctx) {
       throw new HeicConverterError('render_encode_failed', Messages.ContextUnavailable);
     }
+    let resolvedDefaultFocus: number | undefined;
+    if (renderOptions.focus === undefined && portraitStrength(renderOptions.aperture) > 0) {
+      resolvedDefaultFocus =
+        cachedDefaultFocus ??= resolvePortraitDefaultFocus(depth);
+    }
     const pixels = pyramidRenderer!(
       { data: image.data, width: image.width, height: image.height },
       depth,
@@ -593,6 +523,7 @@ export async function createPortraitPreview(
         aperture: renderOptions.aperture,
         focus: renderOptions.focus,
         matte,
+        resolvedDefaultFocus,
       }
     );
     const imageData =
@@ -609,11 +540,18 @@ export async function createPortraitPreview(
   return {
     width: image.width,
     height: image.height,
-    renderer: glState ? 'webgl' : 'pyramid',
+    renderer: glSession ? 'webgl' : 'pyramid',
     hasMatte: matte !== undefined,
     render(renderOptions: PortraitPreviewRenderOptions): HTMLCanvasElement | OffscreenCanvas {
-      if (glState) {
-        drawGl(glState, image, depth, renderOptions, true);
+      if (glSession) {
+        drawGl(glSession.glState, image, depth, renderOptions, true, () =>
+          (glSession.defaultOptics ??= resolvePortraitOptics(
+            depth,
+            {},
+            image,
+            MAX_BLUR_RADIUS_FRACTION
+          ))
+        );
       } else {
         renderPyramid2d(renderOptions);
       }

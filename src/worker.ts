@@ -10,8 +10,10 @@ import { WorkerMessages } from './messages/worker';
 import { clampPercent, progressCallbackFor, progressGateFor } from './progress';
 import { HeicConverterError } from './errors';
 import { runBoundedBatch } from './batch';
-import { validateBatchOptions, validateConvertOptions, MAX_BATCH_CONCURRENCY } from './validate';
-import { assertBackgroundColor } from './render/canvas';
+import { assertWorkerAdmission } from './preconditions';
+import { defaultMaxWorkers, workerPool } from './worker-pool';
+import type { WorkerReleaser } from './worker-pool';
+import { MAX_BATCH_CONCURRENCY } from './validate';
 
 // Worker-only option validators live here, not in `./validate`: that module is
 // eager, so a validator reading a `WorkerMessages` string there would drag
@@ -110,167 +112,20 @@ interface ReceivedStats {
   staleProgress?: number;
 }
 
-function defaultMaxWorkers(): number {
-  const cores =
-    typeof navigator !== 'undefined' && typeof navigator.hardwareConcurrency === 'number'
-      ? navigator.hardwareConcurrency
-      : 4;
-  return Math.max(1, Math.min(cores, 8));
-}
-
-// Per-workerUrl concurrency + reuse: calls beyond the cap queue, so a batch
-// cannot spawn unbounded workers. A clean `ok: true` worker is parked
-// (listeners detached) and adopted by the next grant instead of paying boot
-// again; anything less clean is terminated, so a faulted module never serves
-// the next item. An idle slot keeps parked workers warm for
-// `WORKER_POOL_IDLE_MS`, then terminates them and drops the entry.
-const workerSlots = new Map<
-  string,
-  { active: number; waiters: Array<() => void>; parked: Worker[]; idleTimer?: ReturnType<typeof setTimeout> }
->();
-
-// How long an idle slot may keep parked workers alive before terminating them.
-const WORKER_POOL_IDLE_MS = 5000;
-
-// Parked workers per URL cap: each keeps a grown WASM heap alive for
-// `WORKER_POOL_IDLE_MS`, so beyond a couple the memory cost outweighs the
-// boot saved. Oldest evicted first.
-const MAX_PARKED_WORKERS = 2;
+// Per-workerUrl concurrency + reuse lives in the constructible WorkerPool:
+// calls beyond the cap queue, a clean `ok: true` worker is parked (listeners
+// detached) and adopted by the next grant, and anything less clean terminates.
+// The transport closes over one shared production pool; direct semaphore
+// tests build fresh `WorkerPool` instances while transport tests dispose the
+// shared pool in `beforeEach` via `disposeAll()`.
 
 // Monotonic per-page request id; replies echo it (see `CorrelatedMessage`).
 let nextRequestId = 1;
 
-// Hands the lease back; a `recycle` worker is parked for the next grant.
-type WorkerReleaser = (recycle?: Worker) => void;
-
-function reserveWorkerSlot(
-  key: string,
-  max: number,
-  start: (release: WorkerReleaser, recycled: Worker | undefined) => void
-): WorkerReleaser {
-  let slot = workerSlots.get(key);
-  if (!slot) {
-    slot = { active: 0, waiters: [], parked: [] };
-    workerSlots.set(key, slot);
-  }
-  const state = { granted: false, released: false };
-
-  const collectIfIdle = (): void => {
-    if (slot!.active !== 0 || slot!.waiters.length !== 0) {
-      return;
-    }
-    if (slot!.parked.length === 0) {
-      workerSlots.delete(key);
-      return;
-    }
-    // Keep the pool warm: the next sequential-batch call arrives within a
-    // microtask. Only `grant()` makes the slot busy again and it cancels this
-    // timer, so firing means "still idle".
-    slot!.idleTimer = setTimeout(() => {
-      slot!.idleTimer = undefined;
-      for (const parked of slot!.parked.splice(0)) {
-        parked.terminate();
-      }
-      workerSlots.delete(key);
-    }, WORKER_POOL_IDLE_MS);
-  };
-
-  const release = (recycle?: Worker): void => {
-    if (state.released) {
-      return;
-    }
-    state.released = true;
-    if (recycle) {
-      if (slot!.parked.length >= MAX_PARKED_WORKERS) {
-        slot!.parked.shift()!.terminate();
-      }
-      slot!.parked.push(recycle);
-    }
-    if (state.granted) {
-      state.granted = false;
-      slot!.active -= 1;
-      const next = slot!.waiters.shift();
-      if (next) {
-        next();
-      } else {
-        collectIfIdle();
-      }
-    } else {
-      // Cancelled while still queued: drop our place in line. No active slot
-      // was ever held, so we must NOT hand a grant to the next waiter — that
-      // would push `active` past `max`. Only collect an emptied slot entry.
-      const idx = slot!.waiters.indexOf(grant);
-      if (idx !== -1) {
-        slot!.waiters.splice(idx, 1);
-      }
-      collectIfIdle();
-    }
-  };
-
-  const grant = (): void => {
-    if (state.released) {
-      return;
-    }
-    // The pool is busy again: cancel any pending idle prune.
-    if (slot!.idleTimer !== undefined) {
-      clearTimeout(slot!.idleTimer);
-      slot!.idleTimer = undefined;
-    }
-    state.granted = true;
-    slot!.active += 1;
-    // The release callback is handed to start() directly: start may throw
-    // synchronously, before the caller stores the returned release. A parked
-    // worker is adopted; start() attaches listeners and posts either way.
-    start(release, slot!.parked.pop());
-  };
-
-  if (slot.active < max) {
-    // Grant synchronously when a slot is free so single conversions behave
-    // exactly like the unpooled path.
-    grant();
-  } else {
-    slot.waiters.push(grant);
-  }
-  return release;
-}
-
-/** @internal Semaphore unit-test hooks; not part of the public API. */
-export const __semaphoreTestHooks = {
-  reserveWorkerSlot,
-  workerSlots,
-  defaultMaxWorkers,
-  WORKER_POOL_IDLE_MS,
-  MAX_PARKED_WORKERS,
-};
-
-/**
- * @internal Terminate parked workers, cancel idle prunes and drop slot
- * entries, so tests never adopt a worker parked by an earlier case. Like the
- * other hooks this ships inside the lazy worker chunk — dead but inert bytes
- * outside tests.
- */
-export function __resetWorkerPool(): void {
-  for (const slot of workerSlots.values()) {
-    if (slot.idleTimer !== undefined) {
-      clearTimeout(slot.idleTimer);
-      slot.idleTimer = undefined;
-    }
-    for (const parked of slot.parked.splice(0)) {
-      parked.terminate();
-    }
-  }
-  workerSlots.clear();
-}
-
-/**
- * Implementation behind the public `convertHeicInWorker` wrapper in
- * `src/index.ts`, which carries the published JSDoc (worker-script protocol,
- * `workerType`/`decoder` rules, `timeoutMs` caveats) — that is what
- * `dist/index.d.ts` ships, so keep behaviour in sync with that doc.
- */
-export function convertHeicInWorker<S extends OutputShape = 'blob'>(
+function runWorkerConversion<S extends OutputShape = 'blob'>(
   input: HeicInput,
-  options: WorkerConvertOptions & { output?: S }
+  options: WorkerConvertOptions & { output?: S },
+  admissionAlreadyChecked: boolean
 ): Promise<ConvertResult<S>> {
   return new Promise<ConvertResult<S>>((resolve, reject) => {
     if (typeof Worker === 'undefined') {
@@ -281,20 +136,22 @@ export function convertHeicInWorker<S extends OutputShape = 'blob'>(
       reject(new HeicConverterError('invalid_input', WorkerMessages.WorkerDecoderUnsupported));
       return;
     }
-    try {
-      // Same up-front validation as the in-process APIs: a typo surfaces its
-      // own error code on the main thread instead of stringified `worker_failed`.
-      validateConvertOptions(options);
-      // The semantic CSS parse runs here too — the worker realm would reject
-      // it as stringified `worker_failed` after paying a full boot, and the
-      // in-process contract ("an unparsable value rejects up front") is the
-      // one documented for all APIs.
-      assertBackgroundColor(options?.background);
-      validateMaxConcurrentWorkers(options?.maxConcurrentWorkers);
-      validateTimeoutMs(options?.timeoutMs);
-    } catch (error) {
-      reject(error);
-      return;
+    if (!admissionAlreadyChecked) {
+      try {
+        // Same up-front validation as the in-process APIs: a typo surfaces its
+        // own error code on the main thread instead of stringified `worker_failed`.
+        // The semantic CSS parse runs here too — the worker realm would reject
+        // it as stringified `worker_failed` after paying a full boot, and the
+        // in-process contract ("an unparsable value rejects up front") is the
+        // one documented for all APIs.
+        assertWorkerAdmission(options, 'single', () => {
+          validateMaxConcurrentWorkers(options?.maxConcurrentWorkers);
+          validateTimeoutMs(options?.timeoutMs);
+        });
+      } catch (error) {
+        reject(error);
+        return;
+      }
     }
     if (options.signal?.aborted) {
       reject(new HeicConverterError('aborted', Messages.Aborted));
@@ -525,8 +382,21 @@ export function convertHeicInWorker<S extends OutputShape = 'blob'>(
 
     const key = `${String(workerUrl)}|${options.workerType ?? 'classic'}`;
     const max = toRunnerConcurrency(options.maxConcurrentWorkers);
-    releaseSlot = reserveWorkerSlot(key, max, start);
+    releaseSlot = workerPool.reserve(key, max, start);
   });
+}
+
+/**
+ * Implementation behind the public `convertHeicInWorker` wrapper in
+ * `src/index.ts`, which carries the published JSDoc (worker-script protocol,
+ * `workerType`/`decoder` rules, `timeoutMs` caveats) — that is what
+ * `dist/index.d.ts` ships, so keep behaviour in sync with that doc.
+ */
+export function convertHeicInWorker<S extends OutputShape = 'blob'>(
+  input: HeicInput,
+  options: WorkerConvertOptions & { output?: S }
+): Promise<ConvertResult<S>> {
+  return runWorkerConversion(input, options, false);
 }
 
 /**
@@ -589,16 +459,12 @@ export async function convertManyInWorker<S extends OutputShape = 'blob'>(
   }
   // Same up-front validation as convertMany: option typos surface their own
   // code on the main thread, not stringified `worker_failed`. Batch knobs go
-  // through `validateBatchOptions` so both batch entry points enforce the same
-  // rules — a knob registered on one side only is the drift it prevents.
-  validateConvertOptions(options);
-  // The semantic CSS parse runs on the main thread here too (see
-  // convertHeicInWorker): an unparsable `background` rejects with its own
-  // `invalid_input` before any worker boot, never stringified `worker_failed`.
-  assertBackgroundColor(options.background);
-  validateBatchOptions(options);
-  validateMaxConcurrentWorkers(options.maxConcurrentWorkers);
-  validateTimeoutMs(options.timeoutMs);
+  // through the shared admission module so both batch entry points enforce the
+  // same rules — a knob registered on one side only is the drift it prevents.
+  assertWorkerAdmission(options, 'batch', () => {
+    validateMaxConcurrentWorkers(options.maxConcurrentWorkers);
+    validateTimeoutMs(options.timeoutMs);
+  });
 
   // Batch-only knobs stay out of the per-item worker options.
   const { onProgress, continueOnError: _continueOnError, ...perItemOptions } = options;
@@ -609,10 +475,18 @@ export async function convertManyInWorker<S extends OutputShape = 'blob'>(
     inputs,
     toRunnerConcurrency(options.maxConcurrentWorkers),
     (input, index) =>
-      convertHeicInWorker<S>(input as HeicInput, {
-        ...perItemOptions,
-        ...(hostProgress ? { onProgress: (percent: number): void => hostProgress(index, percent) } : {}),
-      }),
+      // Shared batch admission already ran above; items skip the per-call
+      // gates (mirroring convertMany's validated core) and still check abort.
+      runWorkerConversion<S>(
+        input as HeicInput,
+        {
+          ...perItemOptions,
+          ...(hostProgress
+            ? { onProgress: (percent: number): void => hostProgress(index, percent) }
+            : {}),
+        },
+        true
+      ),
     { continueOnError: options.continueOnError === true, signal: options.signal }
   ) as Promise<ConvertResult<S>[] | ConvertItemResult<ConvertResult<S>>[]>;
 }

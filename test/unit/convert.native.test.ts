@@ -27,7 +27,6 @@ vi.mock('../../src/wasm/native', async () => {
     NativeHeicDecoder: h.MockNativeHeicDecoder,
     isNativeHeicRefused: h.nativeMockState.isRefused,
     markNativeHeicRefused: h.nativeMockState.markRefused,
-    __resetNativeHeicProbe: vi.fn(),
   };
 });
 

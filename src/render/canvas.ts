@@ -1,6 +1,9 @@
 import type { CropOptions, DecodedImage, ImageFormat, ResizeOptions } from '../types';
 import { Messages } from '../messages/core';
 import { HeicConverterError } from '../errors';
+import { shouldNormalizeExifOrientation } from '../exif-rules';
+import { createAvifProbe } from './avif-probe';
+import type { AvifProbe, AvifSupport } from './avif-probe';
 import { throwIfAborted, validateCrop, validateFormat, validateResize } from '../validate';
 
 // Option validators live in `src/validate.ts`, the single source of truth
@@ -29,14 +32,11 @@ export function assertEncodeEnvironment(): void {
 
 // Environment probe: some browsers cannot encode AVIF via canvas (e.g.
 // Safari) and per spec `toBlob` silently falls back to PNG — trusting the
-// requested type would emit a PNG under an AVIF label. Probed once. `false`
-// is a definitive refusal (the only verdict that may produce
-// `format_unsupported`); `undefined` is indeterminate (wedged `toBlob`,
-// throwing canvas under memory pressure) — callers proceed and let the
-// encode-time `blob.type` check decide.
-type AvifSupport = boolean | undefined;
-
-let avifSupport: Promise<AvifSupport> | null = null;
+// requested type would emit a PNG under an AVIF label. Probed once per realm
+// probe instance. `false` is a definitive refusal (the only verdict that may
+// produce `format_unsupported`); `undefined` is indeterminate (wedged
+// `toBlob`, throwing canvas under memory pressure) — callers proceed and let
+// the encode-time `blob.type` check decide.
 
 /** How long the probe's `toBlob` may take before the attempt is deemed indeterminate. Exported so tests control the window. */
 export const AVIF_PROBE_TIMEOUT_MS = 5000;
@@ -48,7 +48,6 @@ export const AVIF_PROBE_TIMEOUT_MS = 5000;
  * around it.
  */
 export const AVIF_INDETERMINATE_COOLDOWN_MS = 10000;
-let indeterminateUntil = 0;
 
 async function runAvifProbe(): Promise<AvifSupport> {
   let probe: HTMLCanvasElement | OffscreenCanvas;
@@ -81,55 +80,37 @@ async function runAvifProbe(): Promise<AvifSupport> {
   }
 }
 
+/**
+ * Constructs an isolated realm probe instance using this module's canvas
+ * probe. Production keeps one module-level instance (`defaultAvifProbe`);
+ * callers that need a fresh realm (tests, alternate canvas hosts) construct
+ * one explicitly instead of resetting hidden module state.
+ */
+export function createAvifCapabilityProbe(): AvifProbe {
+  return createAvifProbe(runAvifProbe, AVIF_INDETERMINATE_COOLDOWN_MS);
+}
+
+const defaultAvifProbe = createAvifCapabilityProbe();
+
+/** Production realm probe: cached once per module/realm. */
 export function canEncodeAvif(): Promise<AvifSupport> {
-  if (avifSupport === null) {
-    if (Date.now() < indeterminateUntil) {
-      return Promise.resolve(undefined);
-    }
-    // An encode *rejection* (null `toBlob` callback, `convertToBlob()`
-    // EncodingError) is what engines do under memory/GPU pressure, not a
-    // support verdict — it maps to indeterminate like a starved callback.
-    // Only a completed probe producing a non-AVIF (or empty) blob is a
-    // definitive `false`; indeterminate stays uncached but starts the
-    // cooldown so a burst shares one starved window.
-    const attempt = runAvifProbe().catch(() => undefined);
-    avifSupport = attempt;
-    void attempt.then((result) => {
-      if (result === undefined && avifSupport === attempt) {
-        avifSupport = null;
-        indeterminateUntil = Date.now() + AVIF_INDETERMINATE_COOLDOWN_MS;
-      }
-    });
-  }
-  return avifSupport;
+  return defaultAvifProbe.canEncode();
 }
 
 /**
  * Up-front capability gate for the chosen output format, safe to call before
  * an expensive decode. Only a definitive `false` rejects here; indeterminate
- * defers to the encode-time `blob.type` re-check in `renderAndEncode`.
+ * defers to the encode-time `blob.type` re-check in `renderAndEncode`. The
+ * optional probe lets callers inject an isolated realm instance.
  */
-export async function assertEncodeCapability(format: ImageFormat): Promise<void> {
+export async function assertEncodeCapability(
+  format: ImageFormat,
+  probe: AvifProbe = defaultAvifProbe
+): Promise<void> {
   validateFormat(format);
-  if (String(format).toLowerCase() === 'avif' && (await canEncodeAvif()) === false) {
+  if (String(format).toLowerCase() === 'avif' && (await probe.canEncode()) === false) {
     throw new HeicConverterError('format_unsupported', Messages.FormatUnsupported('avif'));
   }
-}
-
-/** @internal Reset the cached AVIF capability probe (tests only). */
-export function __resetAvifProbe(): void {
-  avifSupport = null;
-  indeterminateUntil = 0;
-}
-
-/** @internal Re-arm the one-shot EXIF-chunk warning (tests only). */
-export function __resetExifChunkWarning(): void {
-  exifChunkWarned = false;
-}
-
-/** @internal Re-arm the one-shot EXIF-strip-withheld warning (tests only). */
-export function __resetExifStripWithheldWarning(): void {
-  exifStripWithheldWarned = false;
 }
 
 /**
@@ -268,6 +249,23 @@ function createCanvas(width: number, height: number): HTMLCanvasElement | Offscr
 }
 
 /**
+ * Maps a render-stage failure to the documented contract: a library
+ * `HeicConverterError` passes through unchanged (its specific code survives);
+ * anything else wraps as `render_encode_failed` naming the target format and
+ * carrying the original on `cause`.
+ */
+export function asRenderEncodeError(error: unknown, format: ImageFormat): never {
+  if (error instanceof HeicConverterError) {
+    throw error;
+  }
+  throw new HeicConverterError(
+    'render_encode_failed',
+    Messages.RenderEncodeFailed(format, error instanceof Error ? error.message : String(error)),
+    { cause: error }
+  );
+}
+
+/**
  * The render-stage options bag — the 10th `renderAndEncode` parameter. Named
  * fields so future render options never churn the frozen nine-positional
  * prefix. Internal: not re-exported from the package entry.
@@ -275,6 +273,8 @@ function createCanvas(width: number, height: number): HTMLCanvasElement | Offscr
 export interface RenderOptions {
   colorSpace?: 'srgb' | 'display-p3';
   background?: string;
+  /** Internal seam: an isolated AVIF realm probe instead of the module default. */
+  avifProbe?: AvifProbe;
 }
 
 // The single 2D-context seam: the color space rides on the creation-time
@@ -406,7 +406,23 @@ function effectiveOrientation(orientation: number | undefined, apply: boolean): 
   return orientation >= 1 && orientation <= 8 ? orientation : 1;
 }
 
-let exifChunkWarned = false;
+// One-shot realm warnings: a failed lazy chunk or a withheld strip must not
+// look like a file with no Exif item, yet a hostile batch shouldn't flood the
+// console. The state lives inside each closure — a fresh module realm starts
+// clean, and no reset hook ships.
+function createOneShotWarning(message: string): () => void {
+  let warned = false;
+  return () => {
+    if (warned) {
+      return;
+    }
+    warned = true;
+    console.warn(message);
+  };
+}
+
+const warnExifChunkLoadFailure = createOneShotWarning(Messages.ExifChunkLoadWarning);
+const warnExifStripWithheld = createOneShotWarning(Messages.ExifStripWithheldWarning);
 
 /**
  * @internal Marks the lazy `exif` chunk as unavailable, warning once per
@@ -414,14 +430,8 @@ let exifChunkWarned = false;
  * failed fetch never emits two warnings for the same conversion.
  */
 export function notifyExifChunkLoadFailure(): void {
-  if (exifChunkWarned) {
-    return;
-  }
-  exifChunkWarned = true;
-  console.warn(Messages.ExifChunkLoadWarning);
+  warnExifChunkLoadFailure();
 }
-
-let exifStripWithheldWarned = false;
 
 /**
  * @internal Records a fail-closed EXIF withhold (a requested strip whose
@@ -432,11 +442,7 @@ let exifStripWithheldWarned = false;
  * exactly the kind of degradation an operator needs a breadcrumb for.
  */
 export function notifyExifStripWithheld(): void {
-  if (exifStripWithheldWarned) {
-    return;
-  }
-  exifStripWithheldWarned = true;
-  console.warn(Messages.ExifStripWithheldWarning);
+  warnExifStripWithheld();
 }
 
 // Re-injects the source EXIF block into freshly encoded JPEG/PNG bytes when
@@ -507,10 +513,11 @@ export async function renderAndEncode(
   validateCrop(crop);
 
   const normalizedFormat = format.toLowerCase();
+  const avifProbe = renderOptions?.avifProbe ?? defaultAvifProbe;
   // AVIF cannot be encoded by every canvas implementation and a failed
   // `toBlob()` would silently emit a PNG. Only a definitive `false` rejects;
   // indeterminate defers to the `blob.type` check below.
-  if (normalizedFormat === 'avif' && (await canEncodeAvif()) === false) {
+  if (normalizedFormat === 'avif' && (await avifProbe.canEncode()) === false) {
     throw new HeicConverterError('format_unsupported', Messages.FormatUnsupported('avif'));
   }
 
@@ -534,9 +541,10 @@ export async function renderAndEncode(
   // The injected EXIF may keep its orientation tag verbatim only when a
   // pending rotation was NOT applied (`applyOrientation: false` keeps the
   // stored geometry); upright output needs tag 274 normalized to 1.
-  const pendingRotation =
-    decoded.orientation !== undefined && decoded.orientation >= 2 && decoded.orientation <= 8;
-  const normalizeExifOrientation = !pendingRotation || applyOrientation;
+  const normalizeExifOrientation = shouldNormalizeExifOrientation(
+    decoded.orientation,
+    applyOrientation
+  );
   const matrix = orientationMatrix(orientation, width, height);
   const swapsAxes = orientation >= 5;
   const displayWidth = swapsAxes ? height : width;

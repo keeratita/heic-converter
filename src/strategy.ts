@@ -1,5 +1,6 @@
 import { LibheifDecoder } from './wasm';
 import { Messages } from './messages/core';
+import { preservesExif } from './exif-rules';
 import type { ConvertOptions, IHeicDecoder } from './types';
 
 /**
@@ -28,11 +29,11 @@ export function nativeDecodeEligible(
     // Default-flip (N7): `undefined` behaves as `'auto'` — only an explicit
     // `false` pins libheif.
     options?.nativeDecode !== false &&
-    // Truthiness, not `!== false`: `'safe'` must pin libheif like `true`
-    // (the native path yields no Exif item to strip), while an absent or
-    // `false` value stays eligible — `!== false` would pin every default
-    // conversion and defeat the native-first default.
-    !options?.preserveExif &&
+    // The shared policy reading, not `!== false`: `'safe'` must pin libheif
+    // like `true` (the native path yields no Exif item to strip), while an
+    // absent or `false` value stays eligible — `!== false` would pin every
+    // default conversion and defeat the native-first default.
+    !preservesExif(options?.preserveExif) &&
     options?.applyOrientation !== false &&
     // Portrait rendering needs the depth auxiliary channel, which only the
     // libheif path exposes; pin libheif whenever the option is requested.
